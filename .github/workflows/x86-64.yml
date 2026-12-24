@@ -1,0 +1,64 @@
+# Everything from nothing on a clean x86-64 server: install virtax, build the shop, and let real updates through uchron.
+name: x86-64
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  round:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [broken, good]
+    steps:
+      - uses: actions/checkout@v4
+      - name: The server
+        run: |
+          uname -srm; nproc; free -h; df -h /
+          grep -m1 "model name" /proc/cpuinfo
+          ls -l /dev/kvm
+      - name: Build uchron, fetch the shop's parts
+        run: |
+          cargo build --release &
+          lab/fetch.sh
+          wait $!
+      - name: Install virtax
+        run: POOL_SIZE=10GiB lab/install-virtax.sh
+      - name: Build the shop
+        run: |
+          . ~/virtax-lab/env
+          python3 lab/box.py build
+      - name: One round, ${{ matrix.kind }}
+        run: |
+          . ~/virtax-lab/env
+          python3 lab/round.py ${{ matrix.kind }} ${{ github.run_number }}
+      - name: What went wrong
+        if: failure()
+        run: |
+          tail -50 /tmp/uchron-lab/watch.log || true
+          sudo journalctl -u 'virtax*' --no-pager -n 80 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: round-${{ matrix.kind }}
+          path: |
+            lab/results.jsonl
+            /tmp/uchron-lab/reports
+          if-no-files-found: ignore

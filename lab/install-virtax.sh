@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Installs one node of virtax on this server, for the lab. Use a server you can throw away: the installer adds kernel
+# modules and systemd units. Checked against the release's own SHA256SUMS.
+set -euo pipefail
+releases=https://storage.googleapis.com/virtax-releases
+version=${VIRTAX_VERSION:-0.1.18}
+work=${LAB_DIR:-$HOME/virtax-lab}
+arch=$(uname -m)
+
+[ -c /dev/kvm ] || { echo "no /dev/kvm: this server cannot run virtual machines" >&2; exit 1; }
+sudo -n true
+read -r card addr < <(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++){if($i=="dev")d=$(i+1);if($i=="src")s=$(i+1)}} END{print d,s}')
+
+echo "== the installer reaches this server over ssh"
+mkdir -p ~/.ssh "$work" && chmod 700 ~/.ssh
+[ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+grep -qxF "$(cat ~/.ssh/id_ed25519.pub)" ~/.ssh/authorized_keys 2>/dev/null || cat ~/.ssh/id_ed25519.pub >>~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+ssh-keyscan -H "$addr" >>~/.ssh/known_hosts 2>/dev/null
+ssh -o BatchMode=yes "$USER@$addr" 'sudo -n true'
+
+echo "== machines may reach the network"
+sudo sysctl -qw net.ipv4.conf.all.rp_filter=2
+if command -v iptables >/dev/null; then
+  sudo iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT
+  sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+fi
+
+echo "== virtax $version for $arch"
+cd "$work"
+installer=virtax-install-linux-$arch
+curl -fsSL --retry 3 -o SHA256SUMS "$releases/releases/$version/SHA256SUMS"
+curl -fsSL --retry 3 -o "$installer" "$releases/releases/$version/$installer"
+grep " $installer\$" SHA256SUMS | sha256sum -c -
+chmod +x "$installer"
+if [ ! -f cluster.toml ]; then
+  "./$installer" init --example single-node
+  sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" -e "s/192\.0\.2\.10/$addr/g" \
+    -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"${POOL_SIZE:-12GiB}\"/" cluster.toml
+fi
+"./$installer" up cluster.toml
+curl -fsSL "$releases/install-vx.sh" | VIRTAX_VERSION=$version sh
+
+umask 077
+cat >env <<END
+export PATH="\$HOME/.local/bin:\$PATH"
+export VIRTAX_API=$addr
+export VIRTAX_API_KEY="\$(cat $work/.virtax-state/api-key)"
+END
+. ./env
+vx --version
+vx node list

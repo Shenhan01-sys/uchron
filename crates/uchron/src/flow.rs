@@ -1,0 +1,475 @@
+//! The whole flow, run inside `uchron watch`, because only the gate can be held: take a point, give birth to two
+//! twins from it, patch one, replay the journal into both, compare, and swap the patched twin in. Or swap back.
+//!
+//! The control twin is the honest witness. It is never patched, so it must answer exactly as the original did. If it
+//! does not, the replay itself cannot be trusted, and uchron refuses to swap whatever the candidate says.
+
+use crate::{
+    Res,
+    gate::{Gate, Held, Upstream},
+    record::Tail,
+    twin::{Change, Twin},
+    virt::Virt,
+};
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, mpsc};
+
+/// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
+/// held.
+const CAUGHT_UP: u64 = 2;
+const LONGEST: Duration = Duration::from_secs(900);
+/// How many reads a twin replays at once unless told otherwise.
+pub const AT_ONCE: usize = 4;
+
+/// What a flow says on the way: passed on to the client as it comes, and kept with its time for the report.
+pub struct Say {
+    to: mpsc::UnboundedSender<String>,
+    started: Instant,
+    steps: std::sync::Mutex<Vec<Value>>,
+}
+
+impl Say {
+    pub fn new(to: mpsc::UnboundedSender<String>) -> Self {
+        Say { to, started: Instant::now(), steps: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    fn steps(&self) -> Value {
+        Value::Array(self.steps.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+}
+
+fn say(to: &Say, what: String) {
+    let at = (to.started.elapsed().as_secs_f64() * 1e3).round() / 1e3;
+    to.steps.lock().unwrap_or_else(|e| e.into_inner()).push(json!([at, what]));
+    let _ = to.to.send(what); // nobody listening is no reason to stop
+}
+
+/// A changed answer of the candidate that the operator expects from the patch.
+pub enum Rule {
+    All,
+    No(u64),
+    /// Requests that carry this header, in lower case.
+    Header(String),
+    /// Requests whose target starts so.
+    Path(String),
+}
+
+impl Rule {
+    /// `all`, `none`, request numbers, `header:NAME` and `path:/PREFIX`, separated by commas.
+    pub fn parse(list: &str) -> Res<Vec<Rule>> {
+        let mut rules = Vec::new();
+        for r in list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none") {
+            rules.push(match r.split_once(':') {
+                None if r == "all" => Rule::All,
+                Some(("header", name)) if !name.is_empty() => Rule::Header(name.to_ascii_lowercase()),
+                Some(("path", prefix)) if prefix.starts_with('/') => Rule::Path(prefix.to_string()),
+                _ => Rule::No(r.parse().map_err(|_| {
+                    format!("--accept takes all, none, request numbers, header:NAME and path:/PREFIX, not {r:?}")
+                })?),
+            });
+        }
+        Ok(rules)
+    }
+
+    fn covers(&self, no: u64, c: &Change) -> bool {
+        match self {
+            Rule::All => true,
+            Rule::No(n) => *n == no,
+            Rule::Header(name) => c.marks.iter().any(|m| m == name),
+            Rule::Path(prefix) => c.target.starts_with(prefix.as_str()),
+        }
+    }
+}
+
+/// Whether the operator expects every answer this twin changed.
+fn expected(twin: &Twin, rules: &[Rule]) -> bool {
+    twin.changed.iter().all(|(no, c)| rules.iter().any(|r| r.covers(*no, c)))
+}
+
+pub struct PatchAsk {
+    /// A point id from this journal, or `now`.
+    pub from: String,
+    pub swap: bool,
+    pub accept: Vec<Rule>,
+    /// The rules as the operator wrote them, for the report.
+    pub accepting: String,
+    pub command: String,
+    /// How many reads a twin replays at once.
+    pub at_once: usize,
+    /// Leaves the twins at the size of the machine, instead of giving them every processor they may have.
+    pub own_size: bool,
+}
+
+/// The machine a swap replaced, kept running for undo, and the first request it did not see.
+struct Kept {
+    old: Arc<Upstream>,
+    from: u64,
+}
+
+struct Verdict {
+    patch: Value,
+    swapped: bool,
+    why: String,
+    held: Option<Held>,
+}
+
+fn refused(patch: Value, why: impl Into<String>) -> Res<Verdict> {
+    Ok(Verdict { patch, swapped: false, why: why.into(), held: None })
+}
+
+fn ms(held: &Option<Held>) -> Value {
+    held.as_ref().map_or(Value::Null, |h| json!(h.whole().as_secs_f64() * 1e3))
+}
+
+fn last_chars(text: &str, n: usize) -> String {
+    let skip = text.chars().count().saturating_sub(n);
+    text.chars().skip(skip).collect()
+}
+
+pub struct Flow {
+    gate: Arc<Gate>,
+    virt: Virt,
+    tail: Mutex<Tail>,
+    twins_net: String,
+    reports: PathBuf,
+    one: Mutex<()>,
+    kept: Mutex<Option<Kept>>,
+    runs: AtomicU64,
+}
+
+impl Flow {
+    pub fn new(gate: Arc<Gate>, virt: Virt, tail: Tail, twins_net: String, reports: PathBuf) -> Self {
+        Flow {
+            gate,
+            virt,
+            tail: Mutex::new(tail),
+            twins_net,
+            reports,
+            one: Mutex::new(()),
+            kept: Mutex::new(None),
+            runs: AtomicU64::new(0),
+        }
+    }
+
+    /// How many requests are whole in the journal, counted from the first without a gap.
+    async fn complete(&self) -> Res<u64> {
+        let mut t = self.tail.lock().await;
+        t.poll()?;
+        Ok(t.complete)
+    }
+
+    /// Takes a point while the gate is held, and waits until it is ready before opening again, so that the point
+    /// holds exactly the requests numbered below the one it names.
+    pub async fn point(&self, to: &Say) -> Res<Value> {
+        let up = self.gate.upstream();
+        let name = format!("{}-point-{}", up.name, self.gate.next_number());
+        let (machine, named) = (up.id.as_str(), name.as_str());
+        let (taken, held) = self
+            .gate
+            .hold(|| async move {
+                let point = self.virt.capture(machine, named).await?;
+                let next = self.gate.next_number();
+                self.gate.journal().point(&point, next)?;
+                Res::Ok((point, next))
+            })
+            .await;
+        let (point, next) = taken?;
+        let held_ms = held.whole().as_secs_f64() * 1e3;
+        say(to, format!("point {point} holds every request below {next}; visitors waited {held_ms:.0} ms for it"));
+        Ok(json!({"point": point, "next": next, "held_ms": held_ms}))
+    }
+
+    async fn find_point(&self, from: &str, to: &Say) -> Res<(String, u64)> {
+        if from == "now" {
+            let p = self.point(to).await?;
+            return Ok((p["point"].as_str().unwrap_or_default().to_string(), p["next"].as_u64().unwrap_or_default()));
+        }
+        let mut t = self.tail.lock().await;
+        t.poll()?;
+        let p = t.point(from).ok_or_else(|| format!("no point {from} in this journal"))?;
+        Ok((p.id.clone(), p.next))
+    }
+
+    /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
+    /// machine's place when the control answered exactly as the machine did and every change is one the operator
+    /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
+    pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
+        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        if ask.swap && self.kept.lock().await.is_some() {
+            return Err("the last swap still waits: run uchron undo or uchron keep first".into());
+        }
+        let started = Instant::now();
+        let run = self.runs.fetch_add(1, SeqCst) + 1;
+        let up = self.gate.upstream();
+        let (point, next) = self.find_point(&ask.from, to).await?;
+        let net = self.virt.network(&self.twins_net).await?;
+        let names = [format!("{}-control-{run}", up.name), format!("{}-candidate-{run}", up.name)];
+        say(to, format!("two twins are born from {point} on {}, with no way out", self.twins_net));
+        let (c, k) = tokio::join!(self.virt.twin(&point, &names[0], &net), self.virt.twin(&point, &names[1], &net));
+        let (c, k) = match (c, k) {
+            (Ok(c), Ok(k)) => (c, k),
+            (c, k) => {
+                for born in [&c, &k].into_iter().filter_map(|b| b.as_ref().ok()) {
+                    self.virt.remove(&born.id).await;
+                }
+                return Err(c.err().or(k.err()).unwrap_or_else(|| "a twin was not born".into()));
+            }
+        };
+        let [control_name, candidate_name] = names;
+        let (port, clock) = (up.addr.port(), up.clock.port());
+        let mut control = Twin::new("control", control_name, c.id.clone(), SocketAddr::new(c.ip, port), clock, next)
+            .at_once(ask.at_once);
+        let mut candidate =
+            Twin::new("candidate", candidate_name, k.id.clone(), SocketAddr::new(k.ip, port), clock, next)
+                .at_once(ask.at_once);
+        let shut_in = [c.shut_in, k.shut_in];
+        say(to, format!("both twins were born: control at {}, candidate at {}", c.ip, k.ip));
+        // A replay is work the machine has already done once, so it goes as fast as the twins may go.
+        let mut cpus = k.cpus;
+        if !ask.own_size && k.most > k.cpus {
+            match tokio::try_join!(self.virt.resize(&c.id, c.most), self.virt.resize(&k.id, k.most)) {
+                Ok(_) => cpus = k.most,
+                Err(e) => say(to, format!("the twins stay at {} processors: {e}", k.cpus)),
+            }
+        }
+
+        let ran = if shut_in == [true, true] {
+            self.run(&ask, &up, &mut control, &mut candidate, to).await
+        } else {
+            refused(
+                Value::Null,
+                format!("virtax reads back a way out for a twin (shut in: {shut_in:?}), nothing replayed"),
+            )
+        };
+        let swapped = matches!(&ran, Ok(v) if v.swapped);
+        let (left_control, left_candidate) = tokio::join!(self.virt.remove(&control.id), async {
+            if swapped { None } else { self.virt.remove(&candidate.id).await }
+        });
+        let mut back = None;
+        if cpus != k.cpus && swapped {
+            back = self.virt.resize(&k.id, k.cpus).await.err().map(|e| e.to_string());
+        }
+        let mut report = json!({
+            "cpus": {"own": k.cpus, "while_replaying": cpus, "not_given_back": back},
+            "run": run, "machine": up.name, "point": point, "replayed_from": next, "accept": ask.accepting,
+            "swap_asked": ask.swap, "control": control.summary(), "candidate": candidate.summary(),
+            "candidate_changes_expected": expected(&candidate, &ask.accept), "shut_in": shut_in,
+            "left_behind": [left_control, left_candidate], "seconds": started.elapsed().as_secs_f64(),
+        });
+        say(to, "the twins that are not needed are cleared away".to_string());
+        report["steps"] = to.steps();
+        match &ran {
+            Ok(v) => {
+                say(to, v.why.clone());
+                report["patch"] = v.patch.clone();
+                report["swapped"] = json!(v.swapped);
+                report["why"] = json!(v.why);
+                report["visitors_waited_ms"] = ms(&v.held);
+            }
+            Err(e) => {
+                report["swapped"] = json!(false);
+                report["error"] = json!(e.to_string());
+            }
+        }
+        std::fs::create_dir_all(&self.reports)?;
+        let file = self.reports.join(format!("run-{run}.json"));
+        std::fs::write(&file, serde_json::to_vec_pretty(&report)?)?;
+        report["report"] = json!(file.display().to_string());
+        ran.map(|_| report)
+    }
+
+    async fn run(
+        &self,
+        ask: &PatchAsk,
+        up: &Arc<Upstream>,
+        control: &mut Twin,
+        candidate: &mut Twin,
+        to: &Say,
+    ) -> Res<Verdict> {
+        tokio::try_join!(control.ready(), candidate.ready())?;
+        say(to, "both twins answer; the patch runs in the candidate".to_string());
+        let (code, said) = self.virt.exec(&candidate.id, &ask.command).await?;
+        let patch = json!({"command": ask.command, "exit": code, "said": last_chars(&said, 800)});
+        if code != Some(0) {
+            return refused(patch, format!("the patch failed inside the candidate (exit {code:?}), nothing swapped"));
+        }
+        candidate.ready().await?;
+        say(to, format!("the candidate is patched; both twins replay from request {}", control.next));
+        let deadline = Instant::now() + LONGEST;
+        loop {
+            let until = self.complete().await?;
+            tokio::try_join!(control.catch_up(&self.tail, until), candidate.catch_up(&self.tail, until))?;
+            if self.complete().await?.saturating_sub(control.next.min(candidate.next)) <= CAUGHT_UP {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("the twins did not catch up with live traffic within 15 minutes".into());
+            }
+        }
+        let (changed_c, changed_k) = (control.changed.len(), candidate.changed.len());
+        say(
+            to,
+            format!(
+                "caught up: {} requests replayed, control changed {changed_c}, candidate {changed_k}",
+                candidate.replayed
+            ),
+        );
+        if changed_c > 0 {
+            let why = "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
+            return refused(patch, why);
+        }
+        if !ask.swap {
+            return refused(patch, "not asked to swap; the report says what the patch would change");
+        }
+        if !expected(candidate, &ask.accept) {
+            return refused(
+                patch,
+                format!("the candidate changed {changed_k} answers not all accepted, nothing swapped"),
+            );
+        }
+        let (c, k, rules) = (&mut *control, &mut *candidate, ask.accept.as_slice());
+        let (swapped, held) = self
+            .gate
+            .hold(|| async move {
+                // The gate is closed: every request there will be until it opens is in the journal now.
+                let until = self.complete().await?;
+                tokio::try_join!(c.catch_up(&self.tail, until), k.catch_up(&self.tail, until))?;
+                if until != self.gate.next_number() {
+                    return Res::Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
+                }
+                if !c.changed.is_empty() || !expected(k, rules) {
+                    return Res::Ok(Err("the last requests, replayed while the gate was held, changed the verdict: \
+                                        nothing swapped"
+                        .to_string()));
+                }
+                k.clock.set(up.clock.read().await?, false).await?;
+                let old = self.gate.set_upstream(k.upstream());
+                *self.kept.lock().await = Some(Kept { old, from: until });
+                Res::Ok(Ok(()))
+            })
+            .await;
+        let held = Some(held);
+        Ok(match swapped? {
+            Ok(()) => Verdict {
+                patch,
+                swapped: true,
+                why: format!("swapped: {} answers now; {} is kept for undo", candidate.name, up.name),
+                held,
+            },
+            Err(why) => Verdict { patch, swapped: false, why, held },
+        })
+    }
+
+    /// Puts back the machine the last swap replaced, after replaying into it every request it missed. When that
+    /// fails halfway, undo can be asked again: it goes on from where it stopped.
+    pub async fn undo(&self, to: &Say) -> Res<Value> {
+        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        let kept = self.kept.lock().await.take().ok_or("nothing to undo: no swap waits")?;
+        let current = self.gate.upstream();
+        let up = &kept.old;
+        let learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, up.clock.port(), kept.from)
+            .knowing(learned)
+            .at_once(AT_ONCE);
+        say(to, format!("replaying into {} what {} answered from request {} on", old.name, current.name, kept.from));
+        let held = match self.bring_back(&mut old, &current).await {
+            Ok(held) => held,
+            Err(e) => {
+                *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = old.tokens();
+                let from = old.next;
+                *self.kept.lock().await = Some(Kept { old: kept.old, from });
+                return Err(e);
+            }
+        };
+        let left = self.virt.remove(&current.id).await;
+        say(to, format!("{} answers again; {} is cleared away", old.name, current.name));
+        Ok(json!({"undone": true, "machine": old.name, "removed": current.name, "left_behind": left,
+                  "visitors_waited_ms": held.whole().as_secs_f64() * 1e3, "old": old.summary()}))
+    }
+
+    async fn bring_back(&self, old: &mut Twin, current: &Upstream) -> Res<Held> {
+        let deadline = Instant::now() + LONGEST;
+        loop {
+            let until = self.complete().await?;
+            old.catch_up(&self.tail, until).await?;
+            if self.complete().await?.saturating_sub(old.next) <= CAUGHT_UP {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("the old machine did not catch up with live traffic within 15 minutes".into());
+            }
+        }
+        let (done, held) = self
+            .gate
+            .hold(|| async move {
+                let until = self.complete().await?;
+                old.catch_up(&self.tail, until).await?;
+                if until != self.gate.next_number() {
+                    return Err(format!("request {until} is not whole in the journal, nothing swapped").into());
+                }
+                old.clock.set(current.clock.read().await?, false).await?;
+                self.gate.set_upstream(old.upstream());
+                Res::Ok(())
+            })
+            .await;
+        done.map(|()| held)
+    }
+
+    /// Makes the last swap final: the machine it replaced is cleared away, and undo is no longer possible.
+    pub async fn keep(&self, to: &Say) -> Res<Value> {
+        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        let kept = self.kept.lock().await.take().ok_or("nothing to keep: no swap waits")?;
+        let left = self.virt.remove(&kept.old.id).await;
+        say(to, format!("{} is cleared away; the swap is final", kept.old.name));
+        Ok(json!({"kept": self.gate.upstream().name, "removed": kept.old.name, "left_behind": left}))
+    }
+
+    /// The newest report.
+    pub fn last_report(&self) -> Res<Value> {
+        let newest = std::fs::read_dir(&self.reports)
+            .map_err(|_| "no report yet")?
+            .filter_map(Result::ok)
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+            .ok_or("no report yet")?;
+        Ok(serde_json::from_slice(&std::fs::read(newest.path())?)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(target: &str, marks: &[&str]) -> Change {
+        Change {
+            method: "POST".into(),
+            target: target.into(),
+            marks: marks.iter().map(|m| m.to_string()).collect(),
+            status: (200, 404),
+            diffs: vec![("a".into(), "b".into())],
+        }
+    }
+
+    #[test]
+    fn rules_accept_only_the_changes_they_name() {
+        let mut t = Twin::new("candidate", "t".into(), String::new(), "127.0.0.1:1".parse().unwrap(), 9, 0);
+        t.changed.insert(4, change("/lama/vendor/phpunit/eval-stdin.php", &["host", "x-tamu"]));
+        t.changed.insert(5, change("/assets/pintu.php", &["host", "x-tamu"]));
+        let accepts = |rules: &str| expected(&t, &Rule::parse(rules).unwrap());
+        assert!(!accepts("none") && !accepts(""));
+        assert!(accepts("header:X-Tamu") && !accepts("header:cookie"));
+        assert!(!accepts("path:/lama/") && accepts("path:/lama/, 5") && accepts("4,5") && !accepts("4"));
+        assert!(accepts("all"));
+        assert!(Rule::parse("path:lama").is_err() && Rule::parse("sometimes").is_err());
+        t.changed.clear();
+        assert!(expected(&t, &[]), "nothing changed needs nothing accepted");
+    }
+}

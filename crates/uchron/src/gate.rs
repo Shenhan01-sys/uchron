@@ -1,0 +1,399 @@
+//! The gate: every visitor's request goes through here, in an order that makes the server's changes certain, and
+//! into the journal, with the server's own clock read before and after it.
+//!
+//! Requests that only read may run side by side; a request that may write runs alone. That is enough for a replay one
+//! request at a time to reach the same data: whatever a writer changed, everything numbered after it saw.
+
+use crate::{
+    clock::Clock,
+    http1::{Reader, Request, Response},
+    journal::Journal,
+};
+use serde_json::{Value, json};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc, RwLock as Slot,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::timeout,
+};
+
+const CONNECT: Duration = Duration::from_secs(5);
+const ANSWER: Duration = Duration::from_secs(300);
+/// The largest body a replay reads back, the same as the gate's default.
+pub const MAX_BODY: usize = 64 << 20;
+
+/// The machine the gate sends requests to, and the helper that tells its time.
+pub struct Upstream {
+    pub name: String,
+    /// The machine's id in virtax.
+    pub id: String,
+    pub addr: SocketAddr,
+    pub clock: Clock,
+    /// Random tokens visitors were given by an earlier machine, and this machine's in their place. Empty for the
+    /// machine that gave them.
+    pub tokens: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl Upstream {
+    pub fn new(name: String, id: String, addr: SocketAddr, clock: Clock) -> Self {
+        Upstream { name, id, addr, clock, tokens: std::sync::Mutex::new(Default::default()) }
+    }
+
+    /// The request as this machine must get it: a visitor's token from an earlier machine becomes this one's.
+    fn translate(&self, req: &Request) -> Option<Request> {
+        let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut out = req.clone();
+        out.target = String::from_utf8_lossy(&crate::compare::substitute(&tokens, req.target.as_bytes())).into_owned();
+        for (_, v) in out.headers.iter_mut() {
+            *v = crate::compare::substitute(&tokens, v);
+        }
+        out.body = crate::compare::substitute(&tokens, &req.body);
+        Some(out)
+    }
+}
+
+pub struct Gate {
+    order: RwLock<()>,
+    next: AtomicU64,
+    upstream: Slot<Arc<Upstream>>,
+    journal: Journal,
+    max_body: usize,
+    in_flight: AtomicU64,
+    holds: AtomicU64,
+    started: Instant,
+}
+
+/// How long a hold waited for the requests inside to finish, and how long it kept the gate closed.
+pub struct Held {
+    pub waited: Duration,
+    pub held: Duration,
+}
+
+impl Held {
+    /// The longest a visitor can have waited: a request that comes in while the gate waits for the ones inside waits
+    /// too, not only one that finds the gate closed.
+    pub fn whole(&self) -> Duration {
+        self.waited + self.held
+    }
+}
+
+#[allow(dead_code)] // a turn is only ever held, for as long as its request runs
+enum Turn<'a> {
+    Read(RwLockReadGuard<'a, ()>),
+    Write(RwLockWriteGuard<'a, ()>),
+}
+
+/// The gate's own wall clock, seconds since the epoch. Used only to say when the gate started, never for what the
+/// server wrote, and never to measure a span: a wall clock can be set back (the lab VM's is, every 30 s).
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Safe methods only read (RFC 9110 section 9.2.1), so they may run side by side; every other request runs alone.
+pub fn writes(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
+
+impl Gate {
+    pub fn new(upstream: Upstream, journal: Journal, max_body: usize) -> Self {
+        Gate {
+            order: RwLock::new(()),
+            next: AtomicU64::new(0),
+            upstream: Slot::new(Arc::new(upstream)),
+            journal,
+            max_body,
+            in_flight: AtomicU64::new(0),
+            holds: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
+
+    /// Seconds since the gate started, by a clock that never jumps: the gate's times in the journal.
+    fn since(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.next.load(SeqCst)
+    }
+
+    pub fn journal_path(&self) -> &std::path::Path {
+        self.journal.path()
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (sock, _) = listener.accept().await?;
+            let _ = sock.set_nodelay(true);
+            let gate = self.clone();
+            tokio::spawn(async move {
+                let _ = gate.visitor(sock).await; // a visitor who leaves early only ends their own connection
+            });
+        }
+    }
+
+    async fn visitor(&self, sock: TcpStream) -> io::Result<()> {
+        let (rd, mut wr) = sock.into_split();
+        let mut rd = Reader::new(rd);
+        while let Some(head) = rd.request_head().await? {
+            if head.expects_continue() {
+                wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            }
+            let req = match rd.request_body(head, self.max_body).await {
+                Ok(req) => req,
+                Err(e) => {
+                    let refused = Response::own(400, "Bad Request", &e.to_string());
+                    wr.write_all(&refused.encode(false, true)).await?;
+                    break;
+                }
+            };
+            let close = !req.keep_alive();
+            let res = self.pass(&req).await;
+            wr.write_all(&res.encode(req.is_head(), close)).await?;
+            if close {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+        Ok(())
+    }
+
+    /// One request: its turn, its number, the server's clock before and after, and both halves in the journal. The
+    /// request half is written before the server sees it, so the journal never misses a change the server made.
+    pub async fn pass(&self, req: &Request) -> Response {
+        let write = writes(&req.method);
+        let _turn = if write { Turn::Write(self.order.write().await) } else { Turn::Read(self.order.read().await) };
+        self.in_flight.fetch_add(1, SeqCst);
+        let no = self.next.fetch_add(1, SeqCst);
+        let up = self.upstream.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let t0 = up.clock.read().await.ok();
+        let g0 = self.since();
+        let res = match self.journal.request(no, t0, g0, write, req, &up.name) {
+            Err(e) => Response::own(503, "Service Unavailable", &format!("the journal cannot be written: {e}")),
+            Ok(()) => {
+                let translated = up.translate(req);
+                let answer = forward(up.addr, translated.as_ref().unwrap_or(req), self.max_body).await;
+                let t1 = up.clock.read().await.ok();
+                let g1 = self.since();
+                match answer {
+                    Ok(res) => {
+                        self.journal.answer(no, t1, g1, &res, None);
+                        res
+                    }
+                    Err(e) => {
+                        let res = Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", up.name));
+                        self.journal.answer(no, t1, g1, &res, Some(&e.to_string()));
+                        res
+                    }
+                }
+            }
+        };
+        self.in_flight.fetch_sub(1, SeqCst);
+        res
+    }
+
+    /// Closes the gate at a quiet moment: waits for every request inside to finish, lets no new one start, then
+    /// starts `work` and opens again when it is done. Visitors only wait; none is turned away. The work is made only
+    /// once the gate is closed, so a timer in it counts from then.
+    pub async fn hold<F: Future>(&self, work: impl FnOnce() -> F) -> (F::Output, Held) {
+        let asked = Instant::now();
+        let closed = self.order.write().await;
+        let shut = Instant::now();
+        let g0 = self.since();
+        let out = work().await;
+        let held = shut.elapsed();
+        let g1 = self.since();
+        self.journal.hold((shut - asked).as_secs_f64(), g0, g1, self.next.load(SeqCst));
+        self.holds.fetch_add(1, SeqCst);
+        drop(closed);
+        (out, Held { waited: shut - asked, held })
+    }
+
+    /// The machine requests go to now.
+    pub fn upstream(&self) -> Arc<Upstream> {
+        self.upstream.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Sends every request from now on to another machine. Called only while the gate is held, so no request is
+    /// inside when the machine changes.
+    pub fn set_upstream(&self, up: Arc<Upstream>) -> Arc<Upstream> {
+        let next = self.next.load(SeqCst);
+        self.journal.swap(next, &up.name);
+        std::mem::replace(&mut *self.upstream.write().unwrap_or_else(|e| e.into_inner()), up)
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    pub fn next_number(&self) -> u64 {
+        self.next.load(SeqCst)
+    }
+
+    /// Lets every request inside finish and writes the journal out, for a clean stop.
+    pub async fn close(&self) {
+        let _closed = self.order.write().await;
+        self.journal.sync();
+    }
+
+    pub fn status(&self) -> Value {
+        let up = self.upstream.read().unwrap_or_else(|e| e.into_inner()).clone();
+        json!({
+            "machine": up.name,
+            "upstream": up.addr.to_string(),
+            "requests": self.next.load(SeqCst),
+            "in_flight": self.in_flight.load(SeqCst),
+            "holds": self.holds.load(SeqCst),
+            "journal": self.journal.path().display().to_string(),
+        })
+    }
+}
+
+/// Sends one request to the server on a connection of its own and reads the whole answer.
+pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
+    let sock = timeout(CONNECT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no connection within 5 s"))??;
+    let _ = sock.set_nodelay(true);
+    let (rd, mut wr) = sock.into_split();
+    wr.write_all(&req.encode()).await?;
+    let mut rd = Reader::new(rd);
+    timeout(ANSWER, rd.response(req.is_head(), max))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer within 300 s"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, atomic::AtomicI64};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    /// A clock helper that always gives the same time.
+    async fn still_clock() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {
+                        let _ = wr.write_all(b"1767225600.000000\n").await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A server that counts how often a write had company, and notes when each request reached it.
+    async fn counting_server(crowded: Arc<AtomicI64>, arrived: Arc<Mutex<Vec<Instant>>>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inside = Arc::new(AtomicI64::new(0));
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (inside, crowded, arrived) = (inside.clone(), crowded.clone(), arrived.clone());
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut rd = Reader::new(rd);
+                    let head = rd.request_head().await.unwrap().unwrap();
+                    let req = rd.request_body(head, 1 << 20).await.unwrap();
+                    arrived.lock().unwrap().push(Instant::now());
+                    let others = inside.fetch_add(1, SeqCst);
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    if writes(&req.method) && (others > 0 || inside.load(SeqCst) > 1) {
+                        crowded.fetch_add(1, SeqCst);
+                    }
+                    inside.fetch_sub(1, SeqCst);
+                    let _ = wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn gate(name: &str, server: SocketAddr) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("uchron-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let journal = Journal::open(&dir, name, &server.to_string()).unwrap();
+        let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
+        let gate = Arc::new(Gate::new(up, journal, 1 << 20));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(gate.clone().serve(listener));
+        (gate, addr, dir)
+    }
+
+    async fn visit(gate: SocketAddr, write: bool, n: usize) -> String {
+        let mut s = TcpStream::connect(gate).await.unwrap();
+        let req = if write {
+            format!("POST /{n} HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+        } else {
+            format!("GET /{n} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_never_has_company_and_every_request_is_numbered_once() {
+        let crowded = Arc::new(AtomicI64::new(0));
+        let server = counting_server(crowded.clone(), Arc::new(Mutex::new(Vec::new()))).await;
+        let (gate, addr, dir) = gate("order", server).await;
+        let visits: Vec<_> = (0..60).map(|n| tokio::spawn(visit(addr, n % 3 == 0, n))).collect();
+        for v in visits {
+            assert!(v.await.unwrap().starts_with("HTTP/1.1 200 OK"));
+        }
+        assert_eq!(crowded.load(SeqCst), 0);
+        gate.close().await;
+        let journal = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        let lines: Vec<Value> = journal.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        for kind in ["q", "a"] {
+            let mut numbers: Vec<u64> =
+                lines.iter().filter(|l| l["k"] == kind).map(|l| l["no"].as_u64().unwrap()).collect();
+            numbers.sort();
+            assert_eq!(numbers, (0..60).collect::<Vec<u64>>());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_reaches_the_server_while_the_gate_is_held() {
+        let arrived = Arc::new(Mutex::new(Vec::new()));
+        let server = counting_server(Arc::new(AtomicI64::new(0)), arrived.clone()).await;
+        let (gate, addr, _) = gate("hold", server).await;
+        let busy = tokio::spawn(async move {
+            for n in 0..120 {
+                visit(addr, n % 2 == 0, n).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ((from, to), held) = gate
+            .hold(|| async {
+                let from = Instant::now();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (from, Instant::now())
+            })
+            .await;
+        busy.await.unwrap();
+        assert!(held.held >= Duration::from_millis(200));
+        let arrived = arrived.lock().unwrap();
+        assert!(arrived.iter().any(|t| *t > to), "visitors went on after the hold");
+        assert!(!arrived.iter().any(|t| *t > from && *t < to), "a request reached the server during the hold");
+    }
+}

@@ -1,0 +1,239 @@
+//! uchron: patch today, effective before the break-in.
+//!
+//! `uchron watch` puts a gate in front of a virtax machine. Every request goes through it in an order that makes the
+//! server's changes certain, and goes into a journal with the machine's own clock around it. `uchron patch` gives
+//! birth to two twins from a point of the machine, patches one, replays the journal into both, compares their
+//! answers with the machine's, and swaps the patched twin in. `uchron undo` swaps back.
+
+mod clock;
+mod compare;
+mod control;
+mod flow;
+mod gate;
+mod http1;
+mod journal;
+mod record;
+mod twin;
+mod virt;
+
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    error::Error,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+const USAGE: &str = "\
+usage:
+  uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
+                         [--twins-net uchron-twins] [--max-body MIB]
+  uchron point <machine>
+  uchron patch <machine> [--from now|POINT] [--swap] [--accept RULES] [--at-once 4]
+                         [--own-size] -- COMMAND...
+  uchron undo <machine>
+  uchron keep <machine>
+  uchron report <machine>
+  uchron hold <machine> --for MS
+  uchron status <machine>
+  uchron version
+
+Every command takes --data DIR: the machine's journal, control socket and reports, ~/.uchron/<machine>
+unless given. Every command but watch asks the running watch.
+
+patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
+into a twin left as it was. With --swap, the patched twin takes the machine's place when the unpatched one
+answered exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the
+default), request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps
+running until undo puts it back or keep clears it away. --at-once is how many reads are replayed at once.
+The twins get every processor the machine may have while they replay, unless --own-size is given.
+
+The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY.";
+
+/// Flags that take no value.
+const SWITCHES: [&str; 2] = ["swap", "own-size"];
+
+struct Args {
+    words: Vec<String>,
+    flags: HashMap<String, String>,
+    /// Everything after `--`.
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn parse(raw: &[String]) -> Res<Self> {
+        let (mut words, mut flags, mut rest, mut it) = (Vec::new(), HashMap::new(), Vec::new(), raw.iter());
+        while let Some(arg) = it.next() {
+            if arg == "--" {
+                rest.extend(it.by_ref().cloned());
+                break;
+            }
+            match arg.strip_prefix("--") {
+                Some(flag) if SWITCHES.contains(&flag) => {
+                    flags.insert(flag.to_string(), String::new());
+                }
+                Some(flag) => {
+                    let (k, v) = match flag.split_once('=') {
+                        Some((k, v)) => (k.to_string(), v.to_string()),
+                        None => (flag.to_string(), it.next().ok_or(format!("--{flag} needs a value"))?.clone()),
+                    };
+                    flags.insert(k, v);
+                }
+                None => words.push(arg.clone()),
+            }
+        }
+        Ok(Args { words, flags, rest })
+    }
+
+    fn word(&self, i: usize, what: &str) -> Res<&str> {
+        self.words.get(i).map(String::as_str).ok_or_else(|| format!("missing <{what}>\n\n{USAGE}").into())
+    }
+
+    fn flag(&self, k: &str) -> Option<&str> {
+        self.flags.get(k).map(String::as_str)
+    }
+
+    fn data(&self, machine: &str) -> PathBuf {
+        match self.flag("data") {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".uchron").join(machine),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let rest = raw.get(1..).unwrap_or_default();
+    let done = match raw.first().map(String::as_str) {
+        Some("watch") => watch(rest).await,
+        Some("patch") => patch(rest).await,
+        Some("hold") => hold(rest).await,
+        Some(command @ ("point" | "undo" | "keep" | "report" | "status")) => simple(command, rest).await,
+        Some("version" | "--version") => {
+            println!("uchron {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = done {
+        eprintln!("uchron: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn watch(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let machine = a.word(0, "machine")?.to_string();
+    let listen: SocketAddr = a.flag("listen").unwrap_or("127.0.0.1:8080").parse()?;
+    let port: u16 = a.flag("port").unwrap_or("80").parse()?;
+    let clock_port: u16 = a.flag("clock-port").unwrap_or("9").parse()?;
+    let max_body = a.flag("max-body").unwrap_or("64").parse::<usize>()? << 20;
+    let twins_net = a.flag("twins-net").unwrap_or("uchron-twins").to_string();
+    // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
+    let virt = virt::Virt::connect().await;
+    let found = match &virt {
+        Ok(v) => v.running(&machine).await,
+        Err(e) => Err(format!("the virtax API does not answer: {e}").into()),
+    };
+    let ip: IpAddr = match a.flag("address") {
+        Some(ip) => ip.parse()?,
+        None => virt::address(found.as_ref().map_err(|e| e.to_string())?)?,
+    };
+    let id = found.as_ref().map(|m| m.id.to_string()).unwrap_or_default();
+    let addr = SocketAddr::new(ip, port);
+    let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4);
+    let skew = clock
+        .read()
+        .await
+        .map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
+        - gate::now();
+    let dir = a.data(&machine);
+    let journal = journal::Journal::open(&dir, &machine, &addr.to_string())?;
+    let gate = Arc::new(gate::Gate::new(gate::Upstream::new(machine.clone(), id, addr, clock), journal, max_body));
+    let flow = match (virt, &found) {
+        (Ok(v), Ok(_)) => {
+            let tail = record::Tail::open(gate.journal_path())?;
+            Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), dir.join("reports"))))
+        }
+        (_, Err(e)) => {
+            eprintln!("uchron: {e}; this gate can hold and tell its status, but cannot patch");
+            None
+        }
+        (Err(_), Ok(_)) => None, // no machine is found without the API
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    control::listen(gate.clone(), flow.clone(), &dir.join("control.sock"))?;
+    eprintln!(
+        "uchron {}: watching {machine} at {addr}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
+        env!("CARGO_PKG_VERSION"),
+        gate.journal_path().display(),
+        if flow.is_some() { format!(", twins on {twins_net}") } else { String::new() }
+    );
+    tokio::select! {
+        served = gate.clone().serve(listener) => served?,
+        () = stop_signal() => {
+            gate.close().await;
+            eprintln!("uchron: stopped cleanly after {} requests", gate.requests());
+        }
+    }
+    Ok(())
+}
+
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// One command to the running watch: what it says on the way goes to stderr, its answer to stdout.
+async fn talk(dir: &Path, command: &str) -> Res<()> {
+    let answer = control::ask(&dir.join("control.sock"), command, |said| eprintln!("uchron: {said}")).await?;
+    println!("{answer}");
+    match answer.get("error").and_then(Value::as_str) {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+async fn simple(command: &str, raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    talk(&a.data(a.word(0, "machine")?), command).await
+}
+
+async fn hold(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let ms: u64 = a.flag("for").ok_or("hold needs --for MS")?.parse()?;
+    talk(&a.data(a.word(0, "machine")?), &format!("hold {ms}")).await
+}
+
+async fn patch(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let machine = a.word(0, "machine")?;
+    if a.rest.is_empty() {
+        return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
+    }
+    let accept = a.flag("accept").unwrap_or("none");
+    flow::Rule::parse(accept)?;
+    let ask = json!({
+        "from": a.flag("from").unwrap_or("now"), "swap": a.flag("swap").is_some(), "accept": accept,
+        "command": a.rest.join(" "), "own_size": a.flag("own-size").is_some(),
+        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
+    });
+    talk(&a.data(machine), &format!("patch {ask}")).await
+}

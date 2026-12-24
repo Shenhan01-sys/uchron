@@ -1,0 +1,572 @@
+//! A machine that is brought up to date by replaying the journal into it, with its clock held at the moment the
+//! original request came in. Used for the twins born from a point, and for the old machine on undo.
+//!
+//! A write is replayed alone, as the gate let it run alone. Reads between two writes are replayed side by side, as
+//! the gate let them run side by side, but one visitor's reads keep their order.
+
+use crate::{
+    clock::Clock,
+    compare::{self, Outcome, Window},
+    gate::{self, Upstream},
+    http1::{Request, Response},
+    record::{Record, Tail},
+};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex as Slot},
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+/// How many requests go into one turn at most, so that a turn's answers fit in memory.
+const LONGEST_TURN: usize = 64;
+
+pub type Tokens = HashMap<Vec<u8>, Vec<u8>>;
+
+/// A request whose answer from this machine differs from the original's in a way nothing explains.
+pub struct Change {
+    pub method: String,
+    pub target: String,
+    /// The request's header names in lower case, so that `--accept header:NAME` can tell whose request it was.
+    pub marks: Vec<String>,
+    pub status: (u16, u16),
+    pub diffs: Vec<(String, String)>,
+}
+
+/// Where the time of the replays went, and how long the original took for the same requests.
+#[derive(Default)]
+struct Spent {
+    clock: Duration,
+    answer: Duration,
+    compare: Duration,
+    original: f64,
+}
+
+/// One answer of this machine, compared with the original's.
+struct Told {
+    out: Outcome,
+    status: u16,
+    answer: Duration,
+    compare: Duration,
+}
+
+/// One visitor's reads on their way, borrowing the records longer than the twin.
+type Lane<'r, 't> = Pin<Box<dyn Future<Output = Vec<(&'r Record, Told)>> + Send + 't>>;
+
+pub struct Twin {
+    pub role: &'static str,
+    pub name: String,
+    pub id: String,
+    pub addr: SocketAddr,
+    pub clock: Clock,
+    /// The original's random tokens and this machine's in their place.
+    tokens: Slot<Tokens>,
+    /// How many reads are replayed at once.
+    at_once: usize,
+    /// The next request to replay.
+    pub next: u64,
+    pub changed: BTreeMap<u64, Change>,
+    pub replayed: u64,
+    times: u64,
+    asked_again: u64,
+    /// How many requests were replayed in the company of others.
+    side_by_side: u64,
+    /// How long the replays took altogether, and the slowest answer.
+    busy: Duration,
+    slowest: (Duration, u64),
+    spent: Spent,
+}
+
+/// Whose request it is, as far as the request tells: the same cookie and credentials mean the same visitor.
+fn visitor(req: &Request) -> Vec<&[u8]> {
+    let named = |k: &str| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization");
+    req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
+}
+
+/// A turn as lanes to run side by side, one for each visitor; a request that names no visitor has its own.
+fn lanes(turn: &[Record]) -> Vec<Vec<&Record>> {
+    let mut lanes: Vec<(Vec<&[u8]>, Vec<&Record>)> = Vec::new();
+    for r in turn {
+        let who = visitor(&r.request);
+        match lanes.iter_mut().find(|(w, _)| !who.is_empty() && *w == who) {
+            Some((_, lane)) => lane.push(r),
+            None => lanes.push((who, vec![r])),
+        }
+    }
+    lanes.into_iter().map(|(_, lane)| lane).collect()
+}
+
+impl Twin {
+    pub fn new(role: &'static str, name: String, id: String, addr: SocketAddr, clock_port: u16, next: u64) -> Self {
+        let clock = Clock::new(SocketAddr::new(addr.ip(), clock_port), 1);
+        Twin {
+            role,
+            name,
+            id,
+            addr,
+            clock,
+            tokens: Slot::new(Tokens::new()),
+            at_once: 1,
+            next,
+            changed: BTreeMap::new(),
+            replayed: 0,
+            times: 0,
+            asked_again: 0,
+            side_by_side: 0,
+            busy: Duration::ZERO,
+            slowest: (Duration::ZERO, 0),
+            spent: Spent::default(),
+        }
+    }
+
+    pub fn at_once(mut self, n: usize) -> Self {
+        self.at_once = n.max(1);
+        self
+    }
+
+    /// Starts from what an earlier replay into the same machine learned.
+    pub fn knowing(mut self, tokens: Tokens) -> Self {
+        self.tokens = Slot::new(tokens);
+        self
+    }
+
+    pub fn tokens(&self) -> Tokens {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Waits until the clock helper and the server inside the machine both answer, a minute at most.
+    pub async fn ready(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let tried = match self.clock.read().await {
+                Ok(_) => tokio::net::TcpStream::connect(self.addr).await.map(drop),
+                Err(e) => Err(e),
+            };
+            match tried {
+                Ok(()) => return Ok(()),
+                Err(e) if Instant::now() > deadline => {
+                    return Err(io::Error::new(e.kind(), format!("{} does not answer after a minute: {e}", self.name)));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
+    fn outgoing(&self, rec: &Record) -> Request {
+        let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mut req = rec.request.clone();
+        req.target = String::from_utf8_lossy(&compare::substitute(&tokens, req.target.as_bytes())).into_owned();
+        for (_, v) in req.headers.iter_mut() {
+            *v = compare::substitute(&tokens, v);
+        }
+        req.body = compare::substitute(&tokens, &req.body);
+        req
+    }
+
+    /// Sends one request, compares the answer, and learns its tokens at once: the same visitor's next one needs them.
+    async fn ask(&self, rec: &Record, window: &Window) -> Told {
+        let sent = Instant::now();
+        let res = match gate::forward(self.addr, &self.outgoing(rec), gate::MAX_BODY).await {
+            Ok(res) => res,
+            // A twin that does not answer has answered differently, and the report says so.
+            Err(e) => Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", self.name)),
+        };
+        let (answer, read) = (sent.elapsed(), Instant::now());
+        let mut out = compare::answers(&rec.response, &res, window);
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).extend(out.tokens.drain(..));
+        Told { out, status: res.status, answer, compare: read.elapsed() }
+    }
+
+    /// One visitor's reads, in their order.
+    async fn lane<'a>(&self, lane: Vec<&'a Record>, window: &Window) -> Vec<(&'a Record, Told)> {
+        let mut told = Vec::with_capacity(lane.len());
+        for rec in lane {
+            told.push((rec, self.ask(rec, window).await));
+        }
+        told
+    }
+
+    fn count(&mut self, no: u64, told: &Told) {
+        self.spent.answer += told.answer;
+        self.spent.compare += told.compare;
+        if told.answer > self.slowest.0 {
+            self.slowest = (told.answer, no);
+        }
+    }
+
+    async fn set_clock(&mut self, secs: f64) -> io::Result<()> {
+        let began = Instant::now();
+        self.clock.set(secs, true).await?;
+        self.spent.clock += began.elapsed();
+        Ok(())
+    }
+
+    /// Replays one request with the clock held where the original's was, and compares the answers.
+    async fn alone(&mut self, rec: &Record, window: &Window) -> io::Result<()> {
+        self.set_clock(rec.t0).await?;
+        let mut told = self.ask(rec, window).await;
+        self.count(rec.no, &told);
+        if !told.out.diffs.is_empty() && !gate::writes(&rec.request.method) {
+            // The page may have been made right as a second or a minute turned: ask again at each later second of
+            // the span the original took.
+            for second in (rec.t0.floor() as i64 + 1)..=(rec.t1.floor() as i64) {
+                self.set_clock(second as f64 + 0.001).await?;
+                let again = self.ask(rec, window).await;
+                self.count(rec.no, &again);
+                if again.out.diffs.is_empty() {
+                    told = again;
+                    self.asked_again += 1;
+                    break;
+                }
+            }
+        }
+        self.times += told.out.times;
+        if !told.out.diffs.is_empty() {
+            let change = Change {
+                method: rec.request.method.clone(),
+                target: rec.request.target.clone(),
+                marks: rec.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect(),
+                status: (rec.response.status, told.status),
+                diffs: told.out.diffs,
+            };
+            self.changed.insert(rec.no, change);
+        }
+        Ok(())
+    }
+
+    /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A
+    /// read whose answer differs in company is asked once more alone, and only that answer counts.
+    async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
+        let began = Instant::now();
+        if let [only] = turn {
+            self.alone(only, window).await?;
+        } else {
+            self.set_clock(turn.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min)).await?;
+            let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
+            for lane in lanes(turn) {
+                at_work.push(Box::pin(self.lane(lane, window)));
+            }
+            let told: Vec<Vec<(&Record, Told)>> = stream::iter(at_work).buffer_unordered(self.at_once).collect().await;
+            let mut told: Vec<(&Record, Told)> = told.into_iter().flatten().collect();
+            told.sort_by_key(|(rec, _)| rec.no);
+            for (rec, told) in told {
+                self.count(rec.no, &told);
+                if told.out.diffs.is_empty() {
+                    self.times += told.out.times;
+                    self.side_by_side += 1;
+                } else {
+                    let changed = self.changed.len();
+                    self.alone(rec, window).await?;
+                    self.asked_again += u64::from(self.changed.len() == changed);
+                }
+            }
+        }
+        self.spent.original += turn.iter().map(|r| r.t1 - r.t0).sum::<f64>();
+        self.next += turn.len() as u64;
+        self.replayed += turn.len() as u64;
+        self.busy += began.elapsed();
+        Ok(())
+    }
+
+    /// Replays every request the journal holds that this machine has not seen, as far as `until`. A request whose
+    /// answer never reaches the journal stops the replay after 10 s instead of waiting for ever.
+    pub async fn catch_up(&mut self, tail: &Mutex<Tail>, until: u64) -> io::Result<()> {
+        let window = tail.lock().await.window.clone();
+        let mut since = Instant::now();
+        while self.next < until {
+            let turn = {
+                let mut t = tail.lock().await;
+                t.poll()?;
+                t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })
+            };
+            if !turn.is_empty() {
+                self.replay(&turn, &window).await?;
+                since = Instant::now();
+            } else if since.elapsed() > Duration::from_secs(10) {
+                let why = format!("request {} is not whole in the journal after 10 s", self.next);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The machine as the gate's upstream, with the tokens it gave in place of the earlier machine's.
+    pub fn upstream(&self) -> Arc<Upstream> {
+        let clock = Clock::new(SocketAddr::new(self.addr.ip(), self.clock.port()), 4);
+        let up = Upstream::new(self.name.clone(), self.id.clone(), self.addr, clock);
+        *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = self.tokens();
+        Arc::new(up)
+    }
+
+    pub fn summary(&self) -> Value {
+        let changed: Vec<Value> = self
+            .changed
+            .iter()
+            .take(50)
+            .map(|(no, c)| {
+                json!({"no": no, "method": c.method, "target": c.target.chars().take(120).collect::<String>(),
+                       "status": [c.status.0, c.status.1], "first": c.diffs.first().map(|(a, b)| json!([a, b])),
+                       "differences": c.diffs.len()})
+            })
+            .collect();
+        json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
+               "timestamps_explained": self.times, "asked_again": self.asked_again, "at_once": self.at_once,
+               "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
+               "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
+               "clock_seconds": self.spent.clock.as_secs_f64(), "answer_seconds": self.spent.answer.as_secs_f64(),
+               "compare_seconds": self.spent.compare.as_secs_f64(), "original_seconds": self.spent.original,
+               "changes": changed})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gate::Gate,
+        http1::{Reader, Request},
+        journal::Journal,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    fn ticket(rng: &mut u64) -> String {
+        (0..20)
+            .map(|i| {
+                *rng ^= *rng << 13;
+                *rng ^= *rng >> 7;
+                *rng ^= *rng << 17;
+                let pick = (*rng % 36) as u8;
+                match i {
+                    0 => (b'a' + pick % 26) as char,
+                    1 => (b'0' + pick % 10) as char,
+                    _ => b"abcdefghijklmnopqrstuvwxyz0123456789"[pick as usize] as char,
+                }
+            })
+            .collect()
+    }
+
+    /// A tiny shop. POST /add sells one more and gives a fresh random ticket, GET /n tells how many were sold, GET
+    /// /t/TICKET tells whether a ticket is real. Two shops opened alike answer alike but for their tickets; a patched
+    /// shop tells the count in other words.
+    async fn shop(seed: u64, patched: bool) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(std::sync::Mutex::new((0u64, Vec::<String>::new(), seed)));
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut rd = Reader::new(rd);
+                    let Ok(Some(head)) = rd.request_head().await else { return };
+                    let Ok(req) = rd.request_body(head, 1 << 20).await else { return };
+                    let (status, cookie, body) = {
+                        let mut st = state.lock().unwrap();
+                        let (sold, tickets, rng) = &mut *st;
+                        let real = |t: &str| t.strip_prefix("/t/").is_some_and(|t| tickets.iter().any(|k| k == t));
+                        match (req.method.as_str(), req.target.as_str()) {
+                            ("POST", "/add") => {
+                                *sold += 1;
+                                let t = ticket(rng);
+                                tickets.push(t.clone());
+                                (200, format!("Set-Cookie: ticket={t}\r\n"), format!("sold {sold}, ticket {t}"))
+                            }
+                            ("GET", "/n") if patched => (200, String::new(), format!("{sold} sold")),
+                            ("GET", "/n") => (200, String::new(), format!("sold {sold}")),
+                            ("GET", t) if real(t) => (200, String::new(), "a real ticket".to_string()),
+                            _ => (404, String::new(), "no such thing".to_string()),
+                        }
+                    };
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let answer =
+                        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{cookie}\r\n{body}", body.len());
+                    let _ = wr.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A clock helper that answers as the one in a machine does, and counts how often it was set.
+    async fn clock_helper(sets: Arc<AtomicU64>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let sets = sets.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = if line.starts_with("B ") {
+                            "1767225600.000000\n"
+                        } else {
+                            sets.fetch_add(1, SeqCst);
+                            "ok\n"
+                        };
+                        let _ = wr.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn ask(method: &str, target: &str) -> Request {
+        Request {
+            method: method.into(),
+            target: target.into(),
+            version: 1,
+            headers: vec![("Host".into(), b"shop".to_vec())],
+            body: Vec::new(),
+            framed: method == "POST",
+        }
+    }
+
+    /// Five requests through a gate in front of a shop: the journal to replay, and the ticket the shop gave first.
+    async fn sold_through_a_gate(name: &str, clock: SocketAddr) -> (Arc<Gate>, String) {
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = shop(1, false).await;
+        let journal = Journal::open(&dir, name, &original.to_string()).unwrap();
+        let up = Upstream::new(name.into(), String::new(), original, Clock::new(clock, 2));
+        let gate = Arc::new(Gate::new(up, journal, 1 << 20));
+        let sold = gate.pass(&ask("POST", "/add")).await;
+        let ticket = String::from_utf8(sold.body).unwrap().rsplit(' ').next().unwrap().to_string();
+        assert_eq!(gate.pass(&ask("GET", &format!("/t/{ticket}"))).await.status, 200);
+        assert_eq!(gate.pass(&ask("GET", "/n")).await.body, b"sold 1");
+        gate.pass(&ask("POST", "/add")).await;
+        assert_eq!(gate.pass(&ask("GET", "/t/nonsense")).await.status, 404);
+        (gate, ticket)
+    }
+
+    async fn replayed(gate: &Gate, into: SocketAddr, clock: SocketAddr) -> Twin {
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        let until = {
+            let mut t = tail.lock().await;
+            t.poll().unwrap();
+            t.complete
+        };
+        assert_eq!(until, 5, "every request is whole in the journal");
+        let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0);
+        twin.catch_up(&tail, until).await.unwrap();
+        twin
+    }
+
+    #[tokio::test]
+    async fn a_twin_replays_the_journal_and_is_given_its_own_tickets_in_place_of_the_originals() {
+        let sets = Arc::new(AtomicU64::new(0));
+        let clock = clock_helper(sets.clone()).await;
+        let (gate, ticket) = sold_through_a_gate("same", clock).await;
+        let twin = replayed(&gate, shop(2, false).await, clock).await;
+        assert_eq!((twin.replayed, twin.next, twin.changed.len()), (5, 5, 0));
+        let tokens = twin.tokens();
+        let theirs = tokens.get(ticket.as_bytes()).expect("the original's ticket has a twin");
+        assert_ne!(theirs, ticket.as_bytes());
+        assert_eq!(sets.load(SeqCst), 5, "the twin's clock was set before every request");
+    }
+
+    #[tokio::test]
+    async fn a_patched_twin_differs_exactly_where_the_patch_changed_an_answer() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let (gate, _) = sold_through_a_gate("patched", clock).await;
+        let twin = replayed(&gate, shop(3, true).await, clock).await;
+        assert_eq!(twin.changed.keys().copied().collect::<Vec<u64>>(), vec![2]);
+        let change = &twin.changed[&2];
+        assert_eq!((change.target.as_str(), change.status), ("/n", (200, 200)));
+        assert_eq!(twin.upstream().tokens.lock().unwrap().len(), twin.tokens().len(), "a swap carries the tickets on");
+    }
+
+    /// What a slow server saw: every request with the moments it came in and was answered.
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Instant, Instant)>>>;
+
+    /// A server that takes 30 ms for every answer and notes who was inside together.
+    async fn slow_server(seen: Seen) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let came = Instant::now();
+                    let (rd, mut wr) = s.into_split();
+                    let mut rd = Reader::new(rd);
+                    let Ok(Some(head)) = rd.request_head().await else { return };
+                    let Ok(req) = rd.request_body(head, 1 << 20).await else { return };
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    seen.lock().unwrap().push((format!("{} {}", req.method, req.target), came, Instant::now()));
+                    let _ = wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_run_side_by_side_but_a_write_runs_alone_and_a_visitor_keeps_the_order() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-side", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = slow_server(Seen::default()).await;
+        let journal = Journal::open(&dir, "side", &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(
+            Upstream::new("side".into(), String::new(), original, Clock::new(clock, 2)),
+            journal,
+            1 << 20,
+        ));
+        let by = |who: &str, method: &str, target: &str| {
+            let mut req = ask(method, target);
+            req.headers.push(("Cookie".into(), who.as_bytes().to_vec()));
+            req
+        };
+        for req in [
+            by("ana", "GET", "/ana1"),
+            by("ana", "GET", "/ana2"),
+            by("budi", "GET", "/budi"),
+            ask("GET", "/nobody"),
+            by("ana", "POST", "/write"),
+            by("budi", "GET", "/after1"),
+            ask("GET", "/after2"),
+        ] {
+            gate.pass(&req).await;
+        }
+        let (seen, tail) = (Seen::default(), Mutex::new(Tail::open(gate.journal_path()).unwrap()));
+        tail.lock().await.poll().unwrap();
+        let into = slow_server(seen.clone()).await;
+        let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0).at_once(4);
+        twin.catch_up(&tail, 7).await.unwrap();
+        assert_eq!((twin.replayed, twin.next, twin.changed.len(), twin.side_by_side), (7, 7, 0, 6));
+        let seen = seen.lock().unwrap();
+        let span = |what: &str| seen.iter().find(|s| s.0 == what).map(|s| (s.1, s.2)).unwrap();
+        let together = |a: &str, b: &str| span(a).0 < span(b).1 && span(b).0 < span(a).1;
+        assert!(together("GET /ana1", "GET /budi") && together("GET /budi", "GET /nobody"), "reads run side by side");
+        assert!(span("GET /ana1").1 <= span("GET /ana2").0, "one visitor's reads keep their order");
+        for other in seen.iter().filter(|s| s.0 != "POST /write") {
+            assert!(!together("POST /write", &other.0), "{} ran beside the write", other.0);
+        }
+        assert!(together("GET /after1", "GET /after2"));
+    }
+
+    #[tokio::test]
+    async fn side_by_side_finds_the_same_change_as_one_at_a_time() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let (gate, _) = sold_through_a_gate("side-patched", clock).await;
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        let into = shop(3, true).await;
+        let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0).at_once(4);
+        twin.catch_up(&tail, 5).await.unwrap();
+        assert_eq!(twin.changed.keys().copied().collect::<Vec<u64>>(), vec![2]);
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "uchron-clock"
+description = "Guest helper for uchron: reads, sets and holds the machine's wall clock while a request is replayed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
