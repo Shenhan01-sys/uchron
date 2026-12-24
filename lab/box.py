@@ -37,8 +37,8 @@ def machines():
     return vx("machine", "list")["machines"]
 
 
-def inside(machine, *command, stdin=None):
-    return vx("machine", "exec", *(["--input"] if stdin else []), machine, "--", *command, stdin=stdin, as_json=False)
+def inside(machine, *command, stdin=None, timeout=300):
+    return vx("machine", "exec", *(["--input"] if stdin else []), machine, "--", *command, stdin=stdin, as_json=False, timeout=timeout)
 
 
 def address(machine):
@@ -85,7 +85,7 @@ def build_parent():
     packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *parts, str(CLOCK), str(LAB / "machine/setup.sh"),
                              str(LAB / "machine/site.conf"), str(LAB / "machine/dump.py")], capture_output=True, check=True)
     inside(parent, "tar", "x", "-C", "/root", stdin=packed.stdout)
-    log("installing the shop:", inside(parent, "bash", "/root/lab/setup.sh").decode().strip().splitlines()[-1:])
+    log("installing the shop:", inside(parent, "bash", "/root/lab/setup.sh", timeout=1200).decode().strip().splitlines()[-1:])
     ip = address(parent)
     wait_port(ip, 80), wait_port(ip, 9)
     owner = Visitor(0, (ip, 80), Ledger(), threading.Event())

@@ -7,7 +7,11 @@ version=${VIRTAX_VERSION:-0.1.18}
 work=${LAB_DIR:-$HOME/virtax-lab}
 arch=$(uname -m)
 
+pool=${POOL_SIZE:-12GiB}
 [ -c /dev/kvm ] || { echo "no /dev/kvm: this server cannot run virtual machines" >&2; exit 1; }
+# Below 20 GiB free, virtax holds back every write of its machines, and they stop at their first one without a word.
+free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+[ "$free" -ge $((20 + ${pool%GiB})) ] || { echo "only $free GiB of the disk is free: virtax keeps 20, and the lab needs $pool" >&2; exit 1; }
 sudo -n true
 read -r card addr < <(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++){if($i=="dev")d=$(i+1);if($i=="src")s=$(i+1)}} END{print d,s}')
 
@@ -36,7 +40,7 @@ chmod +x "$installer"
 if [ ! -f cluster.toml ]; then
   "./$installer" init --example single-node
   sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" -e "s/192\.0\.2\.10/$addr/g" \
-    -e "s/^version = \"latest\"/version = \"$version\"/" -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"${POOL_SIZE:-12GiB}\"/" cluster.toml
+    -e "s/^version = \"latest\"/version = \"$version\"/" -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"$pool\"/" cluster.toml
 fi
 "./$installer" up cluster.toml
 curl -fsSL "$releases/install-vx.sh" | VIRTAX_VERSION=$version sh

@@ -53,6 +53,13 @@ jobs:
           grep -m1 "model name" /proc/cpuinfo
           ls -l /dev/kvm
           chmod +x target/release/*
+      - name: Make room, virtax keeps 20 GiB of the disk free
+        run: |
+          for unused in /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /usr/share/dotnet /opt/hostedtoolcache; do
+            sudo rm -rf "$unused" &
+          done
+          wait
+          df -h /
       - name: Install virtax, fetch the shop's parts
         run: |
           lab/fetch.sh &

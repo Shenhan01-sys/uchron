@@ -1,7 +1,7 @@
 # The lab
 
 A real shop, real updates, and visitors who keep coming. Everything is built from nothing, so anybody can run it on a
-throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm` and passwordless sudo:
+throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm`, passwordless sudo and 32 GiB of free disk:
 
 ```console
 $ cargo build --release
