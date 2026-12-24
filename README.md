@@ -29,7 +29,7 @@ This is the report on the nginx update that Ubuntu published, and pulled back th
 lab-shop run 1: the patch changed 11 answers, not all of them accepted: nothing swapped
 
   patch    sha256sum /usr/sbin/nginx && nginx -s stop; for i in $(seq 100); do pgr…
-  replay   34 requests since pnt_d278455b611bf78fe72e, in 14 s
+  replay   34 requests since pnt_0133ea9e9462a16a0f0d, in 14 s
   witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted
   patched  the patched twin changed 11 answers, in 1 group:
 
@@ -54,7 +54,23 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - a gate that is stopped and started again, before a patch and after it;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work.
 
-The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers.
+The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers. On 25 December each
+was done three times, and so were the two that measure speed, every time on a new one. All 21 rounds passed: 905 tasks
+the shop had promised to keep, none lost and none doubled, and not one answer in which an unpatched twin differed from
+the machine.
+
+| What visitors waited for | Fastest | Middle | Slowest |
+|---|---|---|---|
+| a point being taken | 105 ms | 370 ms | 626 ms |
+| the patched machine taking over | 2 ms | 28 ms | 146 ms |
+| undo | 4 ms | 5 ms | 13 ms |
+
+At 16 requests a second, the twins replayed 45 seconds of visits in 8 to 11 seconds.
+
+## What it costs
+
+A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
+waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
 
 ## What it cannot do
 
