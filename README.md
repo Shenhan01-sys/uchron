@@ -26,9 +26,10 @@ $ uchron undo shop
 ## Status
 
 Early work, made during the virtax holiday hackathon (21 December 2026 to 2 January 2027). It handles HTTP/1.1 without
-TLS. The twins cannot fetch anything, so what a patch needs is carried in with `--with`. [`lab/`](lab) builds a real application (Kanboard, unchanged) and lets two real nginx updates through uchron: the
-one Ubuntu pulled back the same day because static files turned into 404s, which uchron must refuse, and the one that
-works. The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on a clean server.
+TLS. The twins cannot fetch anything, so what a patch needs is carried in with `--with`. [`lab/`](lab) builds a real
+application (Kanboard, unchanged) and lets two real nginx updates through uchron: the one Ubuntu pulled back the same
+day because static files turned into 404s, which uchron must refuse, and the one that works. The [x86-64
+workflow](.github/workflows/x86-64.yml) does all of that from nothing on a clean server.
 
 ## The name
 
