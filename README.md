@@ -36,14 +36,16 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - the nginx update that works: uchron must swap it in, and undo must swap back;
 - a patch that comes after the break-in, put in from a point before it: what the intruder did must never have happened,
   and nothing a visitor did may be lost;
-- a gate that starts again after a swap: it must stay with the patched machine.
+- a gate that is stopped and started again, before a patch and after it;
+- a web server that goes away for a while, and a gate that is killed in the middle of its work.
 
 The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers.
 
 ## What it cannot do
 
 - **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
-- **Reach back before it watched.** There must be a point from before the break-in, and a journal since.
+- **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
+  is stopped, or killed, goes on with both when it starts again.
 - **Follow an application beyond its own machine.** The twins have no way out. An application that asks another server
   for part of its answers will answer differently there, and uchron then refuses to swap.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
@@ -51,7 +53,7 @@ The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothin
 - **Test what nobody asked for.** Only the requests in the journal are replayed.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today.
 
-The journal holds passwords and customers' data. Only its owner may read it, and nothing deletes old journals yet.
+The journal holds passwords and customers' data. Only its owner may read it, and nothing shortens it yet.
 
 ## The name
 

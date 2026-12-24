@@ -46,6 +46,8 @@ usage:
 Every command takes --data DIR: the machine's journal, control socket and reports, ~/.uchron/<machine>
 unless given. Every command but watch asks the running watch.
 
+watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
+
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
@@ -183,31 +185,39 @@ async fn watch(raw: &[String]) -> Res<()> {
         .await
         .map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
         - gate::now();
-    let journal = journal::Journal::open(&dir, &name, &addr.to_string())?;
     let up = gate::Upstream::new(name.clone(), id, addr, clock);
-    let mut replaced = None;
+    let (journal, tail) = journal::Journal::open(&dir, &name, &up.is(), &addr.to_string())?;
+    let mut kept = None;
     if let (Ok(v), Some(l)) = (&virt, last) {
-        *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = l.tokens;
-        if let Some(old) = &l.replaced
-            && let Ok(m) = v.runs(&old.id).await
-        {
-            let addr = SocketAddr::new(virt::address(&m)?, port);
-            let clock = clock::Clock::new(SocketAddr::new(addr.ip(), clock_port), 4);
-            replaced = Some(Arc::new(gate::Upstream::new(m.name.clone(), old.id.clone(), addr, clock)));
-        }
+        *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = l.answers.tokens;
         if name != machine {
             eprintln!("uchron: {name} answers in the place of {machine} since an earlier swap");
         }
-        if let Some(old) = &replaced {
-            eprintln!("uchron: {} still runs, but can no longer be put back; uchron keep clears it away", old.name);
+        if let Some(old) = l.replaced
+            && let Ok(m) = v.runs(&old.id).await
+        {
+            let from = l.from.filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
+            eprintln!("uchron: {} waits for undo or keep", old.name);
+            let addr = SocketAddr::new(virt::address(&m)?, port);
+            let clock = clock::Clock::new(SocketAddr::new(addr.ip(), clock_port), 4);
+            let tokens = old.tokens;
+            let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
+            *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
+            // The machine that took its place got its way out, and it got none itself. Any other net it has stays shut.
+            let mut ways = v.ways_out(&old.id).await?;
+            if let (Some(shut), Some((_, egress))) = (ways.first_mut(), v.ways_out(&up.id).await?.into_iter().next()) {
+                shut.1 = egress;
+            }
+            kept = Some(flow::Kept { old, from, ways });
         }
     }
-    let gate = Arc::new(gate::Gate::new(up, journal, max_body));
+    if tail.next > 0 {
+        let (requests, points) = (tail.next, tail.points.len());
+        eprintln!("uchron: the journal goes on after {requests} requests, and its {points} points can be used");
+    }
+    let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body));
     let flow = match (virt, &found) {
-        (Ok(v), Ok(_)) => {
-            let tail = record::Tail::open(gate.journal_path())?;
-            Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), &dir, replaced)))
-        }
+        (Ok(v), Ok(_)) => Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), &dir, kept))),
         (_, Err(e)) => {
             eprintln!("uchron: {e}; this gate can hold and tell its status, but cannot patch");
             None
@@ -225,7 +235,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     tokio::select! {
         served = gate.clone().serve(listener) => served?,
         () = stop_signal() => {
-            gate.close().await;
+            let _closed = gate.close().await;
             eprintln!("uchron: stopped cleanly after {} requests", gate.requests());
         }
     }

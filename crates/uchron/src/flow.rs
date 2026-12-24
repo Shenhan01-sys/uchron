@@ -98,9 +98,9 @@ fn expected(twin: &Twin, rules: &[Rule]) -> bool {
     twin.changed.iter().all(|(no, c)| rules.iter().any(|r| r.covers(*no, c)))
 }
 
-/// Whether nothing at all speaks for the patch: no request was replayed, and the operator did not say that is fine.
+/// Whether nothing at all speaks for the patch: no request was replayed and compared, and the operator did not say that is fine.
 fn unseen(twin: &Twin, rules: &[Rule]) -> bool {
-    twin.replayed == 0 && !rules.iter().any(|r| matches!(r, Rule::All))
+    twin.replayed == twin.unknown && !rules.iter().any(|r| matches!(r, Rule::All))
 }
 
 pub struct PatchAsk {
@@ -117,13 +117,14 @@ pub struct PatchAsk {
     pub at_once: usize,
 }
 
-/// The machine a swap replaced, kept running for undo, and the first request it did not see. A swap an earlier gate
-/// made has no such number: that gate's journal is set aside, so undo cannot replay what the machine missed.
-struct Kept {
-    old: Arc<Upstream>,
-    from: Option<u64>,
+/// The machine a swap replaced, kept running for undo.
+pub struct Kept {
+    pub old: Arc<Upstream>,
+    /// The first request it did not see. Not known when the journal of the gate that swapped was set aside: undo then
+    /// cannot replay what the machine missed.
+    pub from: Option<u64>,
     /// What it could send out before the swap: while it waits it may send nothing.
-    ways: WaysOut,
+    pub ways: WaysOut,
 }
 
 struct Verdict {
@@ -165,15 +166,8 @@ fn last_run(reports: &Path) -> u64 {
 }
 
 impl Flow {
-    /// `replaced` is the machine that a swap of an earlier gate replaced, when it still waits.
-    pub fn new(
-        gate: Arc<Gate>,
-        virt: Virt,
-        tail: Tail,
-        twins_net: String,
-        dir: &Path,
-        replaced: Option<Arc<Upstream>>,
-    ) -> Self {
+    /// `kept` is the machine that a swap of an earlier gate replaced, when it still waits.
+    pub fn new(gate: Arc<Gate>, virt: Virt, tail: Tail, twins_net: String, dir: &Path, kept: Option<Kept>) -> Self {
         let reports = dir.join("reports");
         Flow {
             gate,
@@ -182,7 +176,7 @@ impl Flow {
             twins_net,
             serving: Serving::at(dir),
             one: Mutex::new(()),
-            kept: Mutex::new(replaced.map(|old| Kept { old, from: None, ways: Vec::new() })),
+            kept: Mutex::new(kept),
             runs: AtomicU64::new(last_run(&reports)),
             reports,
         }
@@ -397,7 +391,9 @@ impl Flow {
                 k.clock.set(up.clock.read().await?, false).await?;
                 self.virt.let_out(&k.id, same_way.into_iter().collect()).await?;
                 let new = k.upstream();
-                self.serving.write(&new, Some(up)).map_err(|e| format!("the swap could not be written down: {e}"))?;
+                self.serving
+                    .write(&new, Some((up, Some(until))))
+                    .map_err(|e| format!("the swap could not be written down: {e}"))?;
                 let old = self.gate.set_upstream(new);
                 *self.kept.lock().await = Some(Kept { old, from: Some(until), ways: kept });
                 Res::Ok(Ok(()))
@@ -432,8 +428,8 @@ impl Flow {
             Some(Kept { old, from: Some(from), ways }) => (old.clone(), *from, ways.clone()),
             Some(Kept { old, from: None, .. }) => {
                 return Err(format!(
-                    "uchron watch was started again since the swap, so what {} missed can no longer be replayed into \
-                     it. It still runs; uchron keep clears it away",
+                    "the journal since the swap is not at hand, so what {} missed cannot be replayed into it. It still \
+                     runs; uchron keep clears it away",
                     old.name
                 )
                 .into());
@@ -445,10 +441,13 @@ impl Flow {
             .knowing(learned)
             .at_once(AT_ONCE);
         say(to, format!("replaying into {} what {} answered from request {from} on", old.name, current.name));
+        // Should this gate break off now, the next one must not replay a second time what the machine gets here.
+        self.serving.write(&current, Some((&up, None)))?;
         let held = match self.bring_back(&mut old, &current, &ways).await {
             Ok(held) => held,
             Err(e) => {
                 *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = old.tokens();
+                let _ = self.serving.write(&current, Some((&up, Some(old.next))));
                 *self.kept.lock().await = Some(Kept { old: up.clone(), from: Some(old.next), ways });
                 return Err(e);
             }
@@ -456,6 +455,10 @@ impl Flow {
         *self.kept.lock().await = None;
         let left = self.virt.remove(&current.id).await;
         say(to, format!("{} answers again; {} is cleared away", old.name, current.name));
+        if !old.changed.is_empty() {
+            let (n, name) = (old.changed.len(), &old.name);
+            say(to, format!("{name} answered {n} requests otherwise than visitors were told since the swap"));
+        }
         Ok(json!({"undone": true, "machine": old.name, "removed": current.name, "left_behind": left,
                   "visitors_waited_ms": held.whole().as_secs_f64() * 1e3, "old": old.summary()}))
     }

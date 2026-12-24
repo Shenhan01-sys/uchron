@@ -157,13 +157,25 @@ pub fn text(r: &Value) -> String {
             r["seconds"].as_f64().unwrap_or(0.0)
         ),
         match changed(control) {
-            0 if control["replayed"].as_u64() > Some(0) => {
+            0 if control["replayed"].as_u64() > control["unknown"].as_u64().or(Some(0)) => {
                 "  witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted".into()
             }
-            0 => "  witness  nothing was replayed, so nothing shows whether to trust it".into(),
+            0 => "  witness  nothing was replayed and compared, so nothing shows whether to trust it".into(),
             n => format!("  witness  the unpatched twin changed {}: DO NOT TRUST THIS REPLAY", count(n, "answer")),
         },
     ];
+    let (unknown, never) =
+        (candidate["unknown"].as_u64().unwrap_or(0), candidate["never_arrived"].as_u64().unwrap_or(0));
+    if unknown + never > 0 {
+        out.insert(
+            4,
+            format!(
+                "  silence  {} had no answer to compare with: {unknown} replayed all the same, {never} left out, \
+                 because the machine never got them",
+                count(unknown + never, "request")
+            ),
+        );
+    }
     let groups = candidate["groups"].as_array().cloned().unwrap_or_default();
     if changed(candidate) == 0 {
         out.push("  patched  the patched twin answered exactly as the machine did".into());

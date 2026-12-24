@@ -48,6 +48,11 @@ impl Upstream {
         Upstream { name, id, addr, clock, tokens: std::sync::Mutex::new(Default::default()) }
     }
 
+    /// What tells this machine from every other in the journal: its id, or its address when virtax does not know it.
+    pub fn is(&self) -> String {
+        if self.id.is_empty() { self.addr.to_string() } else { self.id.clone() }
+    }
+
     /// The request as this machine must get it: a visitor's token from an earlier machine becomes this one's.
     fn translate(&self, req: &Request) -> Option<Request> {
         let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,10 +112,11 @@ pub fn writes(method: &str) -> bool {
 }
 
 impl Gate {
-    pub fn new(upstream: Upstream, journal: Journal, max_body: usize) -> Self {
+    /// `next` is the number the journal gives its next request.
+    pub fn new(upstream: Upstream, journal: Journal, next: u64, max_body: usize) -> Self {
         Gate {
             order: RwLock::new(()),
-            next: AtomicU64::new(0),
+            next: AtomicU64::new(next),
             upstream: Slot::new(Arc::new(upstream)),
             journal,
             max_body,
@@ -184,18 +190,19 @@ impl Gate {
             Err(e) => Response::own(503, "Service Unavailable", &format!("the journal cannot be written: {e}")),
             Ok(()) => {
                 let translated = up.translate(req);
-                let answer = forward(up.addr, translated.as_ref().unwrap_or(req), self.max_body).await;
-                let t1 = up.clock.read().await.ok();
-                let g1 = self.since();
+                let (reached, answer) = match connect(up.addr).await {
+                    Ok(sock) => (true, ask(sock, translated.as_ref().unwrap_or(req), self.max_body).await),
+                    Err(e) => (false, Err(e)),
+                };
                 match answer {
                     Ok(res) => {
-                        self.journal.answer(no, t1, g1, &res, None);
+                        let t1 = up.clock.read().await.ok();
+                        self.journal.answer(no, t1, self.since(), &res);
                         res
                     }
                     Err(e) => {
-                        let res = Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", up.name));
-                        self.journal.answer(no, t1, g1, &res, Some(&e.to_string()));
-                        res
+                        self.journal.silence(no, reached, &e.to_string());
+                        Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", up.name))
                     }
                 }
             }
@@ -230,7 +237,7 @@ impl Gate {
     /// inside when the machine changes.
     pub fn set_upstream(&self, up: Arc<Upstream>) -> Arc<Upstream> {
         let next = self.next.load(SeqCst);
-        self.journal.swap(next, &up.name);
+        self.journal.swap(next, &up.name, &up.is());
         std::mem::replace(&mut *self.upstream.write().unwrap_or_else(|e| e.into_inner()), up)
     }
 
@@ -242,10 +249,12 @@ impl Gate {
         self.next.load(SeqCst)
     }
 
-    /// Lets every request inside finish and writes the journal out, for a clean stop.
-    pub async fn close(&self) {
-        let _closed = self.order.write().await;
+    /// Lets every request inside finish and writes the journal out, for a clean stop. The gate stays closed for as
+    /// long as what this gives is kept.
+    pub async fn close(&self) -> RwLockWriteGuard<'_, ()> {
+        let closed = self.order.write().await;
         self.journal.sync();
+        closed
     }
 
     pub fn status(&self) -> Value {
@@ -263,9 +272,16 @@ impl Gate {
 
 /// Sends one request to the server on a connection of its own and reads the whole answer.
 pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
-    let sock = timeout(CONNECT, TcpStream::connect(addr))
+    ask(connect(addr).await?, req, max).await
+}
+
+async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    timeout(CONNECT, TcpStream::connect(addr))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no connection within 5 s"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no connection within 5 s"))?
+}
+
+async fn ask(sock: TcpStream, req: &Request, max: usize) -> io::Result<Response> {
     let _ = sock.set_nodelay(true);
     let (rd, mut wr) = sock.into_split();
     wr.write_all(&req.encode()).await?;
@@ -329,9 +345,9 @@ mod tests {
     async fn gate(name: &str, server: SocketAddr) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("uchron-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let journal = Journal::open(&dir, name, &server.to_string()).unwrap();
         let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
-        let gate = Arc::new(Gate::new(up, journal, 1 << 20));
+        let (journal, tail) = Journal::open(&dir, name, &up.is(), &server.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, tail.next, 1 << 20));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(gate.clone().serve(listener));
@@ -361,7 +377,7 @@ mod tests {
             assert!(v.await.unwrap().starts_with("HTTP/1.1 200 OK"));
         }
         assert_eq!(crowded.load(SeqCst), 0);
-        gate.close().await;
+        let _closed = gate.close().await;
         let journal = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
         let lines: Vec<Value> = journal.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         for kind in ["q", "a"] {

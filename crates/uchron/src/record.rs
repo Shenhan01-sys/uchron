@@ -11,9 +11,20 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Seek, SeekFrom},
     path::Path,
 };
+
+/// What is known of how the server answered a request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fate {
+    Answered,
+    /// It may have reached the application, but its answer is not known, or only says that the application did not
+    /// answer. It is replayed, because it may have changed something, and nothing is compared.
+    Unknown,
+    /// It never reached the server, so a replay leaves it out.
+    Never,
+}
 
 /// One request as the server got it, the answer it gave, and the machine's clock before and after.
 #[derive(Clone)]
@@ -23,6 +34,7 @@ pub struct Record {
     pub t1: f64,
     pub request: Request,
     pub response: Response,
+    pub fate: Fate,
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
@@ -38,8 +50,18 @@ pub struct Tail {
     records: BTreeMap<u64, Record>,
     /// How many requests have both halves written, counted from 0 without a gap.
     pub complete: u64,
+    /// The number after the highest one seen.
+    pub next: u64,
+    /// The machine that answers since the newest `start` or `swap` line.
+    pub machine: Option<String>,
     pub points: Vec<Point>,
+    /// The first request the machine that answers now got, when a swap put it in.
+    pub swapped: Option<u64>,
     pub window: Window,
+    /// Where the last whole line ends.
+    whole: u64,
+    /// The latest time any machine told, for a request whose own time is not known.
+    latest: f64,
 }
 
 fn bad(why: impl Into<String>) -> io::Error {
@@ -60,16 +82,21 @@ fn body(v: &Value) -> io::Result<Vec<u8>> {
     STANDARD.decode(v.as_str().unwrap_or_default()).map_err(|e| bad(format!("a body is not base64: {e}")))
 }
 
-fn record(q: &Value, a: &Value) -> io::Result<Record> {
-    let no = q["no"].as_u64().ok_or_else(|| bad("a request without a number"))?;
+/// Both halves of request `no` as one. A time that is not known is taken to be `latest`.
+fn record(no: u64, q: &Value, a: &Value, latest: f64) -> io::Result<Record> {
     let (t0, t1) = (q["t0"].as_f64(), a["t1"].as_f64());
-    let (Some(t0), Some(t1)) = (t0, t1) else {
-        return Err(bad(format!("request {no} has no machine time, so it cannot be replayed faithfully")));
+    let silent = matches!(a["s"].as_u64(), None | Some(502..=504));
+    let fate = match a["never"].as_bool() {
+        Some(true) => Fate::Never,
+        _ if silent || !a["e"].is_null() || t0.is_none() || t1.is_none() => Fate::Unknown,
+        _ => Fate::Answered,
     };
+    let t0 = t0.unwrap_or(latest);
     Ok(Record {
         no,
         t0,
-        t1,
+        t1: t1.unwrap_or(t0).max(t0),
+        fate,
         request: Request {
             method: q["m"].as_str().unwrap_or_default().to_string(),
             target: q["u"].as_str().unwrap_or_default().to_string(),
@@ -95,9 +122,26 @@ impl Tail {
             halves: HashMap::new(),
             records: BTreeMap::new(),
             complete: 0,
+            next: 0,
+            machine: None,
             points: Vec::new(),
+            swapped: None,
             window: Window::default(),
+            whole: 0,
+            latest: 0.0,
         })
+    }
+
+    /// Goes back to the end of the last whole line, and tells where that is: what comes after it was never finished.
+    pub fn back_to_whole(&mut self) -> io::Result<u64> {
+        self.partial.clear();
+        self.reader.seek(SeekFrom::Start(self.whole))
+    }
+
+    /// Every request that got a number but no second half, and whether its first half is there.
+    pub fn unanswered(&self) -> Vec<(u64, bool)> {
+        let open = (self.complete..self.next).filter(|no| !self.records.contains_key(no));
+        open.map(|no| (no, self.halves.get(&no).is_some_and(|h| h.0.is_some()))).collect()
     }
 
     /// Reads whatever the gate wrote since the last call. A line still being written waits for the next call.
@@ -109,18 +153,27 @@ impl Tail {
             }
             let full = std::mem::take(&mut self.partial);
             let v: Value = serde_json::from_slice(&full).map_err(|e| bad(format!("a journal line: {e}")))?;
+            self.whole += full.len() as u64;
+            self.next = self.next.max(v["next"].as_u64().unwrap_or(0)).max(v["no"].as_u64().map_or(0, |no| no + 1));
             match v["k"].as_str() {
                 Some(k @ ("q" | "a")) => {
                     let no = v["no"].as_u64().ok_or_else(|| bad("a journal line without a number"))?;
+                    let never = v["never"] == true;
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
                         halves.0 = Some(v)
                     } else {
                         halves.1 = Some(v)
                     }
+                    if never && halves.0.is_none() {
+                        halves.0 = Some(Value::Null); // it could not even be written down before it was turned away
+                    }
                     if let Some((Some(q), Some(a))) = self.halves.get(&no) {
-                        let r = record(q, a)?;
-                        self.window.add(r.t0, r.t1);
+                        let r = record(no, q, a, self.latest)?;
+                        if r.fate == Fate::Answered {
+                            self.window.add(r.t0, r.t1);
+                            self.latest = self.latest.max(r.t1);
+                        }
                         self.records.insert(no, r);
                         self.halves.remove(&no);
                     }
@@ -129,6 +182,13 @@ impl Tail {
                     id: v["id"].as_str().unwrap_or_default().to_string(),
                     next: v["next"].as_u64().unwrap_or(0),
                 }),
+                Some(k @ ("start" | "swap")) => {
+                    self.machine = v["is"].as_str().map(String::from);
+                    if k == "swap" {
+                        self.swapped = v["next"].as_u64();
+                    }
+                    self.latest = self.latest.max(v["at"].as_f64().unwrap_or(0.0));
+                }
                 _ => {}
             }
             while self.records.contains_key(&self.complete) {
@@ -143,7 +203,7 @@ impl Tail {
     pub fn turn(&self, no: u64, until: u64, longest: usize) -> Vec<Record> {
         let mut turn: Vec<Record> = Vec::new();
         for r in (no..until).map_while(|n| self.records.get(&n)).take(longest) {
-            let alone = gate::writes(&r.request.method);
+            let alone = gate::writes(&r.request.method) || r.fate != Fate::Answered;
             if turn.first().is_some_and(|f| alone || f.t0.floor() != r.t0.floor()) {
                 break;
             }

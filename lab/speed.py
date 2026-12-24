@@ -3,24 +3,16 @@
 replayed into two twins that nobody patched: one request at a time, and with reads side by side, as uchron does it by
 default. Nothing was patched, so every changed answer is a mistake of uchron's. Then a real update goes in while busy
 visitors keep coming, and the twins must still catch up and swap."""
-import json
-import subprocess
 import sys
 import threading
 import time
 
-from box import LAB, clear, log, machines, open_shop, promises
-from round import DATA, PORT, close_gate, journal, open_gate, package, uchron, update
+from box import clear, log, machines, promises
+from round import PORT, begin, close_gate, finish, five_visitors, journal, open_gate, package, uchron, update
 from visitors import Ledger, Visitor, warm_up
 
 RECORD, PAUSE = 45, 0.45
 WAYS = {"one at a time": ["--at-once", "1"], "side by side": []}
-
-
-def busy(seed, ledger, leave):
-    people = [Visitor(n, ("127.0.0.1", PORT), ledger, leave, PAUSE, seed) for n in range(5)]
-    [p.start() for p in people]
-    return people
 
 
 def catching_up(report):
@@ -36,20 +28,15 @@ def told(twin):
 
 
 def play(seed):
-    clear()
-    subprocess.run(["rm", "-rf", str(DATA)], check=True)
-    DATA.mkdir(parents=True)
-    _, ip = open_shop()
+    begin()
     gate = open_gate()
     try:
         warm_up(Visitor(7, ("127.0.0.1", PORT), Ledger(), threading.Event()))
-        ledger, leave = Ledger(), threading.Event()
-        people = busy(seed, ledger, leave)
+        go_home = five_visitors(Ledger(), PAUSE, seed)
         time.sleep(5)
         point = uchron("point")
         time.sleep(RECORD)
-        leave.set()
-        [p.join(150) for p in people]
+        go_home()
         asked, answered = journal()
         mine = [n for n in asked if n >= point["next"]]
         span = max(answered[n]["t1"] for n in mine) - min(asked[n]["t0"] for n in mine)
@@ -62,15 +49,14 @@ def play(seed):
             replays[way] = {"seconds": catching_up(report), "control": told(report.get("control") or {}),
                             "candidate": told(report.get("candidate") or {}), "error": report.get("error")}
             log(way, replays[way]["seconds"], "s")
-        ledger, leave = Ledger(), threading.Event()
-        people = busy(seed + 50, ledger, leave)
+        ledger = Ledger()
+        go_home = five_visitors(ledger, PAUSE, seed + 50)
         time.sleep(5)
         before, began = ledger.requests, time.time()
         report = uchron("patch", "--json", "--swap", "--with", str(package("good")), "--", update("good"))
         rate = (ledger.requests - before) / (time.time() - began)
         time.sleep(5)
-        leave.set()
-        [p.join(150) for p in people]
+        go_home()
         new = next((m["id"] for m in machines() if m["name"] == (report.get("candidate") or {}).get("machine")), None)
         live = {"swapped": report.get("swapped"), "why": report.get("why") or report.get("error"), "per_second": round(rate, 2),
                 "catching_up": catching_up(report), "visitors_waited_ms": report.get("visitors_waited_ms"),
@@ -91,11 +77,4 @@ def play(seed):
 
 
 if __name__ == "__main__":
-    checks, result = play(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
-    for what, held in checks.items():
-        print("  ok " if held else "FAIL ", what)
-    result |= {"checks": checks, "passed": all(v for k, v in checks.items() if not k.startswith("S4"))}
-    with (LAB / "results.jsonl").open("a") as f:
-        f.write(json.dumps(result) + "\n")
-    print(json.dumps(result, indent=1)[:9000])
-    sys.exit(0 if result["passed"] else 1)
+    finish(*play(int(sys.argv[1]) if len(sys.argv) > 1 else 1))

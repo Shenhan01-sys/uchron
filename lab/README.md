@@ -12,8 +12,10 @@ $ python3 lab/box.py build    # the shop: an unchanged Kanboard, with people and
 $ python3 lab/round.py broken # nginx 7.16, which Ubuntu pulled back: uchron must refuse it
 $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in, and undo must swap back
 $ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
-$ python3 lab/restart.py      # a gate that starts again after a swap must stay with the patched machine
+$ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
+$ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed: the journal must survive
 $ python3 lab/speed.py        # how fast twins catch up with ten requests a second
+$ python3 lab/gate.py         # what the gate costs on an ordinary day
 ```
 
 Each prints what it checked, exits with 1 when a check failed, and adds its result to `results.jsonl`.

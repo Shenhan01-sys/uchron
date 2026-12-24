@@ -9,7 +9,7 @@ use crate::{
     compare::{self, Outcome, Window},
     gate::{self, Upstream},
     http1::{Request, Response},
-    record::{Record, Tail},
+    record::{Fate, Record, Tail},
     report,
 };
 use futures_util::{StreamExt, stream};
@@ -73,6 +73,10 @@ pub struct Twin {
     pub next: u64,
     pub changed: BTreeMap<u64, Change>,
     pub replayed: u64,
+    /// How many of them could not be compared, because nobody knows what the original answered.
+    pub unknown: u64,
+    /// How many requests were left out, because they never reached the original.
+    never: u64,
     times: u64,
     asked_again: u64,
     /// How many requests were replayed in the company of others.
@@ -116,6 +120,8 @@ impl Twin {
             next,
             changed: BTreeMap::new(),
             replayed: 0,
+            unknown: 0,
+            never: 0,
             times: 0,
             asked_again: 0,
             side_by_side: 0,
@@ -212,6 +218,10 @@ impl Twin {
         self.set_clock(rec.t0).await?;
         let mut told = self.ask(rec, window).await;
         self.count(rec.no, &told);
+        if rec.fate == Fate::Unknown {
+            self.unknown += 1;
+            return Ok(());
+        }
         if !told.out.diffs.is_empty() && !gate::writes(&rec.request.method) {
             // The page may have been made right as a second or a minute turned: ask again at each later second of
             // the span the original took.
@@ -285,7 +295,10 @@ impl Twin {
                 t.poll()?;
                 t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })
             };
-            if !turn.is_empty() {
+            if let [Record { fate: Fate::Never, .. }] = turn.as_slice() {
+                self.next += 1;
+                self.never += 1;
+            } else if !turn.is_empty() {
                 self.replay(&turn, &window).await?;
                 since = Instant::now();
             } else if since.elapsed() > Duration::from_secs(10) {
@@ -318,6 +331,7 @@ impl Twin {
             })
             .collect();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
+               "unknown": self.unknown, "never_arrived": self.never,
                "timestamps_explained": self.times, "asked_again": self.asked_again, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
@@ -440,9 +454,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let original = shop(1, false).await;
-        let journal = Journal::open(&dir, name, &original.to_string()).unwrap();
         let up = Upstream::new(name.into(), String::new(), original, Clock::new(clock, 2));
-        let gate = Arc::new(Gate::new(up, journal, 1 << 20));
+        let (journal, _) = Journal::open(&dir, name, &up.is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
         let sold = gate.pass(&ask("POST", "/add")).await;
         let ticket = String::from_utf8(sold.body).unwrap().rsplit(' ').next().unwrap().to_string();
         assert_eq!(gate.pass(&ask("GET", &format!("/t/{ticket}"))).await.status, 200);
@@ -520,12 +534,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-side", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let original = slow_server(Seen::default()).await;
-        let journal = Journal::open(&dir, "side", &original.to_string()).unwrap();
-        let gate = Arc::new(Gate::new(
-            Upstream::new("side".into(), String::new(), original, Clock::new(clock, 2)),
-            journal,
-            1 << 20,
-        ));
+        let up = Upstream::new("side".into(), String::new(), original, Clock::new(clock, 2));
+        let (journal, _) = Journal::open(&dir, "side", &up.is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
         let by = |who: &str, method: &str, target: &str| {
             let mut req = ask(method, target);
             req.headers.push(("Cookie".into(), who.as_bytes().to_vec()));
@@ -557,6 +568,39 @@ mod tests {
             assert!(!together("POST /write", &other.0), "{} ran beside the write", other.0);
         }
         assert!(together("GET /after1", "GET /after2"));
+    }
+
+    /// A server that takes every request and hangs up without a word.
+    async fn rude_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let mut rd = Reader::new(s);
+                let _ = rd.request_head().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn requests_nobody_answered_do_not_spoil_the_journal() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let (gate, _) = sold_through_a_gate("outage", clock).await;
+        let up = |addr| Arc::new(Upstream::new("outage".into(), String::new(), addr, Clock::new(clock, 2)));
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap(); // closed again at once
+        let shop = gate.set_upstream(up(nobody));
+        assert_eq!(gate.pass(&ask("POST", "/add")).await.status, 502);
+        gate.set_upstream(up(rude_server().await));
+        assert_eq!(gate.pass(&ask("GET", "/n")).await.status, 502);
+        gate.set_upstream(shop);
+        assert_eq!(gate.pass(&ask("GET", "/n")).await.body, b"sold 2");
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        assert_eq!(tail.lock().await.complete, 8);
+        let mut twin = Twin::new("twin", "twin".into(), String::new(), self::shop(2, false).await, clock.port(), 0);
+        twin.catch_up(&tail, 8).await.unwrap();
+        assert_eq!((twin.next, twin.replayed, twin.unknown, twin.never, twin.changed.len()), (8, 7, 1, 1, 0));
     }
 
     #[tokio::test]
