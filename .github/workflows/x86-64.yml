@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [broken, good]
+        kind: [broken, good, speed]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -62,7 +62,10 @@ jobs:
       - name: One round, ${{ matrix.kind }}
         run: |
           . ~/virtax-lab/env
-          python3 lab/round.py ${{ matrix.kind }} ${{ github.run_number }}
+          case ${{ matrix.kind }} in
+            speed) python3 lab/speed.py ${{ github.run_number }} ;;
+            *) python3 lab/round.py ${{ matrix.kind }} ${{ github.run_number }} ;;
+          esac
       - name: What went wrong
         if: failure()
         run: |

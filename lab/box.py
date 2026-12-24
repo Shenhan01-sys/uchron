@@ -22,7 +22,8 @@ def log(*what):
 
 
 def vx(*args, stdin=None, as_json=True, timeout=300):
-    done = subprocess.run(["vx", *args, *(["--json"] if as_json else [])], input=stdin, capture_output=True, timeout=timeout)
+    # The switch goes before the rest: after a `--` it would be a word of the command the machine runs.
+    done = subprocess.run(["vx", *args[:2], *(["--json"] if as_json else []), *args[2:]], input=stdin, capture_output=True, timeout=timeout)
     if done.returncode:
         raise RuntimeError(f"vx {' '.join(args[:3])}: {done.stderr.decode()[-400:]}")
     return json.loads(done.stdout) if as_json else done.stdout
@@ -75,7 +76,8 @@ def build_parent():
     """The shop every round starts from: an unchanged Kanboard on Ubuntu, with people and boards, warm, as a point."""
     if any(p["name"] == PARENT for p in vx("point", "list").get("points", [])):
         return
-    disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", arch(), "--name", "lab-parent")["id"]
+    disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", {"amd64": "x86-64"}.get(arch(), arch()),
+              "--name", "lab-parent")["id"]
     vx("disk", "wait", disk, as_json=False)
     parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", "1", "--memory", "640M",
                 "--net", f"eth0={network(SHOP_NET)}", "--wait", "--", "sleep", "infinity")["id"]
