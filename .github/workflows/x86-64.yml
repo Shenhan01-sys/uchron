@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      kinds:
+        description: Which rounds to run
+        default: '["broken", "good", "past", "restart", "speed"]'
+      seeds:
+        description: How often to run each, every time with other visitors
+        default: '[1, 2, 3]'
 permissions:
   contents: read
 concurrency:
@@ -40,7 +47,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [broken, good, speed]
+        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "restart", "speed"]') }}
+        seed: ${{ fromJSON(inputs.seeds || '[1]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -69,12 +77,13 @@ jobs:
         run: |
           . ~/virtax-lab/env
           python3 lab/box.py build
-      - name: One round, ${{ matrix.kind }}
+      - name: One round, ${{ matrix.kind }} ${{ matrix.seed }}
         run: |
           . ~/virtax-lab/env
           case ${{ matrix.kind }} in
-            speed) python3 lab/speed.py ${{ github.run_number }} ;;
-            *) python3 lab/round.py ${{ matrix.kind }} ${{ github.run_number }} ;;
+            speed) python3 lab/speed.py ${{ matrix.seed }} ;;
+            restart) python3 lab/restart.py ;;
+            *) python3 lab/round.py ${{ matrix.kind }} ${{ matrix.seed }} ;;
           esac
       - name: What went wrong
         if: failure()
@@ -84,7 +93,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: round-${{ matrix.kind }}
+          name: round-${{ matrix.kind }}-${{ matrix.seed }}
           path: |
             lab/results.jsonl
             /tmp/uchron-lab/reports

@@ -11,6 +11,8 @@ $ . ~/virtax-lab/env
 $ python3 lab/box.py build    # the shop: an unchanged Kanboard, with people and boards, kept as a virtax point
 $ python3 lab/round.py broken # nginx 7.16, which Ubuntu pulled back: uchron must refuse it
 $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in, and undo must swap back
+$ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
+$ python3 lab/restart.py      # a gate that starts again after a swap must stay with the patched machine
 $ python3 lab/speed.py        # how fast twins catch up with ten requests a second
 ```
 
@@ -18,10 +20,12 @@ Each prints what it checked, exits with 1 when a check failed, and adds its resu
 
 What the checks rest on:
 
-- **Promises.** A visitor writes down every task the server said it had saved. Afterwards each must be in the database of
-  the machine that serves, exactly once.
+- **Promises.** A visitor writes down every task the server said it had saved. Afterwards each must be in the database
+  of the machine that serves, exactly once.
 - **The witness.** The twin nobody patched must answer every request exactly as the shop did.
-- **A second opinion.** That the twins have no way out is read from virtax's API by the test too, not taken from uchron.
-- **The update really went in.** The patch prints nginx's fingerprint before and after, and the two must differ.
+- **A second opinion.** What a machine may send out is read from virtax's API by the test too, and tried from inside,
+  not taken from uchron's word.
+- **The patch really went in.** It prints the fingerprint of what it changes before and after, and the two must differ.
 
-The shop has one processor and 640 MB. Its clock helper, `uchron-clock`, is the only thing added to it.
+The shop has one processor and 640 MB. Two things are added to it: uchron's clock helper, and `machine/rename.php`, a
+hole of our own. It renames any task for anybody who asks, which is all the intruder of `round.py past` does.

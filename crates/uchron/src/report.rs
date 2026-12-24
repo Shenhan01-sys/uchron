@@ -160,7 +160,7 @@ pub fn text(r: &Value) -> String {
             0 if control["replayed"].as_u64() > Some(0) => {
                 "  witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted".into()
             }
-            0 => "  witness  nothing was replayed into the unpatched twin".into(),
+            0 => "  witness  nothing was replayed, so nothing shows whether to trust it".into(),
             n => format!("  witness  the unpatched twin changed {}: DO NOT TRUST THIS REPLAY", count(n, "answer")),
         },
     ];

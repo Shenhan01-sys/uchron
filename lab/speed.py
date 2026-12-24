@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """How fast twins catch up. Five busy visitors are recorded, about ten requests a second, and the same recording is then
-replayed into two twins that nobody patched: one request at a time at the machine's own size, and as uchron does it by
+replayed into two twins that nobody patched: one request at a time, and with reads side by side, as uchron does it by
 default. Nothing was patched, so every changed answer is a mistake of uchron's. Then a real update goes in while busy
 visitors keep coming, and the twins must still catch up and swap."""
 import json
@@ -9,12 +9,12 @@ import sys
 import threading
 import time
 
-from box import LAB, SHOP, TWINS_NET, UCHRON, clear, log, machines, open_shop, promises, wait_port
-from round import DATA, PORT, journal, package, uchron, update
+from box import LAB, clear, log, machines, open_shop, promises
+from round import DATA, PORT, close_gate, journal, open_gate, package, uchron, update
 from visitors import Ledger, Visitor, warm_up
 
 RECORD, PAUSE = 45, 0.45
-WAYS = {"one at a time, own size": ["--at-once", "1", "--own-size"], "side by side, own size": ["--own-size"], "uchron's default": []}
+WAYS = {"one at a time": ["--at-once", "1"], "side by side": []}
 
 
 def busy(seed, ledger, leave):
@@ -40,10 +40,8 @@ def play(seed):
     subprocess.run(["rm", "-rf", str(DATA)], check=True)
     DATA.mkdir(parents=True)
     _, ip = open_shop()
-    gate = subprocess.Popen([str(UCHRON), "watch", SHOP, "--listen", f"127.0.0.1:{PORT}", "--data", str(DATA),
-                             "--twins-net", TWINS_NET], stderr=(DATA / "watch.log").open("w"))
+    gate = open_gate()
     try:
-        wait_port("127.0.0.1", PORT)
         warm_up(Visitor(7, ("127.0.0.1", PORT), Ledger(), threading.Event()))
         ledger, leave = Ledger(), threading.Event()
         people = busy(seed, ledger, leave)
@@ -60,15 +58,15 @@ def play(seed):
         log("recorded", recording)
         replays = {}
         for way in (list(WAYS) if seed % 2 else list(WAYS)[::-1]):
-            report = uchron("patch", "--from", point["point"], *WAYS[way], "--", "true")
+            report = uchron("patch", "--json", "--from", point["point"], *WAYS[way], "--", "true")
             replays[way] = {"seconds": catching_up(report), "control": told(report.get("control") or {}),
-                            "candidate": told(report.get("candidate") or {}), "cpus": report.get("cpus"), "error": report.get("error")}
+                            "candidate": told(report.get("candidate") or {}), "error": report.get("error")}
             log(way, replays[way]["seconds"], "s")
         ledger, leave = Ledger(), threading.Event()
         people = busy(seed + 50, ledger, leave)
         time.sleep(5)
         before, began = ledger.requests, time.time()
-        report = uchron("patch", "--swap", "--with", str(package("good")), "--", update("good"))
+        report = uchron("patch", "--json", "--swap", "--with", str(package("good")), "--", update("good"))
         rate = (ledger.requests - before) / (time.time() - began)
         time.sleep(5)
         leave.set()
@@ -79,10 +77,9 @@ def play(seed):
                 "failed": ledger.failed[:3], "promises": promises(ledger.promised, new) if new else None,
                 "slowest_request_s": round(max(t[0] for t in ledger.took), 2), "steps": report.get("steps")}
     finally:
-        gate.terminate()
-        gate.wait(20)
+        close_gate(gate)
         clear()
-    slow, fast = replays["one at a time, own size"]["seconds"], replays["uchron's default"]["seconds"]
+    slow, fast = replays["one at a time"]["seconds"], replays["side by side"]["seconds"]
     checks = {
         "S1 replaying changes nothing, whichever way": all(r["seconds"] and r["control"]["changed"] == r["candidate"]["changed"] == 0 for r in replays.values()),
         "S2 ten requests a second, replayed faster than they came": recording["per_second"] >= 10 and bool(fast) and fast < span,

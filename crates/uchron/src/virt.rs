@@ -2,9 +2,17 @@
 //! from a point on a network it cannot leave, run a command inside, and clear the twin away.
 
 use crate::Res;
-use std::net::IpAddr;
+use std::{future::IntoFuture, net::IpAddr, time::Duration};
 use tokio_stream::StreamExt;
 use virtax::{Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, Written};
+
+/// How long virtax may take over a point, while visitors wait; over a twin; and over clearing a machine away.
+const POINT: Duration = Duration::from_secs(30);
+const TWIN: Duration = Duration::from_secs(120);
+const CLEAR: Duration = Duration::from_secs(60);
+
+/// The one net a twin has.
+pub const TWIN_NET: &str = "eth0";
 
 /// How much of a file goes to a machine at a time.
 const CHUNK: usize = 256 << 10;
@@ -13,15 +21,20 @@ pub struct Virt {
     client: Client,
 }
 
+/// The nets of a machine, and what it may send to the outside through each.
+pub type WaysOut = Vec<(String, Egress)>;
+
+/// The same nets, with nothing allowed out.
+pub fn shut(ways: &WaysOut) -> WaysOut {
+    ways.iter().map(|(net, _)| (net.clone(), Egress::Nothing)).collect()
+}
+
 /// A twin as virtax made it.
 pub struct Born {
     pub id: String,
     pub ip: IpAddr,
     /// Whether every net of it may send nothing to the outside, as the API reads it back.
     pub shut_in: bool,
-    /// How many processors it has, as the machine it carries on from had, and how many it may have while it runs.
-    pub cpus: u32,
-    pub most: u32,
 }
 
 pub fn address(m: &Machine) -> Res<IpAddr> {
@@ -29,9 +42,22 @@ pub fn address(m: &Machine) -> Res<IpAddr> {
     Ok(address.split('/').next().unwrap_or(&address).parse()?)
 }
 
-fn born(m: &Machine, ip: IpAddr, shut_in: bool) -> Born {
-    let most = m.shape.most.as_ref().and_then(|most| most.cpus).unwrap_or(m.shape.cpus);
-    Born { id: m.id.to_string(), ip, shut_in, cpus: m.shape.cpus, most: most.max(m.shape.cpus) }
+/// virtax itself waits for as long as a thing takes. A worker whose disk is nearly full, for one, holds back every
+/// write of its machines, and a new machine then never comes up, without a word to whoever waits for it.
+async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+    limit: Duration,
+    what: &str,
+    done: impl IntoFuture<Output = Result<T, E>>,
+) -> Res<T> {
+    match tokio::time::timeout(limit, done).await {
+        Ok(done) => done.map_err(Into::into),
+        Err(_) => Err(format!(
+            "{what} was not done within {} seconds. What virtax waits for is in the worker's log (journalctl -u \
+             'virtax*'); often its disk is nearly full",
+            limit.as_secs()
+        )
+        .into()),
+    }
 }
 
 impl Virt {
@@ -51,10 +77,29 @@ impl Virt {
         }
     }
 
-    /// Takes a point and waits until it is ready: only then is the instant it holds certain.
+    /// The machine with this id, when it runs.
+    pub async fn runs(&self, id: &str) -> Res<Machine> {
+        let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
+        if m.phase.to_string() == "running" { Ok(m) } else { Err(format!("{} is {}", m.name, m.phase).into()) }
+    }
+
+    /// Takes a point and waits until it is ready: only then is the instant it holds certain. A point that takes too
+    /// long is given up, because every visitor waits for it.
     pub async fn capture(&self, machine: &str, name: &str) -> Res<String> {
-        let point = self.client.machine(machine.parse::<virtax::MachineId>()?).capture().name(name).wait().await?;
+        let machine = self.client.machine(machine.parse::<virtax::MachineId>()?);
+        let point = match within(POINT, "the point", machine.capture().name(name).wait()).await {
+            Ok(point) => point,
+            Err(e) => {
+                for p in self.client.points().list().await.unwrap_or_default() {
+                    if p.name == name && p.state != PointState::Ready {
+                        let _ = tokio::time::timeout(CLEAR, self.client.point(p.id).remove()).await;
+                    }
+                }
+                return Err(e);
+            }
+        };
         if let PointState::Failed { why } = point.state {
+            let _ = self.client.point(point.id).remove().await;
             return Err(format!("the point could not be kept: {why}").into());
         }
         Ok(point.id.to_string())
@@ -72,16 +117,17 @@ impl Virt {
     /// send anything out. A twin that fails halfway is cleared away, disk and all.
     pub async fn twin(&self, point: &str, name: &str, network: &virtax::NetworkId) -> Res<Born> {
         let point: virtax::PointId = point.parse()?;
-        let disk = self.client.point(point.clone()).boot_disk().await?;
-        let net = Net::new("eth0", network.clone()).egress(Egress::Nothing);
-        let made = self.client.machines().create_from_point(point, disk.id.clone()).name(name).net(net).wait().await;
+        let disk = within(TWIN, "a copy of the point's disk", self.client.point(point.clone()).boot_disk()).await?;
+        let net = Net::new(TWIN_NET, network.clone()).egress(Egress::Nothing);
+        let made = self.client.machines().create_from_point(point, disk.id.clone()).name(name).net(net).wait();
+        let made = within(TWIN, &format!("the birth of {name}"), made).await;
         let born = match made {
             Ok(Arrival::Arrived(m)) => match (address(&m), self.shut_in(m.id.as_ref()).await) {
-                (Ok(ip), Ok(shut_in)) => return Ok(born(&m, ip, shut_in)),
+                (Ok(ip), Ok(shut_in)) => return Ok(Born { id: m.id.to_string(), ip, shut_in }),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             },
             Ok(other) => Err(format!("{name} did not come up: {:?}", other.machine().phase).into()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         };
         let mut named = 0;
         if let Ok(all) = self.client.machines().list().await {
@@ -101,9 +147,20 @@ impl Virt {
         Ok(m.shape.nets().all(|n| matches!(n.egress, Egress::Nothing)))
     }
 
-    /// Changes how many processors a running machine has.
-    pub async fn resize(&self, machine: &str, cpus: u32) -> Res<()> {
-        self.client.machine(machine.parse::<virtax::MachineId>()?).resize().cpus(cpus).await?;
+    /// The net visitors reach the machine by comes first.
+    pub async fn ways_out(&self, machine: &str) -> Res<WaysOut> {
+        let m = self.client.machine(machine.parse::<virtax::MachineId>()?).get().await?;
+        let mut nets: Vec<&Net> = m.shape.nets().collect();
+        nets.sort_by_key(|n| n.address.is_none());
+        Ok(nets.into_iter().map(|n| (n.name.clone(), n.egress.clone())).collect())
+    }
+
+    /// Changes what a running machine may send to the outside.
+    pub async fn let_out(&self, machine: &str, ways: WaysOut) -> Res<()> {
+        let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
+        for (net, egress) in ways {
+            within(CLEAR, "changing a machine's way out", handle.egress(&net, egress)).await?;
+        }
         Ok(())
     }
 
@@ -142,7 +199,24 @@ impl Virt {
     pub async fn remove(&self, machine: &str) -> Option<String> {
         let id: virtax::MachineId = machine.parse().ok()?;
         let handle = self.client.machine(id);
-        let _ = handle.stop().force().wait().await;
-        handle.remove().disks(RemoveDisks::All).await.err().map(|e| e.to_string())
+        let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
+        within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All))
+            .await
+            .err()
+            .map(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn what_never_ends_is_given_up_with_a_word_on_where_to_look() {
+        let never = std::future::pending::<Result<(), std::io::Error>>();
+        let e = within(Duration::from_millis(20), "the birth of shop-control-1", never).await.unwrap_err().to_string();
+        assert!(e.starts_with("the birth of shop-control-1 was not done within") && e.contains("journalctl"), "{e}");
+        let fine = within(Duration::from_secs(1), "a thing", async { Ok::<_, std::io::Error>(7) }).await;
+        assert_eq!(fine.unwrap(), 7);
     }
 }

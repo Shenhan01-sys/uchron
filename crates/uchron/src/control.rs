@@ -76,7 +76,6 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         swap: v["swap"].as_bool().unwrap_or(false),
         accept: Rule::parse(&accepting)?,
         with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
-        own_size: v["own_size"].as_bool().unwrap_or(false),
         accepting,
         at_once: v["at_once"].as_u64().map_or(AT_ONCE, |n| n.clamp(1, 64) as usize),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),

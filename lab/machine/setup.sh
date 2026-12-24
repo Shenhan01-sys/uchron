@@ -9,6 +9,7 @@ apt-get install -y -qq --no-install-recommends php8.3-fpm php8.3-sqlite3 php8.3-
 apt-get install -y -qq --no-install-recommends ./nginx-common_*7.15_all.deb ./nginx_*7.15_*.deb >/dev/null
 mkdir -p /var/www && unzip -q kanboard-*.zip -d /var/www && mv /var/www/kanboard-* /var/www/app
 printf "<?php\ndefine('API_AUTHENTICATION_TOKEN', 'lab-only-key');\n" >/var/www/app/config.php
+mkdir /var/www/app/old && cp rename.php /var/www/app/old/
 chown -R www-data:www-data /var/www/app
 cp site.conf /etc/nginx/sites-available/default
 sed -i 's/^pm = .*/pm = static/; s/^pm.max_children = .*/pm.max_children = 2/' /etc/php/8.3/fpm/pool.d/www.conf

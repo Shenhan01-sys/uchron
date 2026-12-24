@@ -3,6 +3,8 @@
 
     round.py broken     the update Ubuntu pulled back (nginx 7.16): uchron must refuse it, and visitors never meet it
     round.py good       the update that works (nginx 7.18): uchron must swap it in, and `uchron undo` must swap back
+    round.py past       an intruder came through a hole, and only then the patch: put in from a point before that, it
+                        must undo what the intruder did and keep everything the visitors did
 
 Every check is printed, and the round's result is added to results.jsonl. The twins are never touched, only read."""
 import json
@@ -14,11 +16,17 @@ import threading
 import time
 from pathlib import Path
 
-from box import LAB, SHOP, TWINS_NET, UCHRON, arch, clear, log, machines, open_shop, promises, vx, wait_port
+from box import (LAB, LEDGER, SHOP, TWINS_NET, UCHRON, arch, clear, gets_out, ledger_says, log, loose_disks, machines,
+                 open_shop, promises, vx, wait_port, ways_out)
 from visitors import Ledger, Visitor, warm_up
 
 PORT, DATA = 8090, Path("/tmp/uchron-lab")
 UPDATE = {"broken": "7.16", "good": "7.18"}
+HOLE, FILE = "/old/rename.php", "/var/www/app/old/rename.php"
+# Closes the hole as anybody would, asks who is calling, and has PHP read the file again.
+CLOSE_HOLE = (f"sha256sum {FILE} && "
+              f"""sed -i "1a if ((\\$_SERVER['HTTP_X_KEY'] ?? '') !== 'lab-only-key') {{ http_response_code(403); exit; }}" {FILE} && """
+              f"pkill -o -USR2 php-fpm && sha256sum {FILE}")
 
 
 def uchron(command, *args):
@@ -26,9 +34,24 @@ def uchron(command, *args):
     for line in filter(str.strip, done.stderr.splitlines()):
         log(line[:240])
     try:
-        return json.loads(done.stdout.strip().splitlines()[-1])
+        return json.loads(done.stdout.strip().splitlines()[-1]) | {"exit": done.returncode}
     except (ValueError, IndexError):
-        return {"error": f"no answer (exit {done.returncode}): {done.stderr[-300:]}"}
+        return {"error": f"no answer: {done.stderr[-300:]}", "exit": done.returncode}
+
+
+def open_gate():
+    """`uchron watch` in front of the shop, answering on PORT."""
+    gate = subprocess.Popen([str(UCHRON), "watch", SHOP, "--listen", f"127.0.0.1:{PORT}", "--data", str(DATA),
+                             "--twins-net", TWINS_NET], stderr=(DATA / "watch.log").open("a"))
+    wait_port("127.0.0.1", PORT)
+    if gate.poll() is not None:
+        raise RuntimeError("the gate did not start: " + (DATA / "watch.log").read_text()[-300:])
+    return gate
+
+
+def close_gate(gate):
+    gate.terminate()
+    gate.wait(20)
 
 
 def package(kind):
@@ -59,17 +82,20 @@ def journal():
     return {l["no"]: l for l in lines if l["k"] == "q"}, {l["no"]: l for l in lines if l["k"] == "a"}
 
 
+def intrude(title):
+    """Somebody who never logged in renames an archived task through the shop's hole. The answer's status."""
+    intruder = Visitor(66, ("127.0.0.1", PORT), Ledger(), threading.Event())
+    return intruder.ask("the hole", "POST", HOLE, {"id": LEDGER[0], "title": title})[0]
+
+
 def play(kind, seed, pause):
     clear()
     subprocess.run(["rm", "-rf", str(DATA)], check=True)
     DATA.mkdir(parents=True)
     shop, ip = open_shop()
-    gate = subprocess.Popen([str(UCHRON), "watch", SHOP, "--listen", f"127.0.0.1:{PORT}", "--data", str(DATA),
-                             "--twins-net", TWINS_NET], stderr=(DATA / "watch.log").open("w"))
+    out_before, disks = ways_out(shop), loose_disks()
+    gate = open_gate()
     try:
-        wait_port("127.0.0.1", PORT)
-        if gate.poll() is not None:
-            raise RuntimeError("the gate did not start: " + (DATA / "watch.log").read_text()[-300:])
         at = ("127.0.0.1", PORT)
         warm_up(Visitor(7, at, Ledger(), threading.Event()))
         ledger, leave = Ledger(), threading.Event()
@@ -77,18 +103,27 @@ def play(kind, seed, pause):
         [p.start() for p in people]
         log(f"the shop is open at {ip}, five visitors came in")
         time.sleep(10)
+        how = ["--from", "now", "--with", str(package(kind)), "--", update(kind)] if kind in UPDATE else None
+        if kind == "past":
+            point = uchron("point").get("point", "")
+            time.sleep(4)
+            log("an intruder renames an archived task:", intrude("an intruder was here"))
+            time.sleep(6)
+            how = ["--from", point, "--accept", f"path:{HOLE}", "--", CLOSE_HOLE]
         seen, stop = {}, threading.Event()
         watcher = threading.Thread(target=watch_nets, args=(seen, stop), daemon=True)
         watcher.start()
-        report = uchron("patch", "--from", "now", "--swap", "--with", str(package(kind)), "--", update(kind))
+        report = uchron("patch", "--json", "--swap", *how)
         stop.set()
         watcher.join(10)
         control, candidate = report.get("control") or {}, report.get("candidate") or {}
-        swapped, undone, on_candidate = report.get("swapped") is True, {}, None
+        swapped, undone, on_candidate, new = report.get("swapped") is True, {}, None, None
         time.sleep(8 if swapped else 3)
         if swapped:
             new = next(m["id"] for m in machines() if m["name"] == candidate["machine"])
+            out_after = {"new": [ways_out(new), gets_out(new)], "old": [ways_out(shop), gets_out(shop)]}
             on_candidate = promises(dict(ledger.promised), new)
+        if kind == "good" and swapped:
             undone = uchron("undo")
             time.sleep(4)
         leave.set()
@@ -96,38 +131,58 @@ def play(kind, seed, pause):
         page = subprocess.run([str(UCHRON), "report", SHOP, "--data", str(DATA)], capture_output=True, text=True).stdout
         serving = uchron("status").get("machine")
         asked, answered = journal()
-        after = promises(ledger.promised, shop)
+        after = promises(ledger.promised, new if kind == "past" and new else shop)
+        if kind == "past" and new:
+            told = {"old": ledger_says(shop), "new": ledger_says(new), "again": intrude("an intruder came back")}
+        out_end = ways_out(shop)
         twins_left = [m["name"] for m in machines() if m["name"].startswith((f"{SHOP}-control-", f"{SHOP}-candidate-"))]
+        disks_left = loose_disks() - disks
     finally:
-        gate.terminate()
-        gate.wait(20)
+        close_gate(gate)
         clear()
     prints = re.findall(r"\b[0-9a-f]{64}\b", (report.get("patch") or {}).get("said", ""))
     whole = lambda p: bool(p) and p["promised"] > 0 and p["missing"] == p["doubled"] == 0
     print(page)
     checks = {
         "no visitor's request failed": not ledger.failed and asked.keys() == answered.keys(),
-        "the update really changed nginx": len(prints) >= 2 and prints[0] != prints[-1],
+        "the patch really changed the file": len(prints) >= 2 and prints[0] != prints[-1],
         "the control twin answered exactly like the shop": control.get("changed") == 0 and control.get("replayed", 0) > 0,
         "neither twin had a way out": len(seen) == 2 and all(out and not any(out) for _, out in seen.values()),
         "every promise is kept, once": whole(after),
-        "no twin is left behind": not twins_left,
-        "the shop itself answers in the end": serving == SHOP,
     }
+    if swapped:
+        checks["the new machine has the shop's way out"] = out_after["new"] == [out_before, True]
+        checks["the replaced shop is shut in"] = out_after["old"] == [[False] * len(out_before), False]
+        checks["the patched machine kept every promise, once"] = whole(on_candidate)
+    if kind == "past":
+        came = sorted(n for n, q in asked.items() if q["u"] == HOLE)[:1]
+        groups = candidate.get("groups") or []
+        checks["uchron swapped the patch in, exit code 0"] = swapped and report["exit"] == 0
+        checks["only the intruder's own answer changed"] = [g["requests"] for g in groups] == [came] and groups[0]["status"] == [200, 403]
+        checks["what the intruder did never happened"] = swapped and told["new"] == LEDGER[1] and told["old"] == "an intruder was here"
+        checks["the hole is closed"] = swapped and told["again"] == 403
+        checks["the patched machine answers, nothing else is left"] = serving == candidate.get("machine") and twins_left == [serving] and len(disks_left) == 1
+        return checks, result(kind, seed, ledger, after, report, undone)
+    checks["no twin and no disk of one is left behind"] = not twins_left and not disks_left
+    checks["the shop itself answers in the end, as free as before"] = serving == SHOP and out_end == out_before
     if kind == "broken":
-        checks["uchron refused the update"] = report.get("swapped") is False and candidate.get("changed", 0) > 0
+        checks["uchron refused the update, exit code 3"] = report.get("swapped") is False and candidate.get("changed", 0) > 0 and report["exit"] == 3
         checks["the report fits on a screen"] = 0 < len(page.splitlines()) <= 40 and len(candidate.get("groups") or []) <= 5
         checks["no visitor ever met the broken twin"] = {q["by"] for q in asked.values()} == {SHOP}
     else:
-        checks["uchron swapped the update in, nothing changed"] = swapped and candidate.get("changed") == 0
-        checks["the patched twin kept every promise, once"] = whole(on_candidate)
+        checks["uchron swapped the update in, nothing changed, exit code 0"] = swapped and candidate.get("changed") == 0 and report["exit"] == 0
         checks["undo swapped back"] = undone.get("undone") is True
-    return checks, {
+    return checks, result(kind, seed, ledger, after, report, undone)
+
+
+def result(kind, seed, ledger, after, report, undone):
+    control, candidate = report.get("control") or {}, report.get("candidate") or {}
+    return {
         "kind": kind, "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after,
         "replayed": candidate.get("replayed"), "changed": [control.get("changed"), candidate.get("changed")],
         "examples": (candidate.get("changes") or [])[:3], "why": report.get("why") or report.get("error"),
         "visitors_waited_ms": report.get("visitors_waited_ms"), "undo_waited_ms": undone.get("visitors_waited_ms"),
-        "slowest_request_s": max((t[0] for t in ledger.took), default=None), "cpus": report.get("cpus"),
+        "slowest_request_s": max((t[0] for t in ledger.took), default=None),
         "replay_seconds": [control.get("replay_seconds"), candidate.get("replay_seconds")],
         "original_seconds": candidate.get("original_seconds"), "steps": report.get("steps"),
     }
@@ -135,11 +190,11 @@ def play(kind, seed, pause):
 
 if __name__ == "__main__":
     kind, seed = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    checks, result = play(kind, seed, float(os.environ.get("PAUSE", 3.0)))
+    checks, outcome = play(kind, seed, float(os.environ.get("PAUSE", 3.0)))
     for what, held in checks.items():
         print("  ok " if held else "FAIL ", what)
-    result |= {"checks": checks, "passed": all(checks.values())}
+    outcome |= {"checks": checks, "passed": all(checks.values())}
     with (LAB / "results.jsonl").open("a") as f:
-        f.write(json.dumps(result) + "\n")
-    print(json.dumps(result, indent=1)[:5000])
-    sys.exit(0 if result["passed"] else 1)
+        f.write(json.dumps(outcome) + "\n")
+    print(json.dumps(outcome, indent=1)[:5000])
+    sys.exit(0 if outcome["passed"] else 1)

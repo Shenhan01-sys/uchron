@@ -14,6 +14,7 @@ mod http1;
 mod journal;
 mod record;
 mod report;
+mod serving;
 mod twin;
 mod virt;
 
@@ -33,8 +34,8 @@ usage:
   uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
                          [--twins-net uchron-twins] [--max-body MIB]
   uchron point <machine>
-  uchron patch <machine> [--from now|POINT] [--swap] [--accept RULES] [--at-once 4]
-                         [--with FILE]... [--own-size] -- COMMAND...
+  uchron patch <machine> [--from now|POINT] [--swap] [--accept RULES] [--with FILE]...
+                         [--at-once 4] [--json] -- COMMAND...
   uchron undo <machine>
   uchron keep <machine>
   uchron report <machine> [--json]
@@ -50,13 +51,18 @@ into a twin left as it was. A twin has no way out, so what COMMAND needs is give
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
 exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the default),
 request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps running until
-undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. While they
-replay, the twins get every processor the machine may have, unless --own-size is given.
+undo puts it back or keep clears it away. --at-once is how many reads are replayed at once.
+
+patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it; with 3 when
+uchron refused it; and with 1 when something went wrong.
 
 The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY.";
 
+/// The exit code of a patch that uchron refused, or would refuse.
+const REFUSED: i32 = 3;
+
 /// Flags that take no value.
-const SWITCHES: [&str; 3] = ["swap", "own-size", "json"];
+const SWITCHES: [&str; 2] = ["swap", "json"];
 
 struct Args {
     words: Vec<String>,
@@ -142,15 +148,34 @@ async fn watch(raw: &[String]) -> Res<()> {
     let twins_net = a.flag("twins-net").unwrap_or("uchron-twins").to_string();
     // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
     let virt = virt::Virt::connect().await;
-    let found = match &virt {
-        Ok(v) => v.running(&machine).await,
-        Err(e) => Err(format!("the virtax API does not answer: {e}").into()),
+    let (dir, given) = (a.data(&machine), a.flag("address").is_some());
+    let serving = serving::Serving::at(&dir);
+    let mut last = if given { None } else { serving.last()? };
+    let found = match (&virt, &last) {
+        (Ok(v), Some(l)) => match v.runs(&l.answers.id).await {
+            Ok(m) => Ok(m),
+            Err(_) if l.answers.name == machine => {
+                last = None; // the machine of this name is a new one
+                v.running(&machine).await
+            }
+            Err(e) => {
+                return Err(format!(
+                    "an earlier swap put {0} in the place of {machine}, and it does not run: {e}. Start {0}. To watch \
+                     {machine} as it was before the swap, without anything written since, remove {1}",
+                    l.answers.name,
+                    serving.path().display()
+                )
+                .into());
+            }
+        },
+        (Ok(v), None) => v.running(&machine).await,
+        (Err(e), _) => Err(format!("the virtax API does not answer: {e}").into()),
     };
     let ip: IpAddr = match a.flag("address") {
         Some(ip) => ip.parse()?,
         None => virt::address(found.as_ref().map_err(|e| e.to_string())?)?,
     };
-    let id = found.as_ref().map(|m| m.id.to_string()).unwrap_or_default();
+    let (id, name) = found.as_ref().map_or((String::new(), machine.clone()), |m| (m.id.to_string(), m.name.clone()));
     let addr = SocketAddr::new(ip, port);
     let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4);
     let skew = clock
@@ -158,13 +183,30 @@ async fn watch(raw: &[String]) -> Res<()> {
         .await
         .map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
         - gate::now();
-    let dir = a.data(&machine);
-    let journal = journal::Journal::open(&dir, &machine, &addr.to_string())?;
-    let gate = Arc::new(gate::Gate::new(gate::Upstream::new(machine.clone(), id, addr, clock), journal, max_body));
+    let journal = journal::Journal::open(&dir, &name, &addr.to_string())?;
+    let up = gate::Upstream::new(name.clone(), id, addr, clock);
+    let mut replaced = None;
+    if let (Ok(v), Some(l)) = (&virt, last) {
+        *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = l.tokens;
+        if let Some(old) = &l.replaced
+            && let Ok(m) = v.runs(&old.id).await
+        {
+            let addr = SocketAddr::new(virt::address(&m)?, port);
+            let clock = clock::Clock::new(SocketAddr::new(addr.ip(), clock_port), 4);
+            replaced = Some(Arc::new(gate::Upstream::new(m.name.clone(), old.id.clone(), addr, clock)));
+        }
+        if name != machine {
+            eprintln!("uchron: {name} answers in the place of {machine} since an earlier swap");
+        }
+        if let Some(old) = &replaced {
+            eprintln!("uchron: {} still runs, but can no longer be put back; uchron keep clears it away", old.name);
+        }
+    }
+    let gate = Arc::new(gate::Gate::new(up, journal, max_body));
     let flow = match (virt, &found) {
         (Ok(v), Ok(_)) => {
             let tail = record::Tail::open(gate.journal_path())?;
-            Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), dir.join("reports"))))
+            Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), &dir, replaced)))
         }
         (_, Err(e)) => {
             eprintln!("uchron: {e}; this gate can hold and tell its status, but cannot patch");
@@ -175,7 +217,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     control::listen(gate.clone(), flow.clone(), &dir.join("control.sock"))?;
     eprintln!(
-        "uchron {}: watching {machine} at {addr}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
+        "uchron {}: watching {name} at {addr}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
         env!("CARGO_PKG_VERSION"),
         gate.journal_path().display(),
         if flow.is_some() { format!(", twins on {twins_net}") } else { String::new() }
@@ -251,8 +293,24 @@ async fn patch(raw: &[String]) -> Res<()> {
         a.flag("with").into_iter().flat_map(str::lines).map(std::fs::canonicalize).collect::<Result<_, _>>()?;
     let ask = json!({
         "from": a.flag("from").unwrap_or("now"), "swap": a.flag("swap").is_some(), "accept": accept,
-        "command": a.rest.join(" "), "with": with, "own_size": a.flag("own-size").is_some(),
+        "command": a.rest.join(" "), "with": with,
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     });
-    talk(&a.data(machine), &format!("patch {ask}")).await
+    let r = control::ask(&a.data(machine).join("control.sock"), &format!("patch {ask}"), |said| {
+        eprintln!("uchron: {said}")
+    })
+    .await?;
+    if a.flag("json").is_some() {
+        println!("{r}");
+    }
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        return Err(e.into());
+    }
+    if a.flag("json").is_none() {
+        println!("\n{}", report::text(&r));
+    }
+    if r["fine"] != true {
+        std::process::exit(REFUSED);
+    }
+    Ok(())
 }

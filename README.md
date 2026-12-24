@@ -16,20 +16,42 @@ The unpatched twin is the witness. If it does not answer exactly as the machine 
 uchron refuses to swap whatever the patched twin says.
 
 ```console
-$ uchron watch shop --listen 0.0.0.0:80
-$ uchron patch shop --with nginx-fixed.deb -- 'dpkg -i nginx-fixed.deb && systemctl restart nginx'
-$ uchron report shop
-$ uchron patch shop --with nginx-fixed.deb --swap -- 'dpkg -i nginx-fixed.deb && systemctl restart nginx'
-$ uchron undo shop
+$ uchron watch shop --listen 0.0.0.0:80     # the gate: every request goes through it, into the journal
+$ uchron point shop                         # now and then: a point to patch from later
+$ uchron patch shop --from pnt_… --with fixed.deb -- 'dpkg -i fixed.deb'          # a rehearsal, with a report
+$ uchron patch shop --from pnt_… --with fixed.deb --swap -- 'dpkg -i fixed.deb'   # and the real thing
+$ uchron undo shop                          # or uchron keep shop, to make it final
 ```
+
+`patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
+with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
+out: whoever broke into it may still be there.
 
 ## Status
 
-Early work, made during the virtax holiday hackathon (21 December 2026 to 2 January 2027). It handles HTTP/1.1 without
-TLS. The twins cannot fetch anything, so what a patch needs is carried in with `--with`. [`lab/`](lab) builds a real
-application (Kanboard, unchanged) and lets two real nginx updates through uchron: the one Ubuntu pulled back the same
-day because static files turned into 404s, which uchron must refuse, and the one that works. The [x86-64
-workflow](.github/workflows/x86-64.yml) does all of that from nothing on a clean server.
+Early work, made during the virtax holiday hackathon (21 December 2026 to 2 January 2027). [`lab/`](lab) builds a real
+application (Kanboard, unchanged) and lets these through uchron, while five visitors keep working in it:
+
+- the nginx update Ubuntu pulled back the same day, because static files turned into 404s: uchron must refuse it;
+- the nginx update that works: uchron must swap it in, and undo must swap back;
+- a patch that comes after the break-in, put in from a point before it: what the intruder did must never have happened,
+  and nothing a visitor did may be lost;
+- a gate that starts again after a swap: it must stay with the patched machine.
+
+The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers.
+
+## What it cannot do
+
+- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
+- **Reach back before it watched.** There must be a point from before the break-in, and a journal since.
+- **Follow an application beyond its own machine.** The twins have no way out. An application that asks another server
+  for part of its answers will answer differently there, and uchron then refuses to swap.
+- **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
+  machine once it has taken over, a second time.
+- **Test what nobody asked for.** Only the requests in the journal are replayed.
+- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today.
+
+The journal holds passwords and customers' data. Only its owner may read it, and nothing deletes old journals yet.
 
 ## The name
 

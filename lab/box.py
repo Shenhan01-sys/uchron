@@ -14,6 +14,8 @@ LAB = Path(__file__).resolve().parent
 UCHRON = LAB.parent / "target/release/uchron"
 CLOCK = LAB.parent / "target/release/uchron-clock"
 PARENT, SHOP_NET, TWINS_NET, SHOP = "uchron-lab-parent", "uchron-lab", "uchron-lab-twins", "lab-shop"
+# A task in a project nobody opens any more, so that only an intruder's own request shows what happened to it.
+LEDGER = 2, "the ledger of 2025"
 STARTED = time.time()
 
 
@@ -35,6 +37,22 @@ def arch():
 
 def machines():
     return vx("machine", "list")["machines"]
+
+
+def ways_out(machine):
+    """What each net of a machine may send to the outside, as virtax's API has it."""
+    return [d.get("egress") for d in vx("machine", "get", machine)["shape"]["devices"] if d.get("kind") == "net"]
+
+
+def gets_out(machine):
+    """Whether something inside the machine really reaches a server outside."""
+    knock = ["vx", "machine", "exec", machine, "--", "timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/1.1.1.1/443"]
+    return subprocess.run(knock, capture_output=True, timeout=60).returncode == 0
+
+
+def loose_disks():
+    """Every disk that is not a point's: a twin that is cleared away must take its own with it."""
+    return {d["id"] for d in vx("disk", "list").get("disks", []) if not d["frozen"]}
 
 
 def inside(machine, *command, stdin=None, timeout=300):
@@ -83,7 +101,7 @@ def build_parent():
                 "--net", f"eth0={network(SHOP_NET)}", "--wait", "--", "sleep", "infinity")["id"]
     parts = [str(p) for p in (LAB / "parts").iterdir() if p.name.endswith((f"7.15_{arch()}.deb", "7.15_all.deb", ".zip"))]
     packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *parts, str(CLOCK), str(LAB / "machine/setup.sh"),
-                             str(LAB / "machine/site.conf"), str(LAB / "machine/dump.py")], capture_output=True, check=True)
+                             *[str(LAB / "machine" / name) for name in ("site.conf", "dump.py", "rename.php")]], capture_output=True, check=True)
     inside(parent, "tar", "x", "-C", "/root", stdin=packed.stdout)
     log("installing the shop:", inside(parent, "bash", "/root/lab/setup.sh", timeout=1200).decode().strip().splitlines()[-1:])
     ip = address(parent)
@@ -96,6 +114,9 @@ def build_parent():
         for project in (1, 2):
             owner.api("addProjectUser", project_id=project, user_id=person, role="project-member")
     owner.api("createTask", title="contested", project_id=1)
+    archive = owner.api("createProject", name="Archive")
+    if owner.api("createTask", title=LEDGER[1], project_id=archive) != LEDGER[0]:
+        raise RuntimeError("the shop is not as the lab expects it")
     warm_up(Visitor(7, (ip, 80), Ledger(), threading.Event()), 3)
     point = vx("machine", "capture", parent, "--name", PARENT)["id"]
     vx("point", "wait", point, as_json=False)
@@ -115,9 +136,17 @@ def open_shop():
     return shop, ip
 
 
+def tasks(machine):
+    return json.loads(inside(machine, "python3", "/root/lab/dump.py"))["tasks"]
+
+
+def ledger_says(machine):
+    return next(t["title"] for t in tasks(machine) if t["id"] == LEDGER[0])
+
+
 def promises(promised, machine):
     """How many promised tasks are missing from a machine's database, and how many are there more than once."""
-    titles = [t["title"] for t in json.loads(inside(machine, "python3", "/root/lab/dump.py"))["tasks"]]
+    titles = [t["title"] for t in tasks(machine)]
     counts = [titles.count(t) for t in promised]
     return {"promised": len(promised), "missing": counts.count(0), "doubled": sum(c > 1 for c in counts)}
 
