@@ -1,4 +1,4 @@
-# Everything from nothing on a clean x86-64 server: install virtax, build the shop, and let real updates through uchron.
+# Everything from nothing on clean x86-64 servers: install virtax, build the shop, and let real updates through uchron.
 name: x86-64
 on:
   push:
@@ -11,9 +11,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -21,13 +21,20 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-            lab/parts
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'lab/SHA256SUMS') }}
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uchron
+          path: |
+            target/release/uchron
+            target/release/uchron-clock
 
   round:
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -36,25 +43,21 @@ jobs:
         kind: [broken, good, speed]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: |
-            ~/.cargo/registry
-            target
-            lab/parts
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'lab/SHA256SUMS') }}
+          name: uchron
+          path: target/release
       - name: The server
         run: |
           uname -srm; nproc; free -h; df -h /
           grep -m1 "model name" /proc/cpuinfo
           ls -l /dev/kvm
-      - name: Build uchron, fetch the shop's parts
+          chmod +x target/release/*
+      - name: Install virtax, fetch the shop's parts
         run: |
-          cargo build --release &
-          lab/fetch.sh
+          lab/fetch.sh &
+          POOL_SIZE=10GiB lab/install-virtax.sh
           wait $!
-      - name: Install virtax
-        run: POOL_SIZE=10GiB lab/install-virtax.sh
       - name: Build the shop
         run: |
           . ~/virtax-lab/env
