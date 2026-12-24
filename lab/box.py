@@ -28,6 +28,10 @@ def vx(*args, stdin=None, as_json=True, timeout=300):
     return json.loads(done.stdout) if as_json else done.stdout
 
 
+def arch():
+    return subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def machines():
     return vx("machine", "list")["machines"]
 
@@ -71,12 +75,11 @@ def build_parent():
     """The shop every round starts from: an unchanged Kanboard on Ubuntu, with people and boards, warm, as a point."""
     if any(p["name"] == PARENT for p in vx("point", "list").get("points", [])):
         return
-    arch = subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True, check=True).stdout.strip()
-    disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", arch, "--name", "lab-parent")["id"]
+    disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", arch(), "--name", "lab-parent")["id"]
     vx("disk", "wait", disk, as_json=False)
     parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", "1", "--memory", "640M",
                 "--net", f"eth0={network(SHOP_NET)}", "--wait", "--", "sleep", "infinity")["id"]
-    parts = [str(p) for p in (LAB / "parts").iterdir() if p.name.endswith((f"_{arch}.deb", "_all.deb", ".zip"))]
+    parts = [str(p) for p in (LAB / "parts").iterdir() if p.name.endswith((f"7.15_{arch()}.deb", "7.15_all.deb", ".zip"))]
     packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *parts, str(CLOCK), str(LAB / "machine/setup.sh"),
                              str(LAB / "machine/site.conf"), str(LAB / "machine/dump.py")], capture_output=True, check=True)
     inside(parent, "tar", "x", "-C", "/root", stdin=packed.stdout)

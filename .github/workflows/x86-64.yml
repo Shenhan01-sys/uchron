@@ -16,6 +16,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            lab/parts
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'lab/SHA256SUMS') }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -29,6 +36,13 @@ jobs:
         kind: [broken, good]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            lab/parts
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'lab/SHA256SUMS') }}
       - name: The server
         run: |
           uname -srm; nproc; free -h; df -h /

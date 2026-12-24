@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from box import LAB, SHOP, TWINS_NET, UCHRON, clear, log, machines, open_shop, promises, vx, wait_port
+from box import LAB, SHOP, TWINS_NET, UCHRON, arch, clear, log, machines, open_shop, promises, vx, wait_port
 from visitors import Ledger, Visitor, warm_up
 
 PORT, DATA = 8090, Path("/tmp/uchron-lab")
@@ -31,12 +31,17 @@ def uchron(command, *args):
         return {"error": f"no answer (exit {done.returncode}): {done.stderr[-300:]}"}
 
 
+def package(kind):
+    """The update as Ubuntu published it. The shop has never seen it: uchron carries it into the twin."""
+    return next((LAB / "parts").glob(f"nginx_1.24.0-2ubuntu{UPDATE[kind]}_{arch()}.deb"))
+
+
 def update(kind):
     """Unpacks Ubuntu's own package over the running one, and prints the server's fingerprint before and after."""
     nginx = "/usr/sbin/nginx"
-    return (f"cd /root/lab && sha256sum {nginx} && nginx -s stop; "
+    return (f"sha256sum {nginx} && nginx -s stop; "
             "for i in $(seq 100); do pgrep -x nginx >/dev/null || break; sleep 0.1; done; "
-            f"dpkg-deb -x nginx_1.24.0-2ubuntu{UPDATE[kind]}_*.deb / && nginx && sha256sum {nginx}")
+            f"dpkg-deb -x {package(kind).name} / && nginx && sha256sum {nginx}")
 
 
 def watch_nets(seen, stop):
@@ -75,7 +80,7 @@ def play(kind, seed, pause):
         seen, stop = {}, threading.Event()
         watcher = threading.Thread(target=watch_nets, args=(seen, stop), daemon=True)
         watcher.start()
-        report = uchron("patch", "--from", "now", "--swap", "--", update(kind))
+        report = uchron("patch", "--from", "now", "--swap", "--with", str(package(kind)), "--", update(kind))
         stop.set()
         watcher.join(10)
         control, candidate = report.get("control") or {}, report.get("candidate") or {}
@@ -88,6 +93,7 @@ def play(kind, seed, pause):
             time.sleep(4)
         leave.set()
         [p.join(150) for p in people]
+        page = subprocess.run([str(UCHRON), "report", SHOP, "--data", str(DATA)], capture_output=True, text=True).stdout
         serving = uchron("status").get("machine")
         asked, answered = journal()
         after = promises(ledger.promised, shop)
@@ -98,6 +104,7 @@ def play(kind, seed, pause):
         clear()
     prints = re.findall(r"\b[0-9a-f]{64}\b", (report.get("patch") or {}).get("said", ""))
     whole = lambda p: bool(p) and p["promised"] > 0 and p["missing"] == p["doubled"] == 0
+    print(page)
     checks = {
         "no visitor's request failed": not ledger.failed and asked.keys() == answered.keys(),
         "the update really changed nginx": len(prints) >= 2 and prints[0] != prints[-1],
@@ -109,6 +116,7 @@ def play(kind, seed, pause):
     }
     if kind == "broken":
         checks["uchron refused the update"] = report.get("swapped") is False and candidate.get("changed", 0) > 0
+        checks["the report fits on a screen"] = 0 < len(page.splitlines()) <= 40 and len(candidate.get("groups") or []) <= 5
         checks["no visitor ever met the broken twin"] = {q["by"] for q in asked.values()} == {SHOP}
     else:
         checks["uchron swapped the update in, nothing changed"] = swapped and candidate.get("changed") == 0

@@ -6,6 +6,9 @@ use std::net::IpAddr;
 use tokio_stream::StreamExt;
 use virtax::{Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, Written};
 
+/// How much of a file goes to a machine at a time.
+const CHUNK: usize = 256 << 10;
+
 pub struct Virt {
     client: Client,
 }
@@ -104,10 +107,25 @@ impl Virt {
         Ok(())
     }
 
-    /// Runs a shell command inside the machine: its exit code, and what it wrote.
-    pub async fn exec(&self, machine: &str, command: &str) -> Res<(Option<i32>, String)> {
+    /// Puts a file into a folder inside the machine.
+    pub async fn put(&self, machine: &str, folder: &str, name: &str, bytes: &[u8]) -> Res<()> {
+        let receive = Exec::new(["sh", "-c", r#"mkdir -p "$1" && cat >"$1/$2""#, "sh", folder, name]);
+        let typed = bytes.chunks(CHUNK).map(|c| Typed::Chunk(c.to_vec())).chain([Typed::End]).collect();
+        match self.run(machine, receive, typed).await? {
+            (Some(0), _) => Ok(()),
+            (code, said) => Err(format!("{name} could not be put into the machine (exit {code:?}): {said}").into()),
+        }
+    }
+
+    /// Runs a shell command inside the machine, in `folder` when given: its exit code, and what it wrote.
+    pub async fn exec(&self, machine: &str, command: &str, folder: Option<&str>) -> Res<(Option<i32>, String)> {
+        let exec = Exec::new(["sh", "-c", command]);
+        self.run(machine, if let Some(folder) = folder { exec.cwd(folder) } else { exec }, vec![Typed::End]).await
+    }
+
+    async fn run(&self, machine: &str, exec: Exec, typed: Vec<Typed>) -> Res<(Option<i32>, String)> {
         let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
-        let mut out = handle.exec(Exec::new(["sh", "-c", command]), tokio_stream::iter([Typed::End])).await?;
+        let mut out = handle.exec(exec, tokio_stream::iter(typed)).await?;
         let (mut said, mut code) = (Vec::new(), None);
         while let Some(written) = out.next().await {
             match written? {

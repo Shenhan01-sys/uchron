@@ -17,14 +17,16 @@ uchron refuses to swap whatever the patched twin says.
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80
-$ uchron patch shop --from now --swap -- 'dpkg -i /root/nginx-fixed.deb'
+$ uchron patch shop --with nginx-fixed.deb -- 'dpkg -i nginx-fixed.deb && systemctl restart nginx'
+$ uchron report shop
+$ uchron patch shop --with nginx-fixed.deb --swap -- 'dpkg -i nginx-fixed.deb && systemctl restart nginx'
 $ uchron undo shop
 ```
 
 ## Status
 
 Early work, made during the virtax holiday hackathon (21 December 2026 to 2 January 2027). It handles HTTP/1.1 without
-TLS, and the twins cannot fetch anything, so a patch must already be inside the machine. [`lab/`](lab) builds a real application (Kanboard, unchanged) and lets two real nginx updates through uchron: the
+TLS. The twins cannot fetch anything, so what a patch needs is carried in with `--with`. [`lab/`](lab) builds a real application (Kanboard, unchanged) and lets two real nginx updates through uchron: the
 one Ubuntu pulled back the same day because static files turned into 404s, which uchron must refuse, and the one that
 works. The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on a clean server.
 

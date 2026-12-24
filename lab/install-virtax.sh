@@ -36,7 +36,7 @@ chmod +x "$installer"
 if [ ! -f cluster.toml ]; then
   "./$installer" init --example single-node
   sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" -e "s/192\.0\.2\.10/$addr/g" \
-    -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"${POOL_SIZE:-12GiB}\"/" cluster.toml
+    -e "s/^version = \"latest\"/version = \"$version\"/" -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"${POOL_SIZE:-12GiB}\"/" cluster.toml
 fi
 "./$installer" up cluster.toml
 curl -fsSL "$releases/install-vx.sh" | VIRTAX_VERSION=$version sh
@@ -48,5 +48,5 @@ export VIRTAX_API=$addr
 export VIRTAX_API_KEY="\$(cat $work/.virtax-state/api-key)"
 END
 . ./env
-vx --version
+vx version
 vx node list

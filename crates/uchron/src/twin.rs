@@ -10,6 +10,7 @@ use crate::{
     gate::{self, Upstream},
     http1::{Request, Response},
     record::{Record, Tail},
+    report,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -322,7 +323,7 @@ impl Twin {
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
                "clock_seconds": self.spent.clock.as_secs_f64(), "answer_seconds": self.spent.answer.as_secs_f64(),
                "compare_seconds": self.spent.compare.as_secs_f64(), "original_seconds": self.spent.original,
-               "changes": changed})
+               "groups": report::groups(&self.changed), "changes": changed})
     }
 }
 

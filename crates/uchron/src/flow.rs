@@ -27,6 +27,8 @@ use tokio::sync::{Mutex, mpsc};
 /// held.
 const CAUGHT_UP: u64 = 2;
 const LONGEST: Duration = Duration::from_secs(900);
+/// Where the files of `--with` are put inside the patched twin, and where the command then runs.
+const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// How many reads a twin replays at once unless told otherwise.
 pub const AT_ONCE: usize = 4;
 
@@ -80,7 +82,7 @@ impl Rule {
         Ok(rules)
     }
 
-    fn covers(&self, no: u64, c: &Change) -> bool {
+    pub fn covers(&self, no: u64, c: &Change) -> bool {
         match self {
             Rule::All => true,
             Rule::No(n) => *n == no,
@@ -103,6 +105,8 @@ pub struct PatchAsk {
     /// The rules as the operator wrote them, for the report.
     pub accepting: String,
     pub command: String,
+    /// Files the command needs: a twin has no way out, so it cannot fetch them.
+    pub with: Vec<PathBuf>,
     /// How many reads a twin replays at once.
     pub at_once: usize,
     /// Leaves the twins at the size of the machine, instead of giving them every processor they may have.
@@ -297,7 +301,13 @@ impl Flow {
     ) -> Res<Verdict> {
         tokio::try_join!(control.ready(), candidate.ready())?;
         say(to, "both twins answer; the patch runs in the candidate".to_string());
-        let (code, said) = self.virt.exec(&candidate.id, &ask.command).await?;
+        for file in &ask.with {
+            let name = file.file_name().and_then(|n| n.to_str()).ok_or("--with needs the name of a file")?;
+            let bytes = tokio::fs::read(file).await.map_err(|e| format!("{}: {e}", file.display()))?;
+            self.virt.put(&candidate.id, PATCH_FOLDER, name, &bytes).await?;
+        }
+        let folder = (!ask.with.is_empty()).then_some(PATCH_FOLDER);
+        let (code, said) = self.virt.exec(&candidate.id, &ask.command, folder).await?;
         let patch = json!({"command": ask.command, "exit": code, "said": last_chars(&said, 800)});
         if code != Some(0) {
             return refused(patch, format!("the patch failed inside the candidate (exit {code:?}), nothing swapped"));

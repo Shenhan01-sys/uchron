@@ -13,6 +13,7 @@ mod gate;
 mod http1;
 mod journal;
 mod record;
+mod report;
 mod twin;
 mod virt;
 
@@ -33,10 +34,10 @@ usage:
                          [--twins-net uchron-twins] [--max-body MIB]
   uchron point <machine>
   uchron patch <machine> [--from now|POINT] [--swap] [--accept RULES] [--at-once 4]
-                         [--own-size] -- COMMAND...
+                         [--with FILE]... [--own-size] -- COMMAND...
   uchron undo <machine>
   uchron keep <machine>
-  uchron report <machine>
+  uchron report <machine> [--json]
   uchron hold <machine> --for MS
   uchron status <machine>
   uchron version
@@ -45,16 +46,17 @@ Every command takes --data DIR: the machine's journal, control socket and report
 unless given. Every command but watch asks the running watch.
 
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
-into a twin left as it was. With --swap, the patched twin takes the machine's place when the unpatched one
-answered exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the
-default), request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps
-running until undo puts it back or keep clears it away. --at-once is how many reads are replayed at once.
-The twins get every processor the machine may have while they replay, unless --own-size is given.
+into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
+then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
+exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the default),
+request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps running until
+undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. While they
+replay, the twins get every processor the machine may have, unless --own-size is given.
 
 The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY.";
 
 /// Flags that take no value.
-const SWITCHES: [&str; 2] = ["swap", "own-size"];
+const SWITCHES: [&str; 3] = ["swap", "own-size", "json"];
 
 struct Args {
     words: Vec<String>,
@@ -80,7 +82,8 @@ impl Args {
                         Some((k, v)) => (k.to_string(), v.to_string()),
                         None => (flag.to_string(), it.next().ok_or(format!("--{flag} needs a value"))?.clone()),
                     };
-                    flags.insert(k, v);
+                    // Given again, a flag adds a value: --with a --with b.
+                    flags.entry(k).and_modify(|had: &mut String| *had = format!("{had}\n{v}")).or_insert(v);
                 }
                 None => words.push(arg.clone()),
             }
@@ -112,7 +115,8 @@ async fn main() {
         Some("watch") => watch(rest).await,
         Some("patch") => patch(rest).await,
         Some("hold") => hold(rest).await,
-        Some(command @ ("point" | "undo" | "keep" | "report" | "status")) => simple(command, rest).await,
+        Some("report") => report(rest).await,
+        Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
         Some("version" | "--version") => {
             println!("uchron {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -216,6 +220,19 @@ async fn simple(command: &str, raw: &[String]) -> Res<()> {
     talk(&a.data(a.word(0, "machine")?), command).await
 }
 
+/// The newest report, for a person to read, or as it is with --json.
+async fn report(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let dir = a.data(a.word(0, "machine")?);
+    let r = control::ask(&dir.join("control.sock"), "report", |_| ()).await?;
+    match r.get("error").and_then(Value::as_str) {
+        Some(e) if r.get("run").is_none() => return Err(e.into()),
+        _ if a.flag("json").is_some() => println!("{r}"),
+        _ => println!("{}", report::text(&r)),
+    }
+    Ok(())
+}
+
 async fn hold(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw)?;
     let ms: u64 = a.flag("for").ok_or("hold needs --for MS")?.parse()?;
@@ -230,9 +247,11 @@ async fn patch(raw: &[String]) -> Res<()> {
     }
     let accept = a.flag("accept").unwrap_or("none");
     flow::Rule::parse(accept)?;
+    let with: Vec<PathBuf> =
+        a.flag("with").into_iter().flat_map(str::lines).map(std::fs::canonicalize).collect::<Result<_, _>>()?;
     let ask = json!({
         "from": a.flag("from").unwrap_or("now"), "swap": a.flag("swap").is_some(), "accept": accept,
-        "command": a.rest.join(" "), "own_size": a.flag("own-size").is_some(),
+        "command": a.rest.join(" "), "with": with, "own_size": a.flag("own-size").is_some(),
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     });
     talk(&a.data(machine), &format!("patch {ask}")).await
