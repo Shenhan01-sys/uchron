@@ -23,6 +23,21 @@ $ uchron patch shop --from pnt_… --with fixed.deb --swap -- 'dpkg -i fixed.deb
 $ uchron undo shop                          # or uchron keep shop, to make it final
 ```
 
+This is the report on the nginx update that Ubuntu published, and pulled back the same day:
+
+```
+lab-shop run 1: the patch changed 11 answers, not all of them accepted: nothing swapped
+
+  patch    sha256sum /usr/sbin/nginx && nginx -s stop; for i in $(seq 100); do pgr…
+  replay   34 requests since pnt_d278455b611bf78fe72e, in 14 s
+  witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted
+  patched  the patched twin changed 11 answers, in 1 group:
+
+  1. 11 × GET /css/v-a1b2c3/*.css
+     200 became 404; requests 63, 64, 65, 68, 71 and 6 more
+     as expected?  --accept 'path:/css/v-a1b2c3/'
+```
+
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
 out: whoever broke into it may still be there.

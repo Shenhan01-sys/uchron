@@ -25,6 +25,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -62,6 +63,9 @@ The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY."
 
 /// The exit code of a patch that uchron refused, or would refuse.
 const REFUSED: i32 = 3;
+
+/// How long a gate that is asked to stop waits for the requests inside.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
 const SWITCHES: [&str; 2] = ["swap", "json"];
@@ -235,8 +239,12 @@ async fn watch(raw: &[String]) -> Res<()> {
     tokio::select! {
         served = gate.clone().serve(listener) => served?,
         () = stop_signal() => {
-            let _closed = gate.close().await;
-            eprintln!("uchron: stopped cleanly after {} requests", gate.requests());
+            // A machine that is gone answers nobody, and must not keep the gate from stopping: the journal can do
+            // without those answers.
+            match tokio::time::timeout(PATIENCE, gate.close()).await {
+                Ok(_closed) => eprintln!("uchron: stopped cleanly after {} requests", gate.requests()),
+                Err(_) => eprintln!("uchron: stopped after {} requests, some without an answer", gate.requests()),
+            }
         }
     }
     Ok(())

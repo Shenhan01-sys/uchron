@@ -37,7 +37,7 @@ def play(seed):
         before = uchron("status")["requests"]
         gate = again(gate)
         write("after the first start")
-        go_home = five_visitors(ledger, 1.0, seed + 1)
+        go_home = five_visitors(ledger, 3.0, seed + 1)
         swap = uchron("patch", "--json", "--swap", "--from", point.get("point", ""), "--", "true")
         time.sleep(3)
         go_home()

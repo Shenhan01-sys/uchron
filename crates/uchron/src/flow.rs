@@ -367,7 +367,7 @@ impl Flow {
         if !expected(candidate, &ask.accept) {
             return refused(
                 patch,
-                format!("the candidate changed {changed_k} answers not all accepted, nothing swapped"),
+                format!("the patch changed {changed_k} answers, not all of them accepted: nothing swapped"),
             );
         }
         // The new machine is let out like the machine it replaces, or it could not reach what the application needs.
