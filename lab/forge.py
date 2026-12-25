@@ -118,7 +118,7 @@ def play(kind, seed):
         go_home = five_visitors(ledger, 2.0, seed, Coder)
         log(f"the forge is open at {ip}, five people came in")
         time.sleep(22)
-        how = ("--accept", "all", "--from", "18 seconds ago", *update()) if kind == "update" else ("--from", "18 seconds ago", "--", "true")
+        how = ("--accept", f"change:{OLD}=>{NEW},blanks", "--from", "18 seconds ago", *update()) if kind == "update" else ("--from", "18 seconds ago", "--", "true")
         report = uchron("patch", "--json", "--swap", *how)
         control, candidate = report.get("control") or {}, report.get("candidate") or {}
         swapped, on_new, undone, version = report.get("swapped") is True, None, {}, None

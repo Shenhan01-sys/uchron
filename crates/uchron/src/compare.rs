@@ -87,6 +87,8 @@ pub struct Outcome {
     pub diffs: Vec<Diff>,
     /// Timestamps that differ only inside a request's span.
     pub times: u64,
+    /// Whether one answer has parts the other lacks, so that what stands where is a guess.
+    pub reshaped: bool,
 }
 
 impl Outcome {
@@ -94,6 +96,7 @@ impl Outcome {
         self.tokens.extend(other.tokens);
         self.diffs.extend(other.diffs);
         self.times += other.times;
+        self.reshaped |= other.reshaped;
     }
 }
 
@@ -179,10 +182,12 @@ fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
     None
 }
 
-/// Two different words of the same length, at least 16, each mixing letters and digits: random codes, not content.
+/// Two different words of the same length, at least 16: random codes, not content. Codes mix letters and digits, but one
+/// in two thousand of 16 hex digits has no letter, so it is enough that one of the two mixes them.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
+    let word = |s: &[u8]| s.iter().all(|b| word_byte(*b));
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
-    x.len() == y.len() && x.len() >= 16 && mixed(x) && mixed(y)
+    x.len() == y.len() && x.len() >= 16 && word(x) && word(y) && (mixed(x) || mixed(y))
 }
 
 /// Seconds since the epoch, with a fraction or in milliseconds, or a date with its time of day.
@@ -234,6 +239,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         let both = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y);
         pairs.extend(both.map(|(i, (x, y))| (i, x.to_vec(), y.to_vec())));
     } else {
+        out.reshaped = true;
         let deadline = Some(Instant::now() + Duration::from_secs(2));
         for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &a, &b, deadline) {
             let (_, old, new) = op.as_tag_tuple();
@@ -311,6 +317,14 @@ mod tests {
         let out = bytes(orig, twin, &w);
         assert_eq!(out.tokens, vec![(b"a1b2c3d4e5f6g7h8".to_vec(), b"z9y8x7w6v5u4t3s2".to_vec())]);
         assert_eq!((out.times, out.diffs.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_random_code_that_happens_to_have_no_letter_is_one_all_the_same() {
+        let told = |x: &str, y: &str| bytes(x.as_bytes(), y.as_bytes(), &Window::default());
+        let out = told("i_like_gitea=7788138244053833; Path=/", "i_like_gitea=8db01b40a0d58dbb; Path=/");
+        assert_eq!((out.tokens.len(), out.diffs.len()), (1, 0));
+        assert_eq!(told("order 1234567890123456", "order 1234567890123457").diffs.len(), 1, "two numbers are content");
     }
 
     #[test]

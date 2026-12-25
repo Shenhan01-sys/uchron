@@ -17,7 +17,7 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     net::SocketAddr,
     pin::Pin,
@@ -50,6 +50,8 @@ pub struct Change {
     pub diffs: Vec<Diff>,
     /// The request, when it only reads and so can be asked again.
     pub question: Option<Request>,
+    /// This machine's answer, as long as there is room for it.
+    pub response: Option<Arc<Response>>,
 }
 
 /// The names of a request's headers, in lower case: they tell whose request it was.
@@ -58,7 +60,18 @@ pub fn marks(req: &Request) -> Vec<String> {
 }
 
 /// How many questions the last look asks at most: more differences than that are not a matter of moments.
-const QUESTIONS: usize = 20;
+pub const QUESTIONS: usize = 20;
+/// How many bytes of changed answers a twin keeps, to hold them against another twin's.
+const ROOM: usize = 256 << 20;
+/// How long another unpatched twin is given at a request the patched one answered otherwise.
+const LATER: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 
 /// Where the time of the replays went, and how long the original took for the same requests.
 #[derive(Default)]
@@ -93,6 +106,10 @@ pub struct Twin {
     /// What stayed different although it was given time.
     stubborn: HashSet<(String, String)>,
     in_vain: usize,
+    /// How many bytes of answers are kept.
+    kept: usize,
+    /// Whether this is the witness, whose replay is worth nothing once it differs in more than a few answers.
+    strict: bool,
     /// How many reads are replayed at once.
     at_once: usize,
     /// The next request to replay.
@@ -108,8 +125,13 @@ pub struct Twin {
     pub spared: BTreeMap<u64, Blow>,
     times: u64,
     asked_again: u64,
-    /// How many answers differed only for a moment, as the original itself showed when it was asked again.
-    moments: u64,
+    /// How many answers differed only for a moment, as an unpatched machine showed when it was asked again.
+    pub moments: u64,
+    /// What the patched twin told at the requests this one is asked about, and where this one told the same.
+    hearing: BTreeMap<u64, Option<Change>>,
+    /// What the patch may change of it.
+    expecting: Vec<Rule>,
+    pub heard: BTreeSet<u64>,
     /// How many requests were replayed in the company of others.
     side_by_side: u64,
     /// How long the replays took altogether, and the slowest answer.
@@ -150,6 +172,8 @@ impl Twin {
             restless: HashSet::new(),
             stubborn: HashSet::new(),
             in_vain: 0,
+            kept: 0,
+            strict: false,
             at_once: 1,
             next,
             changed: BTreeMap::new(),
@@ -161,6 +185,9 @@ impl Twin {
             times: 0,
             asked_again: 0,
             moments: 0,
+            hearing: BTreeMap::new(),
+            expecting: Vec::new(),
+            heard: BTreeSet::new(),
             side_by_side: 0,
             busy: Duration::ZERO,
             slowest: (Duration::ZERO, 0),
@@ -171,6 +198,16 @@ impl Twin {
     pub fn at_once(mut self, n: usize) -> Self {
         self.at_once = n.max(1);
         self
+    }
+
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Whether the witness differs in so many answers that nothing can explain them any more.
+    pub fn lost(&self) -> bool {
+        self.strict && self.changed.len() > QUESTIONS
     }
 
     /// Leaves out every request one of the rules names.
@@ -269,48 +306,125 @@ impl Twin {
         self.changed.len() <= QUESTIONS && self.changed.values().all(|c| c.question.is_some())
     }
 
-    /// The last look, while the gate is held and this twin has seen every request: the machine itself may have answered
-    /// before it had finished its work. Both are asked the same now, and where they agree, the difference was one of a
-    /// moment. Gives those answers and what differed in them then.
-    pub async fn ask_both(&mut self, up: &Upstream, window: &Window) -> io::Result<Vec<(u64, Vec<Diff>)>> {
-        if self.changed.is_empty() || !self.askable() {
-            return Ok(Vec::new());
-        }
-        let mut agreed = Vec::new();
+    pub fn question(&self, no: u64) -> Option<Request> {
+        self.changed.get(&no)?.question.clone()
+    }
+
+    /// Which of the questions this twin answers now as the other machine does, but for what the rules accept. Both have
+    /// seen the same requests, and this one's clock is held where the other's stands.
+    pub async fn same_now(
+        &mut self,
+        other: &Upstream,
+        questions: &[(u64, Request)],
+        window: &Window,
+        accept: &[Rule],
+    ) -> io::Result<Vec<u64>> {
+        let (mut open, mut same): (Vec<&(u64, Request)>, Vec<u64>) = (questions.iter().collect(), Vec::new());
         for pause in SETTLING {
             tokio::time::sleep(pause).await;
-            self.set_clock(up.clock.read().await?).await?;
-            let open: Vec<(u64, Request)> =
-                self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
-            for (no, question) in open {
-                let asked = up.translate(&question).unwrap_or_else(|| question.clone());
-                let t0 = up.clock.read().await?;
-                let response = gate::forward(up.addr, &asked, gate::MAX_BODY).await?;
-                let t1 = up.clock.read().await?;
-                window.add(t0, t1); // the twin's clock is held within, so both may tell any moment of it
-                let rec = Record { no, t0, t1, request: question, response, fate: Fate::Answered };
-                if self.ask(&rec, window).await.out.diffs.is_empty()
-                    && let Some(change) = self.changed.remove(&no)
-                {
-                    self.moments += 1;
-                    agreed.push((no, change.diffs));
-                }
+            self.set_clock(other.clock.read().await?).await?;
+            let mut still = Vec::new();
+            for question in open {
+                let (no, request) = question;
+                let asked = other.translate(request).unwrap_or_else(|| request.clone());
+                let t0 = other.clock.read().await?;
+                let response = gate::forward(other.addr, &asked, gate::MAX_BODY).await?;
+                let t1 = other.clock.read().await?;
+                window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
+                let rec = Record { no: *no, t0, t1, request: request.clone(), response, fate: Fate::Answered };
+                let mut diffs = self.ask(&rec, window).await.out.diffs;
+                diffs.retain(|d| !self.accepted(*no, d, accept));
+                if diffs.is_empty() { same.push(*no) } else { still.push(question) }
             }
-            if self.changed.is_empty() {
+            open = still;
+            if open.is_empty() {
                 break;
             }
         }
-        Ok(agreed)
+        Ok(same)
+    }
+
+    fn accepted(&self, no: u64, d: &Diff, accept: &[Rule]) -> bool {
+        self.changed.get(&no).is_some_and(|c| accept.iter().any(|r| r.covers(no, c, d)))
+    }
+
+    /// Leaves of a change what the rules accept, and nothing of it when that is nothing.
+    pub fn keep_expected(&mut self, no: u64, accept: &[Rule]) {
+        if let Some(mut c) = self.changed.remove(&no) {
+            let covers = |d: &Diff| accept.iter().any(|r| r.covers(no, &c, d));
+            let diffs: Vec<Diff> = c.diffs.iter().filter(|d| covers(d)).cloned().collect();
+            if !diffs.is_empty() {
+                c.diffs = diffs;
+                self.changed.insert(no, c);
+            }
+        }
+    }
+
+    /// The last look, while the gate is held and this twin has seen every request: the machine itself may have answered
+    /// before it had finished its work. Both are asked the same now, and where they agree, the difference was one of a
+    /// moment. Gives what this twin told in those.
+    pub async fn ask_both(&mut self, up: &Upstream, window: &Window) -> io::Result<Vec<(u64, Change)>> {
+        if self.changed.is_empty() || !self.askable() {
+            return Ok(Vec::new());
+        }
+        let questions: Vec<(u64, Request)> =
+            self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
+        let same = self.same_now(up, &questions, window, &[]).await?;
+        self.moments += same.len() as u64;
+        Ok(same.into_iter().filter_map(|no| Some((no, self.changed.remove(&no)?))).collect())
+    }
+
+    /// Listens, at these requests, for what the patched twin told there, or for what the machine told where the patched
+    /// one told the same.
+    pub fn hearing(mut self, told: BTreeMap<u64, Option<Change>>, accept: &[Rule]) -> Self {
+        self.hearing = told;
+        self.expecting = accept.to_vec();
+        self
+    }
+
+    /// What differs between two machines' answers to one request, but for what is made anew for every answer.
+    pub fn apart(&self, from: &Response, to: &Response, window: &Window) -> Vec<Diff> {
+        let mut diffs = compare::answers(from, to, window).diffs;
+        diffs.retain(|d| !self.makes_anew(d));
+        diffs
+    }
+
+    /// Asks one request again and again, with more and more time between, until the answer is the one it listens for.
+    async fn listen(&mut self, rec: &Record, window: &Window) -> io::Result<()> {
+        let Some(told) = self.hearing.remove(&rec.no) else { return Ok(()) };
+        self.set_clock(rec.t0).await?;
+        for pause in LATER {
+            tokio::time::sleep(pause).await;
+            let mine = self.ask(rec, window).await;
+            let left = match &told {
+                None => mine.out.diffs,
+                Some(c) => match &c.response {
+                    Some(theirs) => self.apart(&mine.res, theirs, window),
+                    None => return Ok(()),
+                },
+            };
+            let expected =
+                |d: &Diff| told.as_ref().is_some_and(|c| self.expecting.iter().any(|r| r.covers(rec.no, c, d)));
+            if left.iter().all(expected) {
+                self.heard.insert(rec.no);
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Takes back what the unpatched twin told in the same way: that is not the patch's doing.
-    pub fn forgive(&mut self, agreed: &[(u64, Vec<Diff>)]) {
-        for (no, diffs) in agreed {
-            if let Some(c) = self.changed.get_mut(no) {
-                c.diffs.retain(|d| !diffs.contains(d));
-                if c.diffs.is_empty() {
-                    self.changed.remove(no);
-                }
+    pub fn forgive(&mut self, agreed: &[(u64, Change)], window: &Window) {
+        for (no, told) in agreed {
+            let Some(c) = self.changed.get(no) else { continue };
+            let left = match (&told.response, &c.response) {
+                (Some(theirs), Some(mine)) => self.apart(theirs, mine, window),
+                _ => c.diffs.iter().filter(|d| !told.diffs.contains(d)).cloned().collect(),
+            };
+            if left.is_empty() {
+                self.changed.remove(no);
+            } else if let Some(c) = self.changed.get_mut(no) {
+                c.diffs = left;
             }
         }
     }
@@ -364,13 +478,17 @@ impl Twin {
         }
         self.times += told.out.times;
         if !told.out.diffs.is_empty() {
+            let status = told.res.status;
+            self.kept += told.res.body.len();
+            let response = (self.kept <= ROOM).then(|| Arc::new(told.res));
             let change = Change {
                 method: rec.request.method.clone(),
                 target: rec.request.target.clone(),
                 marks: marks(&rec.request),
-                status: (rec.response.status, told.res.status),
+                status: (rec.response.status, status),
                 diffs: told.out.diffs,
                 question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
+                response,
             };
             self.changed.insert(rec.no, change);
         }
@@ -407,7 +525,9 @@ impl Twin {
             let again = self.ask(rec, window).await;
             self.count(rec.no, &again);
             let own = compare::answers(&told.res, &again.res, window);
-            self.restless.extend(own.diffs.into_iter().filter_map(|d| d.habit));
+            if !own.reshaped {
+                self.restless.extend(own.diffs.into_iter().filter_map(|d| d.habit));
+            }
             told = again;
             told.out.diffs.retain(|d| !self.makes_anew(d));
             if told.out.diffs.is_empty() {
@@ -446,6 +566,9 @@ impl Twin {
                 }
             }
         }
+        for rec in turn {
+            self.listen(rec, window).await?;
+        }
         self.spent.original += turn.iter().map(|r| r.t1 - r.t0).sum::<f64>();
         self.next += turn.len() as u64;
         self.replayed += turn.len() as u64;
@@ -471,6 +594,13 @@ impl Twin {
                 let turn = self.unspared(turn);
                 if !turn.is_empty() {
                     self.replay(&turn, &window).await?;
+                }
+                if self.lost() {
+                    self.settle();
+                }
+                if self.lost() {
+                    let why = format!("{} answered too much otherwise by request {}", self.name, self.next);
+                    return Err(io::Error::other(why));
                 }
                 since = Instant::now();
             } else if since.elapsed() > Duration::from_secs(10) {
@@ -500,7 +630,8 @@ impl Twin {
             .map(|(no, c)| {
                 json!({"no": no, "method": c.method, "target": c.target.chars().take(120).collect::<String>(),
                        "status": [c.status.0, c.status.1], "first": c.diffs.first().map(|d| json!([d.was, d.now])),
-                       "differences": c.diffs.len()})
+                       "differences": c.diffs.len(),
+                       "told": c.diffs.iter().take(8).map(|d| json!([d.was, d.now])).collect::<Vec<_>>()})
             })
             .collect();
         let text = String::from_utf8_lossy;
@@ -844,7 +975,7 @@ mod tests {
         let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
         tail.lock().await.poll().unwrap();
         let window = tail.lock().await.window.clone();
-        let mut agreed = Vec::new();
+        let mut agreed: Vec<(u64, Change)> = Vec::new();
         for patched in [false, true] {
             let into = slow_books(2, patched).await;
             let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0);
@@ -855,10 +986,10 @@ mod tests {
             let same = twin.ask_both(&up(clock), &window).await.unwrap();
             assert_eq!((twin.changed.len(), twin.moments), if patched { (1, 0) } else { (0, 1) });
             if patched {
-                twin.forgive(&agreed);
-                assert_eq!(twin.changed.len(), 1, "the unpatched twin told 1, the patched one 2");
-                twin.changed.get_mut(&1).unwrap().diffs = agreed.iter().flat_map(|(_, d)| d).cloned().collect();
-                twin.forgive(&agreed);
+                twin.forgive(&agreed, &window);
+                assert_eq!(twin.changed[&1].diffs[0].was, "1", "the unpatched twin told 1, the patched one 2");
+                twin.changed = agreed.iter().cloned().collect();
+                twin.forgive(&agreed, &window);
                 assert!(twin.changed.is_empty(), "what both twins tell alike is not the patch's doing");
             } else {
                 agreed = same;
@@ -867,6 +998,37 @@ mod tests {
         let mut writer = Twin::new("twin", "twin".into(), String::new(), original, clock.port(), 0);
         writer.changed.insert(0, crate::judge::tests::change("/sell", &[], (200, 200), &[("a", "b")]));
         assert!(!writer.askable(), "a write is never asked again");
+    }
+
+    #[tokio::test]
+    async fn another_unpatched_twin_given_time_tells_whether_a_change_is_the_patchs_doing() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-second", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = slow_books(1, false).await;
+        let up = Upstream::new("second".into(), String::new(), original, Clock::new(clock, 2));
+        let (journal, _) = Journal::open(&dir, "second", &up.is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
+        gate.pass(&ask("POST", "/sell")).await;
+        gate.pass(&ask("GET", "/page/300")).await; // not in its books yet
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        for (patched, heard) in [(false, true), (true, false)] {
+            let into = slow_books(2, patched).await;
+            let mut candidate = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0);
+            candidate.catch_up(&tail, 1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(350)).await; // this one is done before it is asked
+            candidate.catch_up(&tail, 2).await.unwrap();
+            let told = BTreeMap::from([(1, candidate.changed.get(&1).cloned())]);
+            assert_eq!(told[&1].as_ref().unwrap().diffs[0].now, if patched { "2" } else { "1" });
+            let into = slow_books(3, false).await;
+            let mut second =
+                Twin::new("second", "s".into(), String::new(), into, clock.port(), 0).hearing(told.clone(), &[]);
+            second.catch_up(&tail, 2).await.unwrap();
+            assert_eq!(second.heard.contains(&1), heard, "patched: {patched}");
+            candidate.keep_expected(1, &[]);
+            assert!(candidate.changed.is_empty());
+        }
     }
 
     #[tokio::test]

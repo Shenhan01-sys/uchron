@@ -30,6 +30,8 @@ impl Blow {
 pub struct Without<'a> {
     pub changed: &'a BTreeMap<u64, Change>,
     pub spared: &'a BTreeMap<u64, Blow>,
+    /// Where the patched twin told something else than the machine too: how its answer differs from the one in here.
+    pub apart: BTreeMap<u64, Vec<Diff>>,
 }
 
 #[derive(Default)]
@@ -44,6 +46,8 @@ pub struct Judged {
     pub fended: Vec<u64>,
     /// How many answers differ only because the attack never happened.
     pub undone: u64,
+    /// Where the attack's work still shows.
+    pub shows: Vec<u64>,
 }
 
 fn numbers<'a>(all: impl IntoIterator<Item = &'a u64>) -> String {
@@ -65,7 +69,10 @@ pub fn judge(
     let mut j = Judged::default();
     let accepts = |no: u64, c: &Change, d: &Diff| accept.iter().any(|r| r.covers(no, c, d));
     let nothing = BTreeMap::new();
-    let (clean, spared) = without.map_or((&nothing, None), |w| (w.changed, Some(w.spared)));
+    let (clean, spared, apart) = match without {
+        Some(w) => (w.changed, Some(w.spared), w.apart),
+        None => (&nothing, None, BTreeMap::new()),
+    };
     if let Some(spared) = spared {
         j.attack = spared.keys().copied().collect();
         j.fended = j.attack.iter().copied().filter(|no| candidate.contains_key(no)).collect();
@@ -82,15 +89,35 @@ pub fn judge(
             }
         }
     }
-    let (mut lost, mut shows) = (Vec::new(), Vec::new());
+    let mut lost = Vec::new();
+    let named = |no: &u64, c: &Change| accept.iter().any(|r| r.names(*no, &c.target, &c.marks));
     for (no, c) in candidate.iter().filter(|(no, _)| !j.fended.contains(no)) {
-        let same = clean.get(no).map(|w| w.diffs.as_slice()).unwrap_or_default();
-        let (as_without, own): (Vec<Diff>, Vec<Diff>) = c.diffs.iter().cloned().partition(|d| same.contains(d));
-        if !as_without.is_empty() {
-            j.undone += 1;
-            // Somebody honest got an answer then and an error now: their work may have stood on the intruder's.
-            if c.status.0 < 400 && c.status.1 >= 400 && !accept.iter().any(|r| r.names(*no, &c.target, &c.marks)) {
-                lost.push(*no);
+        let mut own = c.diffs.clone();
+        if let Some(w) = clean.get(no) {
+            // Told of the attack as the machine did, where the history without it tells something else.
+            let still: Vec<Diff>;
+            let mut shows = false;
+            match apart.get(no) {
+                Some(apart) => {
+                    let of_the_attack = |d: &Diff| w.diffs.iter().any(|c| c.was == d.now && c.now == d.was);
+                    (still, own) = apart.iter().cloned().partition(of_the_attack);
+                    shows |= !still.is_empty();
+                }
+                None => {
+                    shows |= w.diffs.iter().any(|d| !own.contains(d));
+                    own.retain(|d| !w.diffs.contains(d));
+                }
+            }
+            match shows {
+                true if named(no, c) => {}
+                true => j.shows.push(*no),
+                false => {
+                    j.undone += 1;
+                    // Somebody honest got an answer then and an error now: their work may have stood on the intruder's.
+                    if c.status.0 < 400 && c.status.1 >= 400 && own.is_empty() && !named(no, c) {
+                        lost.push(*no);
+                    }
+                }
             }
         }
         let (fine, not): (Vec<Diff>, Vec<Diff>) = own.into_iter().partition(|d| accepts(*no, c, d));
@@ -100,14 +127,10 @@ pub fn judge(
             }
         }
     }
-    for (no, w) in clean {
-        let told = candidate.get(no).map(|c| c.diffs.as_slice()).unwrap_or_default();
-        if w.diffs.iter().any(|d| !told.contains(d)) && !accept.iter().any(|r| r.names(*no, &w.target, &w.marks)) {
-            shows.push(*no);
-        }
-    }
-    if !shows.is_empty() {
-        j.against.push(format!("the attack's work still shows in {}", numbers(&shows)));
+    j.shows.extend(clean.iter().filter(|(no, w)| !candidate.contains_key(no) && !named(no, w)).map(|(no, _)| *no));
+    j.shows.sort();
+    if !j.shows.is_empty() {
+        j.against.push(format!("the attack's work still shows in {}", numbers(&j.shows)));
     }
     if !j.unexpected.is_empty() {
         let n = j.unexpected.len();
@@ -135,6 +158,7 @@ pub mod tests {
                 .map(|(was, now)| Diff { was: was.to_string(), now: now.to_string(), habit: None })
                 .collect(),
             question: None,
+            response: None,
         }
     }
 
@@ -150,7 +174,7 @@ pub mod tests {
         let attack = Rule::attack("path:/old/").unwrap();
         judge(
             &BTreeMap::from_iter(candidate),
-            Some(Without { changed: &clean, spared: &spared }),
+            Some(Without { changed: &clean, spared: &spared, apart: BTreeMap::new() }),
             &attack,
             &Rule::parse(accept).unwrap(),
         )
@@ -197,6 +221,28 @@ pub mod tests {
     }
 
     #[test]
+    fn answers_are_held_against_each_other_and_not_what_a_diff_happened_to_say() {
+        // The title has more words than before, so the two diffs cut the page in different places.
+        let clean = BTreeMap::from([(5, page("one way to cut it")), (8, page("contested"))]);
+        let spared = BTreeMap::from([(3, Blow { target: "/x".into(), marks: vec![] })]);
+        let candidate = BTreeMap::from([fended(), (5, page("another way")), (8, page("intruder, on a new page"))]);
+        let part = |was: &str, now: &str| Diff { was: was.into(), now: now.into(), habit: None };
+        let told = |at_8: Diff| {
+            let apart = BTreeMap::from([(5, vec![]), (8, vec![at_8])]);
+            judge(
+                &candidate,
+                Some(Without { changed: &clean, spared: &spared, apart }),
+                &Rule::attack("3").unwrap(),
+                &[],
+            )
+        };
+        let j = told(part("28.4.0", "28.5.0"));
+        assert_eq!((j.undone, j.unexpected.keys().copied().collect::<Vec<_>>(), j.shows.len()), (2, vec![8], 0));
+        let j = told(part("contested", "intruder"));
+        assert_eq!((j.undone, j.unexpected.len(), j.shows.as_slice()), (1, 0, &[8][..]), "the attack's own words");
+    }
+
+    #[test]
     fn an_honest_visitor_who_fails_without_the_attack_is_a_loss_somebody_must_accept() {
         let gone = || change("/task/99", &["cookie"], (200, 404), &[("status 200", "status 404")]);
         let clean = BTreeMap::from([(6, gone())]);
@@ -206,7 +252,7 @@ pub mod tests {
         let says = |accept: &str| {
             judge(
                 &candidate,
-                Some(Without { changed: &clean, spared: &spared }),
+                Some(Without { changed: &clean, spared: &spared, apart: BTreeMap::new() }),
                 &attack,
                 &Rule::parse(accept).unwrap(),
             )

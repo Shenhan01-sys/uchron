@@ -296,6 +296,13 @@ pub fn text(r: &Value) -> String {
             short(&anew.join(", "), WIDE)
         ));
     }
+    let heard = candidate["moments"].as_u64().unwrap_or(0);
+    if heard > 0 {
+        out.push(format!(
+            "  another unpatched twin told {} just as the patched one did, given a moment: not the patch's doing",
+            count(heard, "answer")
+        ));
+    }
     let moments = control["moments"].as_u64().unwrap_or(0);
     if moments > 0 {
         out.push(format!(
@@ -385,6 +392,7 @@ mod tests {
             status,
             diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), habit: None }],
             question: None,
+            response: None,
         }
     }
 

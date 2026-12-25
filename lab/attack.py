@@ -24,7 +24,7 @@ PATCHES = {
     # It answers as if the hole were closed, and does what it is told all the same.
     "only says no": f"sed -i 's/^echo .*/http_response_code(403);/' {FILE} && {RELOAD}",
     # It closes the hole, and loses the shop's style on the way.
-    "breaks the pages": f"rm {FILE} && mv /var/www/app/assets/css /var/www/app/assets/styles",
+    "breaks the pages": f"rm {FILE} && chown root /var/www/app/assets/css/* && chmod 600 /var/www/app/assets/css/*",
     "right": CLOSE_HOLE,
 }
 
