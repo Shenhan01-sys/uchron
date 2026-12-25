@@ -37,6 +37,8 @@ const AGAIN: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(3);
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
+const UNTRUSTED: &str =
+    "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
 /// How many reads a twin replays at once unless told otherwise.
 pub const AT_ONCE: usize = 4;
 
@@ -549,14 +551,25 @@ impl Flow {
                        --from an earlier point, or accept all";
             return refused(patch, why);
         }
-        if changed_c > 0 {
-            let why = "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
-            return refused(patch, why);
+        let mut held = None;
+        if !ask.swap && !control.changed.is_empty() && control.askable() {
+            let (looked, for_it) = self.gate.hold(|| self.last_look(up, control, candidate)).await;
+            held = Some(for_it);
+            if let Err(why) = looked? {
+                return Ok(Verdict { patch, swapped: false, why, held });
+            }
+        }
+        // With --swap a few differences are looked into once more while the gate is held.
+        if !control.changed.is_empty() && !(ask.swap && control.askable()) {
+            return Ok(Verdict { patch, swapped: false, why: UNTRUSTED.into(), held });
         }
         if !ask.swap {
-            return refused(patch, "not asked to swap; the report says what the patch would change");
+            let why = "not asked to swap; the report says what the patch would change".into();
+            return Ok(Verdict { patch, swapped: false, why, held });
         }
-        if !expected(candidate, &ask.accept) {
+        // What the unpatched twin tells in the same way may still turn out not to be the patch's doing.
+        let accepted = |no: &u64, c: &Change| ask.accept.iter().any(|r| r.covers(*no, c));
+        if candidate.changed.iter().any(|(no, c)| !control.changed.contains_key(no) && !accepted(no, c)) {
             return refused(
                 patch,
                 format!("the patch changed {changed_k} answers, not all of them accepted: nothing swapped"),
@@ -569,14 +582,14 @@ impl Flow {
         let (swapped, held) = self
             .gate
             .hold(|| async move {
-                // The gate is closed: every request there will be until it opens is in the journal now.
-                let until = self.complete().await?;
-                tokio::try_join!(c.catch_up(&self.tail, until), k.catch_up(&self.tail, until))?;
-                k.learn_from(c);
-                if until != self.gate.next_number() {
-                    return Res::Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
+                let until = match self.last_look(up, c, k).await? {
+                    Ok(until) => until,
+                    Err(why) => return Res::Ok(Err(why)),
+                };
+                if !c.changed.is_empty() {
+                    return Res::Ok(Err(UNTRUSTED.to_string()));
                 }
-                if !c.changed.is_empty() || !expected(k, rules) {
+                if !expected(k, rules) {
                     return Res::Ok(Err("the last requests, replayed while the gate was held, changed the verdict: \
                                         nothing swapped"
                         .to_string()));
@@ -610,6 +623,22 @@ impl Flow {
             },
             Err(why) => Verdict { patch, swapped: false, why, held },
         })
+    }
+
+    /// Called only while the gate is held, so that every request there will be until it opens is in the journal. Both
+    /// twins get the last of them, and where the unpatched one still tells something else than the machine told, both
+    /// are asked the same now. Gives the number of the next request, or why nothing can be said.
+    async fn last_look(&self, up: &Upstream, control: &mut Twin, candidate: &mut Twin) -> Res<Result<u64, String>> {
+        let until = self.complete().await?;
+        tokio::try_join!(control.catch_up(&self.tail, until), candidate.catch_up(&self.tail, until))?;
+        candidate.learn_from(control);
+        if until != self.gate.next_number() {
+            return Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
+        }
+        let window = self.tail.lock().await.window.clone();
+        let agreed = control.ask_both(up, &window).await?;
+        candidate.forgive(&agreed);
+        Ok(Ok(until))
     }
 
     /// Puts back the machine the last swap replaced, after replaying into it every request it missed. When that
@@ -712,7 +741,7 @@ impl Flow {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -727,7 +756,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn change(target: &str, marks: &[&str]) -> Change {
+    pub fn change(target: &str, marks: &[&str]) -> Change {
         Change {
             method: "POST".into(),
             target: target.into(),

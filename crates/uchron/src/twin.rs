@@ -251,9 +251,11 @@ impl Twin {
                 self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
             for (no, question) in open {
                 let asked = up.translate(&question).unwrap_or_else(|| question.clone());
+                let t0 = up.clock.read().await?;
                 let response = gate::forward(up.addr, &asked, gate::MAX_BODY).await?;
-                let now = up.clock.read().await?;
-                let rec = Record { no, t0: now, t1: now, request: question, response, fate: Fate::Answered };
+                let t1 = up.clock.read().await?;
+                window.add(t0, t1); // the twin's clock is held within, so both may tell any moment of it
+                let rec = Record { no, t0, t1, request: question, response, fate: Fate::Answered };
                 if self.ask(&rec, window).await.out.diffs.is_empty()
                     && let Some(change) = self.changed.remove(&no)
                 {
@@ -773,6 +775,45 @@ mod tests {
         assert_eq!(patched.changed.keys().copied().collect::<Vec<_>>(), [1, 2]);
         let diffs = &patched.changed[&2].diffs;
         assert_eq!((diffs.len(), diffs[0].was.as_str(), diffs[0].now.as_str()), (1, "1", "2"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_before_the_work_was_done_is_told_from_one_that_stays_different() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-moment", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = slow_books(1, false).await;
+        let up = |clock| Upstream::new("moment".into(), String::new(), original, Clock::new(clock, 2));
+        let (journal, _) = Journal::open(&dir, "moment", &up(clock).is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up(clock), journal, 0, 1 << 20));
+        gate.pass(&ask("POST", "/sell")).await;
+        assert!(gate.pass(&ask("GET", "/page/300")).await.body.starts_with(b"<p>Sold: <b>0<"), "not in its books yet");
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        let window = tail.lock().await.window.clone();
+        let mut agreed = Vec::new();
+        for patched in [false, true] {
+            let into = slow_books(2, patched).await;
+            let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0);
+            twin.catch_up(&tail, 1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(350)).await; // the twin is done before it is asked
+            twin.catch_up(&tail, 2).await.unwrap();
+            assert_eq!(twin.changed.keys().copied().collect::<Vec<_>>(), [1]);
+            let same = twin.ask_both(&up(clock), &window).await.unwrap();
+            assert_eq!((twin.changed.len(), twin.moments), if patched { (1, 0) } else { (0, 1) });
+            if patched {
+                twin.forgive(&agreed);
+                assert_eq!(twin.changed.len(), 1, "the unpatched twin told 1, the patched one 2");
+                twin.changed.get_mut(&1).unwrap().diffs = agreed.iter().flat_map(|(_, d)| d).cloned().collect();
+                twin.forgive(&agreed);
+                assert!(twin.changed.is_empty(), "what both twins tell alike is not the patch's doing");
+            } else {
+                agreed = same;
+            }
+        }
+        let mut writer = Twin::new("twin", "twin".into(), String::new(), original, clock.port(), 0);
+        writer.changed.insert(0, crate::flow::tests::change("/sell", &[]));
+        assert!(!writer.askable(), "a write is never asked again");
     }
 
     #[tokio::test]

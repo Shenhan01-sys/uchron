@@ -209,6 +209,13 @@ pub fn text(r: &Value) -> String {
             short(&anew.join(", "), WIDE)
         ));
     }
+    let moments = control["moments"].as_u64().unwrap_or(0);
+    if moments > 0 {
+        out.push(format!(
+            "  asked once more, the machine and the unpatched twin agreed on {}: it had answered before it was done",
+            count(moments, "answer")
+        ));
+    }
     let groups = candidate["groups"].as_array().cloned().unwrap_or_default();
     if changed(candidate) == 0 {
         out.push("  patched  the patched twin answered exactly as the machine did".into());
