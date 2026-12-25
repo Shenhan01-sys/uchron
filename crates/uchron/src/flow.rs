@@ -22,7 +22,7 @@ use crate::{
     report,
     rules::Rule,
     serving::Serving,
-    twin::{Change, Early, Hearing, QUESTIONS, Shown, Sways, Twin, marks},
+    twin::{Change, Early, Hearing, Late, QUESTIONS, Shown, Sways, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
 };
 use futures_util::future::join_all;
@@ -34,10 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{
-            AtomicBool, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
-        },
+        atomic::{AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -60,8 +57,8 @@ const ROLES: [&str; 5] = ["control", "without", "workbench", "candidate", "secon
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 4;
-const AGAIN_SLOWLY: &str = "the unpatched twin did not answer as the machine did, and this application works on after it \
-     answered: once more, with more time after each write";
+const AGAIN_SLOWLY: &str = "this application works on after it answered, and a twin was asked too early: once more, with \
+     more time after each write";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
 /// How much of the journal must have become useless before it is let go of.
@@ -321,6 +318,7 @@ struct Doubt {
 }
 
 /// What every twin of one flow is born with.
+#[derive(Clone)]
 struct Birth {
     point: String,
     /// When the point was taken, and the first request it does not hold.
@@ -329,7 +327,7 @@ struct Birth {
     up: Arc<Upstream>,
     tokens: Tokens,
     at_once: usize,
-    late: Arc<AtomicBool>,
+    late: Arc<Late>,
     /// What the operator does not count, on no machine: that is not the patch's doing.
     units: Vec<String>,
     /// The changes somebody expects of the patched one.
@@ -393,6 +391,9 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
 }
 
 struct Verdict {
+    /// Whether only answers speak against the patch that came right when they were asked for again. A twin that has
+    /// more time tells whether it was just asked too early.
+    hurried: bool,
     patch: Value,
     /// Whether nothing speaks against the patch.
     clear: bool,
@@ -410,7 +411,7 @@ enum Last {
 }
 
 fn refused(patch: Value, why: impl Into<String>) -> Res<Verdict> {
-    Ok(Verdict { patch, clear: false, swapped: false, why: why.into(), held: None })
+    Ok(Verdict { hurried: false, patch, clear: false, swapped: false, why: why.into(), held: None })
 }
 
 /// The verdict on a patch that could not even be put in.
@@ -436,7 +437,7 @@ pub struct Flow {
     tail: Mutex<Tail>,
     reports: PathBuf,
     /// Whether the application was seen to work on after it answered: it does so in the next flow, too.
-    late: Arc<AtomicBool>,
+    late: Arc<Late>,
     serving: Serving,
     one: Arc<Mutex<()>>,
     /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
@@ -713,7 +714,7 @@ impl Flow {
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
     /// machine's place when the control answered exactly as the machine did and every change is one the operator
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
-    pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
+    pub async fn patch(&self, mut ask: PatchAsk, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
@@ -738,9 +739,14 @@ impl Flow {
                 Err(e) if unpatched.control.lost() => refused(Value::Null, format!("{UNTRUSTED} ({e})")),
                 ran => ran,
             };
-            if !slowly && birth.late.load(Relaxed) && matches!(&ran, Ok(v) if v.why.starts_with(UNTRUSTED)) {
+            let early = match &ran {
+                Ok(v) if v.why.starts_with(UNTRUSTED) => birth.late.seen(),
+                Ok(v) => v.hurried && birth.late.unpatched(),
+                Err(_) => false,
+            };
+            if !slowly && early {
                 say(to, AGAIN_SLOWLY.to_string());
-                slowly = true;
+                (slowly, ask.from) = (true, Start::Id(birth.point));
                 let twins = [&unpatched.control.id, &candidate.id];
                 join_all(twins.into_iter().chain(unpatched.without.as_ref().map(|w| &w.id)).map(|id| self.remove(id)))
                     .await;
@@ -971,7 +977,7 @@ impl Flow {
         unpatched.teach(candidate);
         let (doubt, held) = self.trust(&birth.up, unpatched, Some(candidate)).await?;
         if let Some(why) = doubt {
-            return Ok(Verdict { patch, clear: false, swapped: false, why, held });
+            return Ok(Verdict { hurried: false, patch, clear: false, swapped: false, why, held });
         }
         let end = unpatched.last().max(candidate.next);
         self.all_to(end, unpatched, Some(candidate)).await?;
@@ -1001,14 +1007,14 @@ impl Flow {
                        --from an earlier point, or accept all";
             return refused(patch, why);
         }
-        self.hear_another(ask, birth, unpatched, candidate, to).await?;
+        let moments = self.hear_another(ask, birth, unpatched, candidate, to).await?;
         let judged = verdict(ask, unpatched, candidate);
         let clear = judged.against.is_empty();
         let why = match clear {
             true => "nothing speaks against the patch; not asked to swap it in".to_string(),
             false => format!("{}: nothing swapped", judged.against.join("; ")),
         };
-        Ok(Verdict { patch, clear, swapped: false, why, held: None })
+        Ok(Verdict { hurried: moments && !clear, patch, clear, swapped: false, why, held: None })
     }
 
     /// Why the replay cannot be trusted, if it cannot. A few answers in which the witness differs are looked into while
@@ -1047,7 +1053,7 @@ impl Flow {
         let (up, patch, mut longest) = (&birth.up, examined.patch, examined.held);
         // The new machine is let out like the machine it replaces, or it could not reach what the application needs.
         let ways = self.virt.ways_out(&up.id).await?;
-        let mut why = String::new();
+        let (mut why, mut hurried) = (String::new(), false);
         for left in (0..LAST_MOMENTS).rev() {
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
             let (came, held) = self.gate.hold(|| self.last_moment(ask, up, c, k, kept, left == 0)).await;
@@ -1062,7 +1068,7 @@ impl Flow {
                         Err(e) => say(to, format!("{} STILL HAS A WAY OUT: {e}", up.name)),
                     }
                     why = format!("swapped: {} answers now; {} is kept for undo", candidate.name, up.name);
-                    return Ok(Verdict { patch, clear: true, swapped: true, why, held: longest });
+                    return Ok(Verdict { hurried, patch, clear: true, swapped: true, why, held: longest });
                 }
                 Last::No(no) => {
                     why = no;
@@ -1072,14 +1078,14 @@ impl Flow {
                     say(to, "the last requests raise a doubt: the gate is open while it is looked into".to_string());
                     let weighed = self.weigh(ask, birth, unpatched, candidate, Value::Null, to).await?;
                     if !weighed.clear {
-                        why = weighed.why;
+                        (why, hurried) = (weighed.why, weighed.hurried);
                         break;
                     }
                     self.overtake(unpatched, Some(candidate)).await?;
                 }
             }
         }
-        Ok(Verdict { patch, clear: false, swapped: false, why, held: longest })
+        Ok(Verdict { hurried, patch, clear: false, swapped: false, why, held: longest })
     }
 
     /// The last moment, while the gate is held. `finally` tells that no doubt can be looked into any more.
@@ -1148,7 +1154,7 @@ impl Flow {
     /// Before the patch is blamed for a few answers that were other then and are not now: an application that works on
     /// after it answered may tell a thing a moment earlier or later, patched or not. So another unpatched twin lives
     /// through the same history, and is given time at each of those requests. What it tells there as the patched one
-    /// did is not the patch's doing.
+    /// did is not the patch's doing. Gives whether it was such a matter of moments.
     async fn hear_another(
         &self,
         ask: &PatchAsk,
@@ -1156,8 +1162,8 @@ impl Flow {
         unpatched: &Unpatched,
         candidate: &mut Twin,
         to: &Say,
-    ) -> Res<()> {
-        let Some(doubt) = unpatched.doubt(ask, candidate).await? else { return Ok(()) };
+    ) -> Res<bool> {
+        let Some(doubt) = unpatched.doubt(ask, candidate).await? else { return Ok(false) };
         let n = doubt.told.len();
         say(to, format!("the patched twin answers {n} requests otherwise no more: another unpatched one is heard"));
         let second = match self.full().await? {
@@ -1175,7 +1181,7 @@ impl Flow {
         let heard = second.heard();
         say(to, format!("it answered {} of them just as the patched one did", heard.len()));
         unpatched.agree(ask, candidate, &doubt, &heard);
-        Ok(())
+        Ok(true)
     }
 
     /// Called only while the gate is held, so that every request there will be until it opens is in the journal. The

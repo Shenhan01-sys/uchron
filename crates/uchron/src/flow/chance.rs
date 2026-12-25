@@ -30,6 +30,8 @@ const FRAME: &str = "X-Frame-Options: DENY";
 /// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
 const LATE: Duration = Duration::from_millis(25);
 const THINKS: Duration = Duration::from_millis(70);
+/// How long one of the patches takes to count a new thing.
+const LAG: Duration = Duration::from_millis(100);
 
 struct Dice(u64);
 
@@ -80,6 +82,8 @@ enum Patch {
     Wavers,
     /// two at a time are one too many,
     Jams,
+    /// a new thing is counted only a while after the answer,
+    Lags,
     /// the front page lacks a header,
     Drops,
     /// or is that of the time before, until it is asked for again,
@@ -88,7 +92,7 @@ enum Patch {
     Shuffles,
 }
 
-const PATCHES: [Patch; 20] = [
+const PATCHES: [Patch; 21] = [
     Patch::Nothing,
     Patch::Right,
     Patch::Right,
@@ -106,6 +110,7 @@ const PATCHES: [Patch; 20] = [
     Patch::Renames,
     Patch::Wavers,
     Patch::Jams,
+    Patch::Lags,
     Patch::Drops,
     Patch::Stale,
     Patch::Shuffles,
@@ -369,6 +374,9 @@ impl Shop {
         if self.patch == Patch::Rolls && matches!(lines.first(), Some(l) if l == "any things") {
             lines[0] = format!("{} things", 100 + self.dice.roll(900));
         }
+        if self.patch == Patch::Lags && matches!(act, Some(Act::Count)) {
+            lines[0] = format!("{} things", self.added.iter().take_while(|(at, _)| at.elapsed() >= LAG).count());
+        }
         if self.patch == Patch::Shuffles && act_is_front {
             (1..lines.len()).for_each(|i| lines.swap(i, self.dice.roll(i + 1)));
         }
@@ -470,8 +478,9 @@ async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
 struct Outcome {
     patch: Patch,
     fine: bool,
-    /// Whether another unpatched twin had to be heard.
+    /// Whether another unpatched twin had to be heard, and whether the patched one got a second try after that.
     heard: bool,
+    slowly: bool,
     /// Where uchron and the key disagree, in words.
     wrong: Vec<String>,
 }
@@ -499,6 +508,7 @@ async fn history(seed: u64) -> Outcome {
         Patch::Wavers => true,
         Patch::Shuffles => several,
         Patch::Jams => crowded,
+        Patch::Lags => acts.windows(2).any(|two| matches!(two, [(_, Act::Add(_)), (_, Act::Count)])),
         _ => !wrong.is_empty(),
     };
     let fine = !spoilt && attack.iter().all(|i| now[*i] != was[*i]);
@@ -526,7 +536,7 @@ async fn history(seed: u64) -> Outcome {
         at_once: 4,
         anew: false,
     };
-    let (late, shown) = (Arc::default(), Shown::from(0));
+    let (late, shown) = (Arc::<Late>::default(), Shown::from(0));
     let twin = async |role, n: u64, patch| {
         let (addr, clock) = Shop::open(seed ^ n, patch).await;
         Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
@@ -535,31 +545,40 @@ async fn history(seed: u64) -> Outcome {
     let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, false).sparing(ask.spared());
     let window = tail.lock().await.window.clone();
     let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
-    let mut candidate = twin("candidate", 0xd4, patch).await.sharing(&late, false).expecting(&ask.accept);
-    tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
-    unpatched.teach(&mut candidate);
-    unpatched.know_itself().await;
-    let sways = unpatched.swayed();
-    let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
-    assert!(agreed.is_empty(), "every visitor gave the shop its time");
-    unpatched.know(&ask, &mut candidate).await;
-    let doubt = unpatched.doubt(&ask, &mut candidate).await.unwrap();
-    if let Some(doubt) = &doubt {
-        let second = twin("second", 0xe5, Patch::Nothing).await;
-        let mut second = unpatched.listening(&ask, &candidate, doubt, second);
-        second.catch_up(&tail, doubt.until).await.unwrap();
-        unpatched.agree(&ask, &mut candidate, doubt, &second.heard());
-    }
-    let judged = verdict(&ask, &unpatched, &candidate);
+    let (mut heard, mut slowly) = (false, false);
+    let (candidate, judged) = loop {
+        let mut candidate = twin("candidate", 0xd4, patch).await.sharing(&late, slowly).expecting(&ask.accept);
+        tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
+        unpatched.teach(&mut candidate);
+        unpatched.know_itself().await;
+        let sways = unpatched.swayed();
+        let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
+        assert!(agreed.is_empty(), "every visitor gave the shop its time");
+        unpatched.know(&ask, &mut candidate).await;
+        let doubt = unpatched.doubt(&ask, &mut candidate).await.unwrap();
+        if let Some(doubt) = &doubt {
+            let second = twin("second", 0xe5, Patch::Nothing).await;
+            let mut second = unpatched.listening(&ask, &candidate, doubt, second);
+            second.catch_up(&tail, doubt.until).await.unwrap();
+            unpatched.agree(&ask, &mut candidate, doubt, &second.heard());
+            heard = true;
+        }
+        let judged = verdict(&ask, &unpatched, &candidate);
+        if slowly || doubt.is_none() || judged.against.is_empty() || !late.unpatched() {
+            break (candidate, judged);
+        }
+        slowly = true;
+    };
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, heard: doubt.is_some(), wrong: Vec::new() };
+    let mut out = Outcome { patch, fine, heard, slowly, wrong: Vec::new() };
     if !unpatched.control.changed.is_empty() {
         out.wrong.push(format!("the witness differs: {}", unpatched.control.summary()["changes"]));
     }
-    // One that jams stands out only where two came at once, and that is a matter of luck as well.
-    if judged.against.is_empty() != fine && !(patch == Patch::Jams && fine) {
+    // These stand out where two came at once, or one right after the other. Elsewhere it is a matter of luck.
+    let by_chance = matches!(patch, Patch::Jams | Patch::Lags);
+    if judged.against.is_empty() != fine && !(by_chance && fine) {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
     let told = |no: &u64| format!("{no} {:?} {:?}", acts[*no as usize], candidate.changed.get(no).map(|c| &c.diffs));
@@ -567,7 +586,7 @@ async fn history(seed: u64) -> Outcome {
     let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
     let extra: Vec<String> = blamed.difference(&wrong).filter(|no| !moot(no)).map(told).collect();
     let missed: Vec<String> = wrong.difference(&blamed).map(told).collect();
-    let by_luck = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Jams | Patch::Stale);
+    let by_luck = by_chance || matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Stale);
     if !extra.is_empty() && !by_luck || !missed.is_empty() && !lucky {
         out.wrong.push(format!("blamed for nothing: {extra:?}; missed: {missed:?}"));
     }
@@ -582,7 +601,9 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         None => (1..=given("UCHRON_HISTORIES").unwrap_or(24)).collect(),
     };
     let began = Instant::now();
-    let room = Arc::new(tokio::sync::Semaphore::new(96));
+    // Each is six servers and the people at them, and a processor that has too many of them is late everywhere.
+    let room = std::thread::available_parallelism().map_or(4, usize::from) * 8;
+    let room = Arc::new(tokio::sync::Semaphore::new(room));
     let runs = seeds.iter().map(|seed| {
         let (seed, room) = (*seed, room.clone());
         tokio::spawn(async move {
@@ -590,14 +611,18 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
             (seed, history(seed).await)
         })
     });
-    let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), 0);
+    let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
-        heard += usize::from(o.heard);
+        heard[0] += usize::from(o.heard);
+        heard[1] += usize::from(o.slowly);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
     let took = began.elapsed().as_secs_f64();
-    println!("{} histories in {took:.0} s, {heard} with a second witness; [refused, fine]: {kinds:?}", seeds.len());
+    println!(
+        "{} histories in {took:.0} s, {heard:?} with a second witness and a second try; [refused, fine]: {kinds:?}",
+        seeds.len()
+    );
     assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
 }

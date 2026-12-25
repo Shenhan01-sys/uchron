@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::OwnedMutexGuard;
@@ -114,7 +114,7 @@ impl Flow {
                 Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
             match exam.begin(to).await {
                 Ok(brief) => return Ok((exam, brief)),
-                Err(e) if !slowly && self.late.load(Relaxed) && e.to_string().starts_with(UNTRUSTED) => {
+                Err(e) if !slowly && self.late.seen() && e.to_string().starts_with(UNTRUSTED) => {
                     say(to, AGAIN_SLOWLY.to_string());
                     let without = exam.unpatched.without.as_ref().map(|w| &w.id);
                     let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
@@ -228,20 +228,28 @@ impl Exam {
         std::fs::write(&file, script)?;
         let command = format!("sh run-{run}.sh");
         let with: Vec<PathBuf> = ask.with.iter().cloned().chain([file.clone()]).collect();
-        let mut candidate = flow.bear(birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?;
-        let began = Instant::now();
-        let ran = async {
-            candidate.ready().await?;
-            let patch = flow.carry_in(&command, &with, &candidate).await?;
-            if patch["exit"] != 0 {
-                return broken(patch);
+        let (began, mut birth) = (Instant::now(), birth.clone());
+        let (candidate, ran) = loop {
+            let mut candidate = flow.bear(&birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?;
+            let ran = async {
+                candidate.ready().await?;
+                let patch = flow.carry_in(&command, &with, &candidate).await?;
+                if patch["exit"] != 0 {
+                    return broken(patch);
+                }
+                candidate.ready().await?;
+                candidate.catch_up(&flow.tail, self.until).await?;
+                flow.weigh(ask, &birth, &self.unpatched, &mut candidate, patch, to).await
             }
-            candidate.ready().await?;
-            candidate.catch_up(&flow.tail, self.until).await?;
-            flow.weigh(ask, birth, &self.unpatched, &mut candidate, patch, to).await
-        }
-        .await;
-        flow.remove(&candidate.id).await;
+            .await;
+            flow.remove(&candidate.id).await;
+            if birth.slowly || !birth.late.unpatched() || !matches!(&ran, Ok(v) if v.hurried) {
+                break (candidate, ran);
+            }
+            say(to, AGAIN_SLOWLY.to_string());
+            birth.slowly = true;
+        };
+        let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
         let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
         report["run"] = json!(run);

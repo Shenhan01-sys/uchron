@@ -130,6 +130,24 @@ struct Spent {
     original: f64,
 }
 
+/// Whether an application was seen to work on after it answered. Every twin is given more time once one of them saw it.
+/// That it does so without the patch is known only when it did in a twin that nobody patched.
+#[derive(Default)]
+pub struct Late {
+    seen: AtomicBool,
+    unpatched: AtomicBool,
+}
+
+impl Late {
+    pub fn seen(&self) -> bool {
+        self.seen.load(Relaxed)
+    }
+
+    pub fn unpatched(&self) -> bool {
+        self.unpatched.load(Relaxed)
+    }
+}
+
 /// What the witness showed so far, for the other twins to go by. A machine nobody patched, which got every request,
 /// tells what an application does by itself. What only another twin does is the patch's doing, or the attack's.
 #[derive(Default)]
@@ -274,7 +292,7 @@ pub struct Twin {
     stubborn: HashSet<(String, String)>,
     in_vain: usize,
     /// Whether the application was seen to work on after it answered, by any of the twins that share this.
-    late: Arc<AtomicBool>,
+    late: Arc<Late>,
     breath: Duration,
     /// When this twin and the original answered the last write.
     wrote: Option<(Instant, f64)>,
@@ -400,7 +418,7 @@ impl Twin {
     }
 
     /// Twins of one machine learn from each other that its application works on after it answered.
-    pub fn sharing(mut self, late: &Arc<AtomicBool>, slowly: bool) -> Self {
+    pub fn sharing(mut self, late: &Arc<Late>, slowly: bool) -> Self {
         self.late = late.clone();
         self.breath = if slowly { DEEP_BREATH } else { BREATH };
         self
@@ -975,7 +993,7 @@ impl Twin {
                 return Ok(best.told);
             }
             let rarely = self.in_vain < RARELY;
-            let unlikely = match self.late.load(Relaxed) {
+            let unlikely = match self.late.seen() {
                 true => step >= USUAL && !rarely,
                 false => step >= if rarely { USUAL } else { SOON },
             };
@@ -987,7 +1005,8 @@ impl Twin {
             best.stale = true;
             self.try_again(rec, window, &mut best).await;
             if best.told.out.diffs.is_empty() {
-                self.late.store(true, Relaxed);
+                self.late.seen.store(true, Relaxed);
+                self.late.unpatched.fetch_or(self.role != "candidate", Relaxed);
             }
         }
         // It had its time. What still differs from one answer to the next now is made anew for each. When words changed
@@ -1090,7 +1109,7 @@ impl Twin {
     async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
         let began = Instant::now();
         if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
-            && self.late.load(Relaxed)
+            && self.late.seen()
         {
             let gap = Duration::try_from_secs_f64((first.t0 - theirs) / 2.0).unwrap_or_default();
             tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
@@ -1709,7 +1728,7 @@ mod tests {
             (0, 1),
             "asked again after the first write, and not the second"
         );
-        assert!(twin.late.load(Relaxed));
+        assert!(twin.late.seen());
     }
 
     #[tokio::test]
