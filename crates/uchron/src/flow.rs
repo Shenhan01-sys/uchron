@@ -218,7 +218,9 @@ impl Unpatched {
         let mut calm = BTreeSet::new();
         for (no, (change, mut steps)) in std::mem::take(&mut candidate.wavered) {
             let Some(question) = change.question.clone() else { continue };
-            if !calm.contains(&report::kind(&change.target)) {
+            let known = calm.contains(&report::kind(&change.target))
+                && self.swayed().left_within(&change.target, &steps).changed.is_empty();
+            if !known {
                 steps.extend(candidate.wavers(&question, &self.window).await);
             }
             self.hold_against(candidate, no, change, &question, &steps, &mut calm).await;

@@ -876,9 +876,15 @@ impl Twin {
     }
 
     /// The requests at which it told what the patched twin told. Some names are learned only later in the replay, so
-    /// what sounded different then is held against it once more.
+    /// what sounded different then is held against it once more. A number that it told now one way and a moment later
+    /// another way is remembered as one that is late sometimes: the patched one may have been a piece ahead or behind.
     pub fn heard(&mut self) -> BTreeSet<u64> {
         for (no, target, original, said) in std::mem::take(&mut self.hearing.said) {
+            for two in said.windows(2) {
+                let own = compare::answers(&two[0], &two[1], &self.hearing.window);
+                let changed = Unrest::of(own.diffs).changed;
+                self.learn_moments(changed.iter().filter(|d| d.habit.is_some()));
+            }
             let told = self.hearing.told.get(&no).cloned().flatten();
             if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine)) {
                 self.hearing.heard.insert(no);

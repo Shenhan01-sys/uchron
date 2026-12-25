@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 
 /// How often one twin's own answers must differ in a value before that is not taken for work it had to finish.
 pub const OFTEN: usize = 3;
+/// And that many of its last answers must not all tell the same: work that is finished piece by piece shows as one number
+/// after another too, but then it comes to rest.
+const REST: usize = 8;
 /// Among more differences than that, nobody looks for the one that changed.
 const MANY: usize = 200;
 
@@ -116,21 +119,27 @@ impl Unrest {
     }
 
     /// Within the answers one twin gave to one question, from each to the next. What changed once and for good was work
-    /// it still had to finish, so only what came back counts, or went on changing.
+    /// it still had to finish, so only what came back counts, or went on changing to the end.
     fn within(steps: Vec<Vec<Diff>>) -> Self {
         let mut out = Unrest::default();
+        let (mut at_last, resting) = (HashSet::new(), steps.len().saturating_sub(REST));
         let mut often: HashMap<(Option<Habit>, Option<Vec<u8>>), usize> = HashMap::new();
         let mut there: HashSet<Pair> = HashSet::new();
-        for step in steps {
+        for (i, step) in steps.into_iter().enumerate() {
             let Unrest { changed, moved } = Unrest::of(step);
             out.moved.extend(moved);
             let named: HashSet<_> = changed.iter().map(|d| (d.habit.clone(), d.code.clone())).collect();
+            if i >= resting {
+                at_last.extend(named.iter().cloned());
+            }
             named.into_iter().for_each(|n| *often.entry(n).or_default() += 1);
             there.extend(changed.iter().map(pair));
             out.changed.extend(changed);
         }
-        let goes_on =
-            |d: &Diff| (d.habit.is_some() || d.code.is_some()) && often[&(d.habit.clone(), d.code.clone())] >= OFTEN;
+        let goes_on = |d: &Diff| {
+            let name = (d.habit.clone(), d.code.clone());
+            name != (None, None) && often[&name] >= OFTEN && at_last.contains(&name)
+        };
         let mut told = HashSet::new();
         out.changed
             .retain(|d| (goes_on(d) || there.contains(&(d.now.clone(), d.was.clone()))) && told.insert(either(d)));
@@ -320,6 +329,8 @@ mod tests {
         assert!(told(&["<p>none</p>", "<p>none</p>", "<p>done now</p>", "<p>done now</p>"]).is_empty());
         assert_eq!(told(&["<p>up</p>", "<p>down</p>", "<p>up</p>"]).changed.len(), 1);
         assert_eq!(told(&["Sum: 3", "Sum: 9", "Sum: 7", "Sum: 1"]).changed.len(), 3, "it never comes to rest");
+        let counting: Vec<&str> = ["Sum: 3", "Sum: 4", "Sum: 5", "Sum: 6"].into_iter().chain(["Sum: 6"; 8]).collect();
+        assert!(told(&counting).is_empty(), "it was finished piece by piece, and then stayed");
         assert_eq!(told(&["<b>x y</b>", "<b>y x</b>"]).moved.len(), 2);
     }
 

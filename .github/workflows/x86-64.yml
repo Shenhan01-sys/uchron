@@ -11,6 +11,9 @@ on:
       seeds:
         description: How often to run each, every time with other visitors
         default: '[1, 2, 3]'
+      histories:
+        description: How many histories to draw by lot
+        default: '500'
 permissions:
   contents: read
 concurrency:
@@ -51,8 +54,10 @@ jobs:
             ~/.cargo/registry
             target
           key: chance-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Five hundred histories drawn by lot, judged as an answer key made without uchron says
-        run: UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture
+      - name: Histories drawn by lot, judged as an answer key made without uchron says
+        run: cargo test --release chance -- --nocapture
+        env:
+          UCHRON_HISTORIES: ${{ inputs.histories || '500' }}
 
   round:
     needs: build
