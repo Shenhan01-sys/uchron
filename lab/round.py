@@ -39,10 +39,10 @@ def uchron(command, *args):
         return {"error": f"no answer: {done.stderr[-300:]}", "exit": done.returncode}
 
 
-def open_gate():
+def open_gate(*flags):
     """`uchron watch` in front of the shop, answering on PORT."""
     gate = subprocess.Popen([str(UCHRON), "watch", SHOP, "--listen", f"127.0.0.1:{PORT}", "--data", str(DATA),
-                             "--twins-net", TWINS_NET], stderr=(DATA / "watch.log").open("a"))
+                             "--twins-net", TWINS_NET, *flags], stderr=(DATA / "watch.log").open("a"))
     wait_port("127.0.0.1", PORT)
     if gate.poll() is not None:
         raise RuntimeError("the gate did not start: " + (DATA / "watch.log").read_text()[-300:])

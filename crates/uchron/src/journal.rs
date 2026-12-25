@@ -12,6 +12,7 @@
 use crate::{
     http1::{Request, Response},
     record::Tail,
+    twin::Tokens,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -154,14 +155,22 @@ impl Journal {
         }
     }
 
-    /// A point taken while the gate was closed: it holds every request numbered below `next`.
-    pub fn point(&self, id: &str, next: u64) -> io::Result<()> {
-        self.write(&json!({"k": "point", "id": id, "next": next}))
+    /// A point taken while the gate was closed: it holds every request numbered below `next`. `at` is the machine's
+    /// clock then, and `own` tells that nobody asked for it.
+    pub fn point(&self, id: &str, next: u64, at: f64, own: bool) -> io::Result<()> {
+        self.write(&json!({"k": "point", "id": id, "next": next, "at": at, "own": own}))
     }
 
-    /// From request `next` on, the machine `is`, named `to`, answers.
-    pub fn swap(&self, next: u64, to: &str, is: &str) {
-        if let Err(e) = self.write(&json!({"k": "swap", "next": next, "to": to, "is": is})) {
+    /// A point that virtax no longer has.
+    pub fn gone(&self, id: &str) -> io::Result<()> {
+        self.write(&json!({"k": "gone", "id": id}))
+    }
+
+    /// From request `next` on, the machine `is`, named `to`, answers. A twin born from a point of it needs `tokens`,
+    /// what it has in the place of visitors' tokens from the machine before, or it would turn them away.
+    pub fn swap(&self, next: u64, to: &str, is: &str, tokens: &Tokens) {
+        let tokens: Vec<Value> = tokens.iter().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)])).collect();
+        if let Err(e) = self.write(&json!({"k": "swap", "next": next, "to": to, "is": is, "tokens": tokens})) {
             eprintln!("uchron: a swap is not in the journal: {e}");
         }
     }
@@ -224,7 +233,7 @@ mod tests {
         assert_eq!(tail.next, 0);
         assert!(Journal::open(&dir, "shop", "mch_1", "ip").is_err(), "one gate at a time");
         whole(&journal, 0);
-        journal.point("pnt_1", 1).unwrap();
+        journal.point("pnt_1", 1, 5.7, true).unwrap();
         journal.request(1, Some(6.0), 0.0, true, &get("/half"), "shop").unwrap();
         whole(&journal, 2);
         drop(journal); // it broke off: request 1 has no answer, and a line is half written
@@ -254,10 +263,11 @@ mod tests {
         let (journal, tail) = Journal::open(&dir, "shop", "mch_2", "ip").unwrap();
         assert_eq!((tail.next, journals()), (0, 2));
         whole(&journal, 0);
-        journal.swap(1, "shop-candidate-1", "mch_3");
+        journal.swap(1, "shop-candidate-1", "mch_3", &Tokens::from([(b"hers\xff".to_vec(), b"its".to_vec())]));
         drop(journal);
         let (journal, tail) = Journal::open(&dir, "shop-candidate-1", "mch_3", "ip").unwrap();
         assert_eq!((tail.next, tail.swapped, journals()), (1, Some(1), 2), "a swap carries the journal on");
+        assert_eq!(tail.tokens["mch_3"][&b"hers\xff"[..]], b"its", "and what became of visitors' tokens");
         drop(journal);
         fs::write(dir.join("journal.jsonl"), b"{\"k\":\n{\"k\":\"start\"}\n").unwrap();
         let (_, tail) = Journal::open(&dir, "shop", "mch_3", "ip").unwrap();

@@ -7,7 +7,7 @@ on:
     inputs:
       kinds:
         description: Which rounds to run
-        default: '["broken", "good", "past", "restart", "outage", "speed", "gate"]'
+        default: '["broken", "good", "past", "restart", "outage", "speed", "gate", "unasked", "second", "many"]'
       seeds:
         description: How often to run each, every time with other visitors
         default: '[1, 2, 3]'
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "restart", "outage", "speed", "gate"]') }}
+        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "restart", "outage", "speed", "gate", "unasked", "second", "many"]') }}
         seed: ${{ fromJSON(inputs.seeds || '[1]') }}
     steps:
       - uses: actions/checkout@v4
@@ -82,6 +82,7 @@ jobs:
           . ~/virtax-lab/env
           case ${{ matrix.kind }} in
             broken | good | past) python3 lab/round.py ${{ matrix.kind }} ${{ matrix.seed }} ;;
+            unasked | second | many) python3 lab/points.py ${{ matrix.kind }} ${{ matrix.seed }} ;;
             *) python3 lab/${{ matrix.kind }}.py ${{ matrix.seed }} ;;
           esac
       - name: What went wrong
@@ -96,4 +97,5 @@ jobs:
           path: |
             lab/results.jsonl
             /tmp/uchron-lab/reports
+            /tmp/uchron-lab/watch.log
           if-no-files-found: ignore

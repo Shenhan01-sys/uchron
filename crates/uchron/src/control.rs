@@ -4,7 +4,7 @@
 
 use crate::{
     Res,
-    flow::{AT_ONCE, Flow, PatchAsk, Rule, Say},
+    flow::{AT_ONCE, Flow, PatchAsk, Rule, Say, Start},
     gate::Gate,
 };
 use serde_json::{Value, json};
@@ -45,10 +45,15 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
         let line = line.trim();
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         let reply = match (word, &flow) {
-            ("status", _) => gate.status(),
+            ("status", flow) => {
+                let mut status = gate.status();
+                status["no_points_because"] = json!(flow.as_ref().and_then(|f| f.trouble()));
+                status
+            }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "patch" | "undo" | "keep" | "report", None) => json!({"error":
+            ("point" | "points" | "patch" | "undo" | "keep" | "report", None) => json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
+            ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("report", Some(flow)) => flow.last_report().unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("point" | "patch" | "undo" | "keep", Some(flow)) => long(flow.clone(), word, rest, &mut wr).await,
             _ => json!({"error": format!("unknown command {line:?}")}),
@@ -72,11 +77,16 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
     let v: Value = serde_json::from_str(text)?;
     let accepting = v["accept"].as_str().unwrap_or("none").to_string();
     Ok(PatchAsk {
-        from: v["from"].as_str().unwrap_or("now").to_string(),
+        from: match (v["before"].as_f64(), v["from"].as_str()) {
+            (Some(at), _) => Start::Before(at),
+            (None, None | Some("now")) => Start::Now,
+            (None, Some(id)) => Start::Id(id.to_string()),
+        },
         swap: v["swap"].as_bool().unwrap_or(false),
         accept: Rule::parse(&accepting)?,
         with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
         accepting,
+        anew: v["anew"] == true,
         at_once: v["at_once"].as_u64().map_or(AT_ONCE, |n| n.clamp(1, 64) as usize),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })
@@ -98,7 +108,7 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
         let to = Say::new(tx);
         match (word.as_str(), ask) {
             ("patch", Some(ask)) => flow.patch(ask, &to).await,
-            ("point", _) => flow.point(&to).await,
+            ("point", _) => flow.point(false, &to).await,
             ("undo", _) => flow.undo(&to).await,
             _ => flow.keep(&to).await,
         }

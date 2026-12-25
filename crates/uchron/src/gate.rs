@@ -237,7 +237,7 @@ impl Gate {
     /// inside when the machine changes.
     pub fn set_upstream(&self, up: Arc<Upstream>) -> Arc<Upstream> {
         let next = self.next.load(SeqCst);
-        self.journal.swap(next, &up.name, &up.is());
+        self.journal.swap(next, &up.name, &up.is(), &up.tokens.lock().unwrap_or_else(|e| e.into_inner()));
         std::mem::replace(&mut *self.upstream.write().unwrap_or_else(|e| e.into_inner()), up)
     }
 

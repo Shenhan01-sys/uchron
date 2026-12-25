@@ -4,7 +4,7 @@
 //! Answers are of one group when the same kind of page changed in the same way. When one and the same change shows on
 //! different kinds of page, such as a new version number at the bottom of each, that change is one group.
 
-use crate::twin::Change;
+use crate::{points::shown, twin::Change};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -136,6 +136,31 @@ fn count(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
+/// The points there are to go back to, as somebody reads them.
+pub fn points(r: &Value) -> String {
+    let all = r["points"].as_array().cloned().unwrap_or_default();
+    let mut out: Vec<String> = all
+        .iter()
+        .map(|p| {
+            format!(
+                "{}  {}  before request {}{}{}",
+                shown(p["at"].as_f64().unwrap_or(0.0)),
+                p["point"].as_str().unwrap_or("?"),
+                p["next"],
+                if p["own"] == true { "" } else { ", asked for" },
+                if p["here"] == true { "" } else { ", of an earlier machine" }
+            )
+        })
+        .collect();
+    if all.is_empty() {
+        out.push("no point yet: there is nothing to go back to".into());
+    }
+    if let Some(why) = r["trouble"].as_str() {
+        out.push(format!("No point is taken now: {why}"));
+    }
+    out.join("\n")
+}
+
 /// A report as somebody reads it.
 pub fn text(r: &Value) -> String {
     let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
@@ -151,9 +176,10 @@ pub fn text(r: &Value) -> String {
         String::new(),
         format!("  patch    {}", short(r["patch"]["command"].as_str().unwrap_or("it did not run"), WIDE)),
         format!(
-            "  replay   {} since {}, in {:.0} s",
+            "  replay   {} since {}{}, in {:.0} s",
             count(candidate["replayed"].as_u64().unwrap_or(0), "request"),
             word(&r["point"]),
+            r["point_at"].as_f64().map(|at| format!(" of {}", shown(at))).unwrap_or_default(),
             r["seconds"].as_f64().unwrap_or(0.0)
         ),
         match changed(control) {

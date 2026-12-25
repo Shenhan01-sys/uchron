@@ -5,6 +5,7 @@ use crate::{
     compare::Window,
     gate,
     http1::{Headers, Request, Response},
+    twin::Tokens,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -38,9 +39,16 @@ pub struct Record {
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
+#[derive(Clone, Debug)]
 pub struct Point {
     pub id: String,
     pub next: u64,
+    /// When it was taken, by the machine's clock.
+    pub at: f64,
+    /// Whether the gate took it of its own accord: those it may let go of again.
+    pub own: bool,
+    /// The machine it was taken of.
+    pub of: Option<String>,
 }
 
 pub struct Tail {
@@ -55,6 +63,8 @@ pub struct Tail {
     /// The machine that answers since the newest `start` or `swap` line.
     pub machine: Option<String>,
     pub points: Vec<Point>,
+    /// What each machine that a swap put in has in the place of visitors' tokens from the machine before.
+    pub tokens: HashMap<String, Tokens>,
     /// The first request the machine that answers now got, when a swap put it in.
     pub swapped: Option<u64>,
     pub window: Window,
@@ -125,6 +135,7 @@ impl Tail {
             next: 0,
             machine: None,
             points: Vec::new(),
+            tokens: HashMap::new(),
             swapped: None,
             window: Window::default(),
             whole: 0,
@@ -181,11 +192,18 @@ impl Tail {
                 Some("point") => self.points.push(Point {
                     id: v["id"].as_str().unwrap_or_default().to_string(),
                     next: v["next"].as_u64().unwrap_or(0),
+                    at: v["at"].as_f64().unwrap_or(self.latest),
+                    own: v["own"] == true,
+                    of: self.machine.clone(),
                 }),
+                Some("gone") => self.points.retain(|p| Some(p.id.as_str()) != v["id"].as_str()),
                 Some(k @ ("start" | "swap")) => {
                     self.machine = v["is"].as_str().map(String::from);
                     if k == "swap" {
                         self.swapped = v["next"].as_u64();
+                        let pairs = v["tokens"].as_array().into_iter().flatten();
+                        let tokens = pairs.map(|p| Ok((body(&p[0])?, body(&p[1])?))).collect::<io::Result<Tokens>>()?;
+                        self.tokens.insert(self.machine.clone().unwrap_or_default(), tokens);
                     }
                     self.latest = self.latest.max(v["at"].as_f64().unwrap_or(0.0));
                 }
@@ -255,6 +273,9 @@ mod tests {
             (r.request.target.as_str(), r.t0, r.t1, r.response.body.as_slice()),
             ("/caf\u{e9}", 1.25, 1.5, &b"ok"[..])
         );
-        assert_eq!(tail.point("pnt_1").map(|p| p.next), Some(1));
+        assert_eq!(tail.point("pnt_1").map(|p| (p.next, p.at, p.own)), Some((1, 1.5, false)), "one without a time");
+        f.write_all((json!({"k": "gone", "id": "pnt_1"}).to_string() + "\n").as_bytes()).unwrap();
+        tail.poll().unwrap();
+        assert!(tail.point("pnt_1").is_none(), "nobody can go back to a point that was let go of");
     }
 }

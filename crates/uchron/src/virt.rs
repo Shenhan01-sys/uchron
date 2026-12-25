@@ -2,7 +2,7 @@
 //! from a point on a network it cannot leave, run a command inside, and clear the twin away.
 
 use crate::Res;
-use std::{future::IntoFuture, net::IpAddr, time::Duration};
+use std::{collections::HashSet, future::IntoFuture, net::IpAddr, time::Duration};
 use tokio_stream::StreamExt;
 use virtax::{Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, Written};
 
@@ -103,6 +103,28 @@ impl Virt {
             return Err(format!("the point could not be kept: {why}").into());
         }
         Ok(point.id.to_string())
+    }
+
+    /// Every point virtax has that a machine can be born from.
+    pub async fn points(&self) -> Res<HashSet<String>> {
+        let all = within(CLEAR, "the list of points", self.client.points().list()).await?;
+        Ok(all.into_iter().filter(|p| p.state == PointState::Ready).map(|p| p.id.to_string()).collect())
+    }
+
+    /// Lets go of a point. One that is gone already is no failure.
+    pub async fn forget(&self, point: &str) -> Res<()> {
+        let id: virtax::PointId = point.parse()?;
+        match within(CLEAR, "letting go of a point", self.client.point(id).remove()).await {
+            Err(e) if self.points().await?.contains(point) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// The pool's size, how much of it is used, and what virtax keeps for what is new.
+    pub async fn room(&self) -> Res<(u128, u128, u128)> {
+        let pool = within(CLEAR, "the pool's state", self.client.pool()).await?;
+        let sum = |of: fn(&virtax::PoolVolumeSeen) -> virtax::Bytes| pool.volumes.iter().map(|v| of(v).whole()).sum();
+        Ok((sum(|v| v.size), sum(|v| v.used), pool.reserve.whole()))
     }
 
     /// The network of this name, made when there is none.

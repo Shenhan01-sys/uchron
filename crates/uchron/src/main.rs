@@ -12,6 +12,7 @@ mod flow;
 mod gate;
 mod http1;
 mod journal;
+mod points;
 mod record;
 mod report;
 mod serving;
@@ -34,9 +35,11 @@ const USAGE: &str = "\
 usage:
   uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
                          [--twins-net uchron-twins] [--max-body MIB]
+                         [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
+  uchron points <machine> [--json]
   uchron point <machine>
-  uchron patch <machine> [--from now|POINT] [--swap] [--accept RULES] [--with FILE]...
-                         [--at-once 4] [--json] -- COMMAND...
+  uchron patch <machine> [--from now|TIME|POINT] [--swap] [--accept RULES] [--with FILE]...
+                         [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron undo <machine>
   uchron keep <machine>
   uchron report <machine> [--json]
@@ -48,13 +51,20 @@ Every command takes --data DIR: the machine's journal, control socket and report
 unless given. Every command but watch asks the running watch.
 
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
+It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
+the two weeks before that the first of each day. A point taken with uchron point is never let go of.
+
+--from takes a time as GNU date does, such as 'yesterday 14:00' or 'last tuesday', and starts from the newest point
+from before it. uchron points shows them all.
 
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
 exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the default),
 request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps running until
-undo puts it back or keep clears it away. --at-once is how many reads are replayed at once.
+undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. A point from before an
+earlier swap holds none of the patches that went in since: --swap refuses it, unless --anew says that COMMAND puts
+in all of them.
 
 patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it; with 3 when
 uchron refused it; and with 1 when something went wrong.
@@ -68,7 +78,7 @@ const REFUSED: i32 = 3;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 2] = ["swap", "json"];
+const SWITCHES: [&str; 3] = ["swap", "json", "anew"];
 
 struct Args {
     words: Vec<String>,
@@ -128,6 +138,7 @@ async fn main() {
         Some("patch") => patch(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest).await,
+        Some("points") => list(rest).await,
         Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
         Some("version" | "--version") => {
             println!("uchron {}", env!("CARGO_PKG_VERSION"));
@@ -152,6 +163,14 @@ async fn watch(raw: &[String]) -> Res<()> {
     let clock_port: u16 = a.flag("clock-port").unwrap_or("9").parse()?;
     let max_body = a.flag("max-body").unwrap_or("64").parse::<usize>()? << 20;
     let twins_net = a.flag("twins-net").unwrap_or("uchron-twins").to_string();
+    let plan = points::Plan {
+        every: match a.flag("every").unwrap_or("1h") {
+            "never" => None,
+            every => Some(points::span(every)?).filter(|e| !e.is_zero()),
+        },
+        all: points::span(a.flag("keep-all").unwrap_or("1d"))?,
+        daily: points::span(a.flag("keep-daily").unwrap_or("14d"))?,
+    };
     // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
     let virt = virt::Virt::connect().await;
     let (dir, given) = (a.data(&machine), a.flag("address").is_some());
@@ -236,6 +255,9 @@ async fn watch(raw: &[String]) -> Res<()> {
         gate.journal_path().display(),
         if flow.is_some() { format!(", twins on {twins_net}") } else { String::new() }
     );
+    if let Some(flow) = flow {
+        tokio::spawn(async move { flow.keep_points(plan).await });
+    }
     tokio::select! {
         served = gate.clone().serve(listener) => served?,
         () = stop_signal() => {
@@ -293,6 +315,22 @@ async fn report(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// Every point there is to go back to, the newest last.
+async fn list(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let r = control::ask(&a.data(a.word(0, "machine")?).join("control.sock"), "points", |_| ()).await?;
+    if a.flag("json").is_some() {
+        println!("{r}");
+    }
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        return Err(e.into());
+    }
+    if a.flag("json").is_none() {
+        println!("{}", report::points(&r));
+    }
+    Ok(())
+}
+
 async fn hold(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw)?;
     let ms: u64 = a.flag("for").ok_or("hold needs --for MS")?.parse()?;
@@ -309,8 +347,16 @@ async fn patch(raw: &[String]) -> Res<()> {
     flow::Rule::parse(accept)?;
     let with: Vec<PathBuf> =
         a.flag("with").into_iter().flat_map(str::lines).map(std::fs::canonicalize).collect::<Result<_, _>>()?;
+    // A time is read here, where it was typed, for this shell may have a time zone of its own.
+    let from = a.flag("from").unwrap_or("now");
+    let before = match from {
+        "now" => None,
+        id if id.starts_with("pnt_") => None,
+        time => Some(points::moment(time, gate::now())?),
+    };
     let ask = json!({
-        "from": a.flag("from").unwrap_or("now"), "swap": a.flag("swap").is_some(), "accept": accept,
+        "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept,
+        "anew": a.flag("anew").is_some(),
         "command": a.rest.join(" "), "with": with,
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     });

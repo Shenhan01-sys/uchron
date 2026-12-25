@@ -6,8 +6,9 @@
 
 use crate::{
     Res,
-    gate::{Gate, Held, Upstream},
-    record::Tail,
+    gate::{self, Gate, Held, Upstream},
+    points::{self, Plan},
+    record::{Point, Tail},
     serving::Serving,
     twin::{Change, Twin},
     virt::{TWIN_NET, Virt, WaysOut, shut},
@@ -22,12 +23,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, MutexGuard, mpsc};
 
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
 const CAUGHT_UP: u64 = 2;
 const LONGEST: Duration = Duration::from_secs(900);
+/// How often the keeper of points looks whether one is due.
+const LOOK: Duration = Duration::from_secs(1);
+/// How soon it looks again after it found the pool full.
+const FULL: Duration = Duration::from_secs(60);
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// How many reads a twin replays at once unless told otherwise.
@@ -103,9 +108,17 @@ fn unseen(twin: &Twin, rules: &[Rule]) -> bool {
     twin.replayed == twin.unknown && !rules.iter().any(|r| matches!(r, Rule::All))
 }
 
+/// Which point the twins are born from.
+pub enum Start {
+    /// One taken for this patch.
+    Now,
+    Id(String),
+    /// The newest from before this time, in seconds since the epoch.
+    Before(f64),
+}
+
 pub struct PatchAsk {
-    /// A point id from this journal, or `now`.
-    pub from: String,
+    pub from: Start,
     pub swap: bool,
     pub accept: Vec<Rule>,
     /// The rules as the operator wrote them, for the report.
@@ -115,6 +128,8 @@ pub struct PatchAsk {
     pub with: Vec<PathBuf>,
     /// How many reads a twin replays at once.
     pub at_once: usize,
+    /// The command does everything again that earlier patches did, so the point may be from before them.
+    pub anew: bool,
 }
 
 /// The machine a swap replaced, kept running for undo.
@@ -155,8 +170,12 @@ pub struct Flow {
     reports: PathBuf,
     serving: Serving,
     one: Mutex<()>,
+    /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
+    points: Mutex<()>,
     kept: Mutex<Option<Kept>>,
     runs: AtomicU64,
+    /// Why no point is taken without being asked for, when that is so.
+    trouble: std::sync::Mutex<Option<String>>,
 }
 
 /// The number of the newest report in a folder, so that a gate that starts again never writes over an earlier one.
@@ -176,6 +195,8 @@ impl Flow {
             twins_net,
             serving: Serving::at(dir),
             one: Mutex::new(()),
+            points: Mutex::new(()),
+            trouble: std::sync::Mutex::new(None),
             kept: Mutex::new(kept),
             runs: AtomicU64::new(last_run(&reports)),
             reports,
@@ -189,50 +210,200 @@ impl Flow {
         Ok(t.complete)
     }
 
+    /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is
+    /// done with them in a moment, so a flow waits for it.
+    async fn turn(&self) -> Res<(MutexGuard<'_, ()>, MutexGuard<'_, ()>)> {
+        let one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        Ok((one, self.points.lock().await))
+    }
+
     /// Takes a point while the gate is held, and waits until it is ready before opening again, so that the point
-    /// holds exactly the requests numbered below the one it names.
-    pub async fn point(&self, to: &Say) -> Res<Value> {
-        let up = self.gate.upstream();
-        let name = format!("{}-point-{}", up.name, self.gate.next_number());
-        let (machine, named) = (up.id.as_str(), name.as_str());
+    /// holds exactly the requests numbered below the one it names. `own` tells that nobody asked to keep it.
+    pub async fn point(&self, own: bool, to: &Say) -> Res<Value> {
         let (taken, held) = self
             .gate
             .hold(|| async move {
-                let point = self.virt.capture(machine, named).await?;
-                let next = self.gate.next_number();
-                self.gate.journal().point(&point, next)?;
-                Res::Ok((point, next))
+                // Asked only now: a swap may have put another machine there while the gate was still open.
+                let (up, next) = (self.gate.upstream(), self.gate.next_number());
+                let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
+                let id = self.virt.capture(&up.id, &format!("{}-point-{next}", up.name)).await?;
+                if let Err(e) = self.gate.journal().point(&id, next, at, own) {
+                    let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
+                    return Err(format!("the point could not be written down: {e}").into());
+                }
+                Res::Ok(Point { id, next, at, own, of: Some(up.is()) })
             })
             .await;
-        let (point, next) = taken?;
-        let held_ms = held.whole().as_secs_f64() * 1e3;
-        say(to, format!("point {point} holds every request below {next}; visitors waited {held_ms:.0} ms for it"));
-        Ok(json!({"point": point, "next": next, "held_ms": held_ms}))
+        let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
+        say(to, format!("point {} holds every request below {}; visitors waited {held_ms:.0} ms for it", p.id, p.next));
+        Ok(json!({"point": p.id, "next": p.next, "at": p.at, "held_ms": held_ms}))
     }
 
-    async fn find_point(&self, from: &str, to: &Say) -> Res<(String, u64)> {
-        if from == "now" {
-            let p = self.point(to).await?;
-            return Ok((p["point"].as_str().unwrap_or_default().to_string(), p["next"].as_u64().unwrap_or_default()));
-        }
+    /// Why nothing new should go into virtax's pool, when it is nearly full.
+    async fn full(&self) -> Res<Option<String>> {
+        let (size, used, reserve) = self.virt.room().await?;
+        let gib = |n: u128| n as f64 / f64::from(1 << 30);
+        Ok(points::cramped(size, used, reserve).then(|| {
+            format!(
+                "virtax's pool has {:.1} GiB free, and at {:.1} GiB the writes of every machine wait. Make room, or keep \
+                 fewer points (--keep-all, --keep-daily)",
+                gib(size.saturating_sub(used)),
+                gib(reserve)
+            )
+        }))
+    }
+
+    /// The points of the journal that virtax still has, in the order they were taken.
+    async fn points(&self) -> Res<Vec<Point>> {
+        let there = self.virt.points().await?;
         let mut t = self.tail.lock().await;
         t.poll()?;
-        let p = t.point(from).ok_or_else(|| format!("no point {from} in this journal"))?;
-        Ok((p.id.clone(), p.next))
+        Ok(t.points.iter().filter(|p| there.contains(&p.id)).cloned().collect())
+    }
+
+    async fn find_point(&self, from: &Start, to: &Say) -> Res<Point> {
+        let id = match from {
+            Start::Now => self.point(true, to).await?["point"].as_str().unwrap_or_default().to_string(),
+            Start::Id(id) => id.clone(),
+            Start::Before(at) => {
+                let p = points::before(&self.points().await?, *at)?.clone();
+                say(
+                    to,
+                    format!(
+                        "the newest point from before {} is {}, from {}",
+                        points::shown(*at),
+                        p.id,
+                        points::shown(p.at)
+                    ),
+                );
+                return Ok(p);
+            }
+        };
+        let mut t = self.tail.lock().await;
+        t.poll()?;
+        Ok(t.point(&id).ok_or_else(|| format!("no point {id} in this journal"))?.clone())
+    }
+
+    /// Every point a patch can start from, for `uchron points`.
+    pub async fn list(&self) -> Res<Value> {
+        let here = Some(self.gate.upstream().is());
+        let all = self.points().await?;
+        let one = |p: &Point| json!({"point": p.id, "at": p.at, "next": p.next, "own": p.own, "here": p.of == here});
+        Ok(json!({"points": all.iter().map(one).collect::<Vec<_>>(), "trouble": self.trouble()}))
+    }
+
+    /// Why no point is taken without being asked for, when that is so.
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Says what keeps points from being taken, once, or that nothing does any more.
+    fn troubled(&self, why: Option<String>) {
+        let mut now = self.trouble.lock().unwrap_or_else(|e| e.into_inner());
+        if *now != why {
+            match &why {
+                Some(why) => eprintln!("uchron: no point is taken: {why}"),
+                None => eprintln!("uchron: points are taken again"),
+            }
+        }
+        *now = why;
+    }
+
+    /// For as long as the gate runs: takes a point when one is due, and lets go of those that have had their time.
+    /// Visitors wait while a point is taken, up to half a minute when it fails, so a failed one is not tried again
+    /// before the next is due.
+    pub async fn keep_points(&self, plan: Plan) {
+        let Some(every) = plan.every else { return };
+        let mut tick = tokio::time::interval(every.min(LOOK));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last: Option<(String, Instant)> = None;
+        let mut not_before = Instant::now();
+        loop {
+            tick.tick().await;
+            let Ok(_still) = self.points.try_lock() else { continue }; // a flow needs them as they are
+            if Instant::now() < not_before {
+                continue;
+            }
+            let (why, pause) = match self.tend(&plan, every, &mut last).await {
+                Ok(None) => (None, Duration::ZERO),
+                Ok(why) => (why, every.min(FULL)),
+                Err(e) => (Some(e.to_string()), every),
+            };
+            not_before = Instant::now() + pause;
+            self.troubled(why);
+        }
+    }
+
+    /// One look at the points. What it gives is the reason a point that is due is not taken.
+    async fn tend(&self, plan: &Plan, every: Duration, last: &mut Option<(String, Instant)>) -> Res<Option<String>> {
+        let (points, asked) = {
+            let mut t = self.tail.lock().await;
+            t.poll()?;
+            (t.points.clone(), self.gate.next_number())
+        };
+        for id in points::outlived(&points, gate::now(), plan).into_iter().map(|p| &p.id) {
+            // First in virtax: a point that only the journal knows is never offered, one that only virtax knows stays.
+            self.virt.forget(id).await?;
+            self.gate.journal().gone(id)?;
+        }
+        let here = Some(self.gate.upstream().is());
+        // A point of the machine that a swap replaced still has the hole, so the new machine gets one at once.
+        let newest = points.iter().rev().find(|p| p.of == here);
+        if let Some(p) = newest
+            && last.as_ref().is_none_or(|(id, _)| *id != p.id)
+        {
+            // By our steady clock from here on: a wall clock can be set back.
+            let age = Duration::try_from_secs_f64(gate::now() - p.at).unwrap_or_default().min(every);
+            *last = Some((p.id.clone(), Instant::now().checked_sub(age).unwrap_or_else(Instant::now)));
+        }
+        let due = match (newest, &last) {
+            (Some(p), Some((_, at))) => asked > p.next && at.elapsed() >= every,
+            _ => true,
+        };
+        if !due {
+            return Ok(self.trouble());
+        }
+        if let Some(full) = self.full().await? {
+            return Ok(Some(full));
+        }
+        let (tx, _) = mpsc::unbounded_channel();
+        let taken = self.point(true, &Say::new(tx)).await?;
+        let (id, at) = (taken["point"].as_str().unwrap_or("?"), taken["at"].as_f64().unwrap_or_default());
+        eprintln!("uchron: point {id} of {}; visitors waited {:.0} ms", points::shown(at), taken["held_ms"]);
+        Ok(None)
     }
 
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
     /// machine's place when the control answered exactly as the machine did and every change is one the operator
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
     pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
-        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        let _turn = self.turn().await?;
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         let started = Instant::now();
         let run = self.runs.fetch_add(1, SeqCst) + 1;
         let up = self.gate.upstream();
-        let (point, next) = self.find_point(&ask.from, to).await?;
+        let Point { id: point, next, at, of, .. } = self.find_point(&ask.from, to).await?;
+        if of.as_ref() != Some(&up.is()) {
+            let gap = format!(
+                "{point} is from before another machine took the place of the one it holds, so the twins have no patch \
+                 that went in since"
+            );
+            if ask.swap && !ask.anew {
+                return Err(format!(
+                    "{gap}. Swapped in, the patched one would open those holes again. Give a point from after that, or \
+                     say --anew when the command puts in all of them"
+                )
+                .into());
+            }
+            say(to, gap);
+        }
+        // Visitors may still carry tokens from the machine before the one the point holds.
+        let tokens = self.tail.lock().await.tokens.get(&of.unwrap_or_default()).cloned().unwrap_or_default();
+        if let Some(full) = self.full().await? {
+            return Err(format!("no twin is born: {full}").into());
+        }
         let net = self.virt.network(&self.twins_net).await?;
         let names = [format!("{}-control-{run}", up.name), format!("{}-candidate-{run}", up.name)];
         say(to, format!("two twins are born from {point} on {}, with no way out", self.twins_net));
@@ -249,9 +420,11 @@ impl Flow {
         let [control_name, candidate_name] = names;
         let (port, clock) = (up.addr.port(), up.clock.port());
         let mut control = Twin::new("control", control_name, c.id.clone(), SocketAddr::new(c.ip, port), clock, next)
+            .knowing(tokens.clone())
             .at_once(ask.at_once);
         let mut candidate =
             Twin::new("candidate", candidate_name, k.id.clone(), SocketAddr::new(k.ip, port), clock, next)
+                .knowing(tokens)
                 .at_once(ask.at_once);
         let shut_in = [c.shut_in, k.shut_in];
         say(to, format!("both twins were born: control at {}, candidate at {}", c.ip, k.ip));
@@ -269,7 +442,7 @@ impl Flow {
             if swapped { None } else { self.virt.remove(&candidate.id).await }
         });
         let mut report = json!({
-            "run": run, "machine": up.name, "point": point, "replayed_from": next, "accept": ask.accepting,
+            "run": run, "machine": up.name, "point": point, "point_at": at, "replayed_from": next, "accept": ask.accepting,
             "swap_asked": ask.swap, "control": control.summary(), "candidate": candidate.summary(),
             "candidate_changes_expected": expected(&candidate, &ask.accept), "shut_in": shut_in,
             "left_behind": [left_control, left_candidate], "seconds": started.elapsed().as_secs_f64(),
@@ -422,7 +595,7 @@ impl Flow {
     /// Puts back the machine the last swap replaced, after replaying into it every request it missed. When that
     /// fails halfway, undo can be asked again: it goes on from where it stopped.
     pub async fn undo(&self, to: &Say) -> Res<Value> {
-        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        let _turn = self.turn().await?;
         let current = self.gate.upstream();
         let (up, from, ways) = match &*self.kept.lock().await {
             Some(Kept { old, from: Some(from), ways }) => (old.clone(), *from, ways.clone()),
@@ -496,7 +669,7 @@ impl Flow {
 
     /// Makes the last swap final: the machine it replaced is cleared away, and undo is no longer possible.
     pub async fn keep(&self, to: &Say) -> Res<Value> {
-        let _one = self.one.try_lock().map_err(|_| "another flow is running")?;
+        let _turn = self.turn().await?;
         let mut waits = self.kept.lock().await;
         if waits.is_some() {
             self.serving.write(&self.gate.upstream(), None)?;

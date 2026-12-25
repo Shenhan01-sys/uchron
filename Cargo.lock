@@ -414,6 +414,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -551,6 +603,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "parse_datetime"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b8df45e76bfb0c4f1882f3129c468b0c1d53123ebd1b42eb5b9755fc30bdd5e"
+dependencies = [
+ "jiff",
+ "num-traits",
+ "winnow",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -592,6 +655,21 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "prettyplease"
@@ -1252,6 +1330,8 @@ dependencies = [
  "base64",
  "futures-util",
  "httparse",
+ "jiff",
+ "parse_datetime",
  "serde_json",
  "similar",
  "tokio",
@@ -1292,9 +1372,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "virtax"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31502371c2c6fdc7033669e219af23a1bd16971ccb5e1a8659b35bb659253934"
+checksum = "eae0a2aecf9edb6f38bf0dac72d3e4778dba22c0354568dbc124a544f9ebe9dd"
 dependencies = [
  "prost",
  "prost-types",
@@ -1309,9 +1389,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-client"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69d4fe8578f5488822423be1f6c3a4eae4ea20ccc8ca7aae7c42eec12909a24c"
+checksum = "66167fbc0130e6d1d53a4d0665028e0dbea8d2b4e4be0a0072ce63536d8cf229"
 dependencies = [
  "base64",
  "bytes",
@@ -1333,9 +1413,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-cluster-proto"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb2b77e87507622ec832d89d0e2a30e0631cb7098aa93d525f4a1a62931757ca"
+checksum = "ae3c7a6ec4ecabe11b63d73e0f06ee65e84ea9f40f5d38272e49ba1e0de657b4"
 dependencies = [
  "prost",
  "prost-types",
@@ -1348,9 +1428,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-control-api"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08c3770a60d9c9f6bca2077a6e50fc557c9685cb2cb6c675cde2b1318e1d64d2"
+checksum = "8718a7ad7f3b5996488bc129cf9aa1c5f5b26dec9d9959ecd057d2fc652b3dce"
 dependencies = [
  "prost",
  "prost-types",
@@ -1365,9 +1445,9 @@ dependencies = [
 
 [[package]]
 name = "virtax-machine"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "353aa9b841e0358b275c2073dbf770251c9316ffee646a9a71b54085ef1ea297"
+checksum = "7de867636cee5d31f313cd2807c970e7e50a6cb0e221c53b42bb0ad741f2ec7f"
 dependencies = [
  "prost",
  "prost-types",
@@ -1493,6 +1573,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "zeroize"
