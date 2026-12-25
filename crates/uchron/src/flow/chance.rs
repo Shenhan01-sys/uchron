@@ -2,9 +2,10 @@
 //!
 //! Dice decide who does what in a small shop, when an intruder comes, and which patch is tried. The shop is as awkward
 //! as real ones: session codes, form codes, page times, a number and icons drawn anew for every answer, times of day,
-//! account codes that somebody can change, and news that are only there a moment after the answer. The key comes from the same shop's rules with none of that and no network:
-//! which answers the patch gets wrong, and so whether it may go in. Uchron has to come to the same, through a gate, a
-//! journal, three twins and the judge. Only virtax is left out.
+//! account codes that somebody can change, receipts made of the second and of the receipt before, as a commit's hash is,
+//! and news that are only there a moment after the answer. The key comes from the same shop's rules with none of that
+//! and no network: which answers the patch gets wrong, and so whether it may go in. Uchron has to come to the same,
+//! through a gate, a journal, three twins and the judge. Only virtax is left out.
 //!
 //! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
 
@@ -31,6 +32,10 @@ const KEY: &str = "warehouse-7";
 const FRAME: &str = "X-Frame-Options: DENY";
 /// How a line begins that leads to a thing, by the code the server drew for it.
 const LEADS: &str = "leads to ";
+/// How a line begins that tells the receipt of a thing.
+const RECEIPT: &str = "receipt of ";
+/// How long a held clock runs on before it is set back, as `uchron-clock` does it.
+const KEPT: f64 = 0.04;
 /// How long a patched shop takes to start again, behind a web server that is there already.
 const STARTS: Duration = Duration::from_millis(150);
 /// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
@@ -82,6 +87,8 @@ enum Patch {
     Misnumbers,
     /// a page leads to another thing than its own,
     Mixes,
+    /// or tells a receipt that is none,
+    Misprints,
     /// the newest thing is missing on the front page,
     Forgets,
     /// every page tells another version, which somebody expects, or nobody,
@@ -100,7 +107,7 @@ enum Patch {
     Shuffles,
 }
 
-const PATCHES: [Patch; 22] = [
+const PATCHES: [Patch; 23] = [
     Patch::Nothing,
     Patch::Right,
     Patch::Right,
@@ -114,6 +121,7 @@ const PATCHES: [Patch; 22] = [
     Patch::Rolls,
     Patch::Misnumbers,
     Patch::Mixes,
+    Patch::Misprints,
     Patch::Forgets,
     Patch::Renames,
     Patch::Renames,
@@ -162,6 +170,7 @@ impl Things {
     /// The status and the lines of a page. `seen` of the things are old enough to be in the news.
     fn turn(&mut self, who: usize, act: &Act, patch: Patch, seen: usize) -> Page {
         let all = &mut self.all;
+        let receipt = |n: usize| format!("{RECEIPT}{n}{}", if patch == Patch::Misprints { "!" } else { "" });
         let closed = !matches!(patch, Patch::Nothing | Patch::Repaints);
         let broken = |page| patch == Patch::Breaks(page);
         match act {
@@ -180,7 +189,7 @@ impl Things {
                     let invoice = n + usize::from(patch == Patch::Misnumbers);
                     let to = if patch == Patch::Mixes { (n + 1) % all.len() } else { *n };
                     let invoice = format!("invoice RE2026-{invoice:010}");
-                    (200, vec![format!("{title}, by person {by}"), invoice, format!("{LEADS}{to}")])
+                    (200, vec![format!("{title}, by person {by}"), invoice, format!("{LEADS}{to}"), receipt(*n)])
                 }
                 None => (404, vec!["no such thing".into()]),
             },
@@ -190,7 +199,8 @@ impl Things {
             Act::News => (200, vec![format!("{} new", all[..seen].iter().filter(|(_, by)| *by != who).count())]),
             Act::Add(title) => {
                 all.push((title.clone(), who));
-                (200, vec![format!("added thing {}", all.len() - 1), format!("{LEADS}{}", all.len() - 1)])
+                let n = all.len() - 1;
+                (200, vec![format!("added thing {n}"), format!("{LEADS}{n}"), receipt(n)])
             }
             Act::Rename(n, title) | Act::Old(n, title, _) if *n < all.len() => {
                 let old = matches!(act, Act::Old(..));
@@ -239,13 +249,14 @@ fn played(acts: &[(usize, Act)], patch: Patch, attack: bool, was: Option<&[Page]
     acts.iter().enumerate().map(turn).collect()
 }
 
-/// A machine's clock: it runs, or is held.
+/// A machine's clock: it runs, or is held, and set back to where it is held again and again.
 #[derive(Default)]
-struct Wall(Slot<Option<f64>>);
+struct Wall(Slot<Option<(f64, Instant)>>);
 
 impl Wall {
     fn now(&self) -> f64 {
-        self.0.lock().unwrap().unwrap_or_else(gate::now)
+        let held = *self.0.lock().unwrap();
+        held.map_or_else(gate::now, |(secs, since)| secs + since.elapsed().as_secs_f64() % KEPT)
     }
 
     async fn helper(self: Arc<Self>) -> SocketAddr {
@@ -260,7 +271,7 @@ impl Wall {
                     while let Ok(Some(line)) = lines.next_line().await {
                         let answer = match line.split_once(' ') {
                             Some(("T", secs)) => {
-                                *wall.0.lock().unwrap() = secs.parse().ok();
+                                *wall.0.lock().unwrap() = secs.parse().ok().map(|secs| (secs, Instant::now()));
                                 "ok\n".to_string()
                             }
                             _ => format!("{:.6}\n", wall.now()),
@@ -274,12 +285,23 @@ impl Wall {
     }
 }
 
+/// A code of 40 signs that is always the same for the same.
+fn hash(of: impl std::hash::Hash) -> String {
+    let part = |n: u8| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(n, &of), &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    };
+    format!("{:016x}{:016x}{:08x}", part(0), part(1), part(2) as u32)
+}
+
 /// The shop as a server, with everything that makes two of them answer differently.
 struct Shop {
     things: Things,
     added: Vec<(Instant, i64)>,
     /// What each thing is called in links.
     codes: Vec<String>,
+    receipts: Vec<String>,
     began: Instant,
     sessions: HashMap<String, usize>,
     slips: HashSet<String>,
@@ -298,6 +320,7 @@ impl Shop {
             things: Things::default(),
             added: Vec::new(),
             codes: Vec::new(),
+            receipts: Vec::new(),
             began: Instant::now(),
             sessions: HashMap::new(),
             slips: HashSet::new(),
@@ -387,6 +410,12 @@ impl Shop {
                 self.added.push((Instant::now(), self.wall.now() as i64));
                 let code = self.dice.code(24);
                 self.codes.push(code);
+                let made_of = (self.receipts.last(), self.wall.now() as i64, field("title"));
+                self.receipts.push(hash(made_of));
+            }
+            Some(Act::Count) if status == 200 => {
+                let week = jiff::Timestamp::from_second(self.wall.now() as i64 - 7 * 86400).unwrap();
+                lines.push(format!("since <time datetime=\"{week}\">a week</time>"));
             }
             Some(Act::Thing(n)) if status == 200 => lines.push(format!("since {}", self.added[n].1)),
             _ => {}
@@ -398,6 +427,12 @@ impl Shop {
         for line in &mut lines {
             if let Some(n) = line.strip_prefix(LEADS).and_then(|n| n.parse::<usize>().ok()) {
                 *line = format!("<a href=\"/by-code/{}\">look</a>", self.codes[n]);
+            }
+        }
+        for line in &mut lines {
+            if let Some(n) = line.strip_prefix(RECEIPT) {
+                let real = n.parse::<usize>().ok().map(|n| self.receipts[n].clone());
+                *line = format!("receipt {}", real.unwrap_or_else(|| hash(n)));
             }
         }
         if self.patch == Patch::Rolls && matches!(lines.first(), Some(l) if l == "any things") {

@@ -341,10 +341,21 @@ pub fn around(page: &[u8], d: &Diff) -> Option<String> {
     (all.len() > 1).then(|| all.join(" "))
 }
 
-/// What a number at `at` counts: what is written on to it, or the word after it.
+/// What a number at `at` counts: what is written on to it, or the word after it. A number in bold ends before its unit
+/// does, as in `<b>30</b> KiB`.
 fn unit(words: &[&[u8]], at: usize) -> Option<String> {
+    const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
     let own = shape(words[at]).filter(|s| s[0] == b'#')?;
-    let after = || words[at + 1..].iter().find(|w| !w.iter().all(u8::is_ascii_whitespace)).copied();
+    let after = || {
+        let mut rest = &words[at + 1..];
+        loop {
+            match rest {
+                [b"<", b"/", tag, b">", more @ ..] if INLINE.contains(tag) => rest = more,
+                [blank, more @ ..] if blank.iter().all(u8::is_ascii_whitespace) => rest = more,
+                _ => return rest.first().copied(),
+            }
+        }
+    };
     let unit = if own.len() > 1 { &own[1..] } else { after()? };
     (unit == b"%" || !unit[0].is_ascii_digit() && unit.iter().all(|b| word_byte(*b) || *b >= 0x80))
         .then(|| String::from_utf8_lossy(unit).into_owned())
@@ -394,6 +405,16 @@ fn moment(s: &[u8]) -> Option<Moment> {
             Some(Moment::Local(TimeZone::UTC.to_timestamp(local).ok()?.as_second()))
         }
         _ => None,
+    }
+}
+
+/// Whether both are times, and no further apart than that many seconds.
+pub fn as_time_goes(d: &Diff, secs: f64) -> bool {
+    match (moment(d.was.as_bytes()), moment(d.now.as_bytes())) {
+        (Some(Moment::Exact(u)), Some(Moment::Exact(v))) | (Some(Moment::Local(u)), Some(Moment::Local(v))) => {
+            (u - v).abs() as f64 <= secs
+        }
+        _ => false,
     }
 }
 
@@ -678,7 +699,9 @@ mod tests {
         assert_eq!(unit("<b>1.4 MiB</b>", "<b>12 MiB</b>").as_deref(), Some("MiB"));
         assert_eq!(unit("took 13ms here", "took 9ms here").as_deref(), Some("ms"));
         assert_eq!(unit("97%", "98%").as_deref(), Some("%"));
-        assert_eq!(unit("<b>3</b> open", "<b>4</b> open"), None, "a tag stands between");
+        assert_eq!(unit("<b>30</b> KiB", "<b>29</b> KiB").as_deref(), Some("KiB"), "only the number is in bold");
+        assert_eq!(unit("<td>3</td><td>open", "<td>4</td><td>open"), None, "that stands in another cell");
+        assert_eq!(unit("<b>3</b><b>open", "<b>4</b><b>open"), None);
         assert_eq!(unit("3 4 5", "3 5 5"), None);
         assert_eq!(unit("18 KiB", "18 MiB"), None, "that is another unit, not another number");
         assert_eq!(unit("last 3", "last 4"), None);

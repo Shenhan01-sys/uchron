@@ -85,6 +85,10 @@ const MOVES: usize = 4096;
 const EVERYWHERE: usize = 3;
 /// How long an application that was just patched may take to start.
 const STARTS: Duration = Duration::from_secs(60);
+/// How many requests the witness is ahead when the patched twin is given something to write. What comes right after a
+/// write is then asked right after it: an application that is late with its work would have caught up while the twin
+/// waited for the witness.
+const AHEAD: u64 = 8;
 /// How many codes the witness draws beforehand.
 const DRAWS: usize = 3;
 /// How the label of a cookie's value begins.
@@ -221,6 +225,28 @@ pub struct Early {
     pub later: Vec<Diff>,
     /// The kind of page, and what the difference was about: the next one like it says nothing new.
     like: (String, BTreeSet<Pair>),
+}
+
+/// Holding the clock sets it back every few hundredths of a second, so it runs on for that long. This close to the end
+/// of a second it would tell now one second and now the next.
+const TURN: f64 = 0.1;
+
+/// Where a twin's clock is held for a request: where it came in, but never so close to the end of a second that one twin
+/// writes that second and another the next. A commit's hash is made of the second it was made in, and that of every later
+/// commit of it.
+fn held(rec: &Record) -> f64 {
+    let next = rec.t0.floor() + 1.0;
+    match (rec.t0 > next - TURN, rec.t1 >= next) {
+        (false, _) => rec.t0,
+        (true, true) => next,
+        (true, false) => next - TURN,
+    }
+}
+
+/// How much two answers differ. Not in how many places: a page that tells more in one stretch differs in fewer.
+fn much(told: &Told) -> (usize, usize) {
+    let words = |d: &Diff| d.was.trim().len() + d.now.trim().len();
+    (told.out.diffs.iter().map(words).sum(), told.out.diffs.len())
 }
 
 /// What a second witness listens for.
@@ -803,7 +829,7 @@ impl Twin {
         if !self.hearing.told.contains_key(&rec.no) || gate::writes(&rec.request.method) {
             return Ok(());
         }
-        self.set_clock(rec.t0).await?;
+        self.set_clock(held(rec)).await?;
         for pause in LATER {
             if self.hearing.heard.contains(&rec.no) {
                 break;
@@ -831,8 +857,18 @@ impl Twin {
     pub fn forgive(&mut self, agreed: &[(u64, Change)], names: &Tokens, window: &Window) {
         for (no, told) in agreed {
             let Some(c) = self.changed.get(no) else { continue };
+            // Where the unpatched one told another moment and this one told the original's, there is nothing to forgive,
+            // and nothing to blame it for.
+            let theirs_alone = |d: &Diff| {
+                told.diffs.iter().any(|t| t.was == d.now && t.now == d.was)
+                    && !c.diffs.iter().any(|m| m.was == d.was && m.now == d.now)
+            };
             let left = match (&told.response, &c.response) {
-                (Some(theirs), Some(mine)) => self.apart(c.page().as_deref(), theirs, names, mine, window),
+                (Some(theirs), Some(mine)) => {
+                    let mut left = self.apart(c.page().as_deref(), theirs, names, mine, window);
+                    left.retain(|d| !theirs_alone(d));
+                    left
+                }
                 _ => c.diffs.iter().filter(|d| !told.diffs.contains(d)).cloned().collect(),
             };
             if left.is_empty() {
@@ -880,7 +916,7 @@ impl Twin {
     /// Replays one request with the clock held where the original's was, and compares the answers. `before` is what it
     /// told already, in the company of others, when that was not what the original had told.
     async fn alone(&mut self, rec: &Record, window: &Window, before: Option<Told>) -> io::Result<()> {
-        self.set_clock(rec.t0).await?;
+        self.set_clock(held(rec)).await?;
         let told = self.ask(rec, window).await;
         self.count(rec.no, &told);
         if let Some(anyway) = self.passes_on {
@@ -952,7 +988,15 @@ impl Twin {
             return;
         }
         self.asked_again += u64::from(told.out.diffs.is_empty());
+        // A page made as the second turned tells the second before or the one after, whoever made it.
+        let turned = (rec.t1 - rec.t0).ceil().max(1.0);
+        gone.changed.retain(|d| !compare::as_time_goes(d, turned));
         if self.role != "candidate" {
+            // Right after a write, an unpatched one was not done with its work either: from now on all get their breath.
+            if !gone.changed.is_empty() {
+                self.late.seen.store(true, Relaxed);
+                self.late.unpatched.store(true, Relaxed);
+            }
             self.learn_moments(&gone.changed);
             return;
         }
@@ -988,16 +1032,25 @@ impl Twin {
     /// or a minute turned, because the application was still at work on what an earlier request set off, or because it
     /// makes a part of the page anew every time, or puts its parts in another order. Of the answers it gives once it had
     /// its time, the one that comes closest to the original's counts: the twin can tell all of that.
-    async fn once_more(&mut self, rec: &Record, window: &Window, told: Told) -> io::Result<Told> {
-        for second in (rec.t0.floor() as i64 + 1)..=(rec.t1.floor() as i64) {
-            self.set_clock(second as f64 + 0.001).await?;
+    async fn once_more(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Told> {
+        let first = rec.t0.floor();
+        let mut at = held(rec);
+        for second in 0..=(rec.t1.floor() - first) as u64 {
+            let moment = if second == 0 { rec.t0.min(first + 1.0 - TURN) } else { first + second as f64 };
+            if moment == at {
+                continue;
+            }
+            self.set_clock(moment).await?;
             let again = self.ask(rec, window).await;
             self.count(rec.no, &again);
             if again.out.diffs.is_empty() {
                 return Ok(again);
             }
+            if much(&again) < much(&told) {
+                (told, at) = (again, moment);
+            }
         }
-        self.set_clock(rec.t0).await?;
+        self.set_clock(at).await?;
         let page = report::kind(&rec.request.target);
         let first = (told.raw.clone(), told.out.diffs.clone(), told.res.clone());
         let always = told.out.diffs.iter().map(pair).collect();
@@ -1105,11 +1158,6 @@ impl Twin {
         let own = compare::answers(&best.last, &again.res, window);
         self.learn_moves(&report::kind(&rec.request.target), &own);
         best.last = again.res.clone();
-        // By how much differs, not in how many places: a page that tells more in one stretch differs in fewer.
-        let much = |told: &Told| {
-            let words = |d: &Diff| d.was.trim().len() + d.now.trim().len();
-            (told.out.diffs.iter().map(words).sum::<usize>(), told.out.diffs.len())
-        };
         if best.stale || much(&again) <= much(&best.told) {
             (best.told, best.stale) = (again, false);
         }
@@ -1259,6 +1307,13 @@ impl Twin {
                 self.never += 1;
             } else if !turn.is_empty() {
                 let turn = self.unspared(turn);
+                let ahead = |w: &Shown| w.seen.load(SeqCst) >= whole.min(self.next + AHEAD);
+                while matches!(turn.as_slice(), [one] if gate::writes(&one.request.method))
+                    && !self.believes().is_none_or(ahead)
+                    && behind.elapsed() < gate::ANSWER * 2
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
                 if !turn.is_empty() {
                     self.replay(&turn, &window).await?;
                 }
@@ -1683,6 +1738,96 @@ mod tests {
                 assert_eq!(diffs, told);
             }
             assert_eq!(twin.summary()["made_anew"], json!(["every number of KiB"]), "whose number it is was a guess");
+        }
+    }
+
+    #[test]
+    fn a_clock_is_never_held_where_a_second_ends() {
+        let rec = |t0, t1| Record {
+            no: 0,
+            t0,
+            t1,
+            request: ask("GET", "/"),
+            response: Response { status: 200, reason: String::new(), headers: vec![], body: vec![] },
+            fate: Fate::Answered,
+        };
+        assert_eq!(held(&rec(16.5, 17.2)), 16.5);
+        assert_eq!(held(&rec(16.992, 17.582)), 17.0, "it was answered in the next one, and so written then");
+        assert_eq!(held(&rec(16.992, 16.999)), 16.9);
+    }
+
+    /// A page of version `version` that tells which second it was a week ago, by a clock that is held.
+    async fn a_week_ago(version: &'static str) -> (SocketAddr, SocketAddr) {
+        let (at, page) = (Arc::new(AtomicU64::new(0)), TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (helper, wall) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), at.clone());
+        let addrs = (page.local_addr().unwrap(), helper.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = helper.accept().await {
+                let wall = wall.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        wall.store(line[2..].parse::<f64>().unwrap() as u64, SeqCst);
+                        let _ = wr.write_all(b"ok\n").await;
+                    }
+                });
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((s, _)) = page.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let Ok(Some(_)) = Reader::new(rd).request_head().await else { continue };
+                let body = week_page(version, at.load(SeqCst));
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = wr.write_all(answer.as_bytes()).await;
+            }
+        });
+        addrs
+    }
+
+    fn week_page(version: &str, now: u64) -> String {
+        let week = jiff::Timestamp::from_second(now as i64 - 7 * 86400).unwrap();
+        format!("<p>since <i title=\"{week}\">a week</i></p><p>shop {version}</p>")
+    }
+
+    #[tokio::test]
+    async fn a_page_made_as_the_second_turned_shows_only_what_the_patch_changed_on_it() {
+        let (into, clock) = a_week_ago("1.1").await;
+        let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0);
+        let (t0, body) = (1_798_226_086.7, week_page("1.0", 1_798_226_087).into_bytes());
+        let response = Response { status: 200, reason: "OK".into(), headers: vec![], body };
+        let rec = Record { no: 0, t0, t1: t0 + 0.6, request: ask("GET", "/"), response, fate: Fate::Answered };
+        let window = Window::default();
+        window.add(rec.t0, rec.t1);
+        twin.replay(&[rec], &window).await.unwrap();
+        let told: Vec<(&str, &str)> = twin.changed[&0].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
+        assert_eq!(told, [("1.0", "1.1")], "a week ago is told by the second as well");
+        assert!(twin.again.is_empty(), "that a second turned is nobody's doing");
+    }
+
+    #[test]
+    fn a_moment_that_only_the_unpatched_twin_told_is_not_held_against_the_patched_one() {
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let mut twin = Twin::new("candidate", "c".into(), String::new(), addr, 9, 0);
+        let told = |body: &str, diffs: &[(&str, &str)]| {
+            let mut c = crate::judge::tests::change("/", &[], (200, 200), diffs);
+            let response = Response { status: 200, reason: String::new(), headers: vec![], body: body.into() };
+            c.response = Some(Arc::new(response));
+            c
+        };
+        // The machine told no news and version 1.0.
+        let unpatched = told("<p>news <b>1</b></p><p>shop 1.0</p>", &[("0", "1")]);
+        for (body, diffs, left) in [
+            ("<p>news <b>0</b></p><p>shop 1.1</p>", vec![("1.0", "1.1")], vec![("1.0", "1.1")]),
+            ("<p>news <b>1</b></p><p>shop 1.1</p>", vec![("0", "1"), ("1.0", "1.1")], vec![("1.0", "1.1")]),
+            ("<p>news <b>2</b></p><p>shop 1.0</p>", vec![("0", "2")], vec![("1", "2")]),
+        ] {
+            twin.changed = BTreeMap::from([(4, told(body, &diffs))]);
+            twin.forgive(&[(4, unpatched.clone())], &Tokens::new(), &Window::default());
+            let is: Vec<(&str, &str)> =
+                twin.changed[&4].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
+            assert_eq!(is, left, "{body}");
         }
     }
 
