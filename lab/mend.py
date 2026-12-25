@@ -16,7 +16,7 @@ import threading
 import time
 
 from attack import title
-from box import LAB, SHOP, clear, log, loose_disks, machines, promises, tasks
+from box import FIRST, LAB, SHOP, clear, log, loose_disks, machines, promises, tasks
 from round import DATA, HOLE, PORT, UCHRON, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
 
@@ -134,7 +134,7 @@ def play(seed):
         "M3 deleting the page is refused: the scanner needs it": len(why) > 1 and "nobody expects" in why[1] and "still open" not in why[1],
         "M3 the third passed, exit code 0": mended.get("fine") is True and mended["exit"] == 0,
         "M4 a person puts it in with the command it gave": right.get("swapped") is True and right["exit"] == 0,
-        "M4 what the intruder did never happened": titles == [NOTE, "contested"],
+        "M4 what the intruder did never happened": titles == [NOTE, FIRST],
         "M4 the scanner still works, and the intruder does not come back": again == [403, 200] and crates == [scanner.last],
         "M4 every promise is kept, once": whole(after),
         "M5 an agent that hands in nothing is given up, exit code 3": useless["exit"] == 3 and useless.get("fine") is False,

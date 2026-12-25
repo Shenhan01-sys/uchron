@@ -11,6 +11,7 @@ import time
 import uuid
 from urllib.parse import urlencode
 
+JOBS = ["Pack order", "Send back order", "Call about order", "Print the label for order", "Refund order"]
 API_KEY = "Basic " + base64.b64encode(b"jsonrpc:lab-only-key").decode()
 
 
@@ -98,7 +99,7 @@ class Visitor(threading.Thread):
         mine, project = [], 1 + self.no % 2
         while not self.stop.is_set():
             time.sleep(self.pause * self.random.uniform(0.5, 1.5))
-            what, title = self.random.random(), f"t-{uuid.uuid4()}"
+            what, title = self.random.random(), f"{self.random.choice(JOBS)} {uuid.uuid4().hex[:10]}"
             if what < 0.30:
                 self.board(project)
                 self.style()

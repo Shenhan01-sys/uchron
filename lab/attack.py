@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from box import SHOP, address, cannot_reach, clear, log, loose_disks, machines, promises, tasks, twin_networks
+from box import FIRST, SHOP, address, cannot_reach, clear, log, loose_disks, machines, promises, tasks, twin_networks
 from round import CLOSE_HOLE, DATA, FILE, HOLE, PORT, UCHRON, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
 
@@ -92,7 +92,7 @@ def play(seed):
             and bool(blamed) and all(asked[n]["u"].startswith("/css/") for g in blamed for n in g["requests"])
             and "still" not in against["breaks the pages"],
         "J4 the right one goes in, and nobody had to accept anything": right["exit"] == 0 and right.get("swapped") is True,
-        "J4 what the intruder did never happened": titles == [RENAMED, "contested"] and right["attack"]["undone"] > 0,
+        "J4 what the intruder did never happened": titles == [RENAMED, FIRST] and right["attack"]["undone"] > 0,
         "J4 the hole is closed": again == 403,
         "J4 every promise is kept, once": whole(after),
         "the control twin answered exactly like the shop, four times": all(r["control"]["changed"] == 0 and r["control"]["replayed"] > 0 for r in tried.values()),

@@ -14,6 +14,8 @@ LAB = Path(__file__).resolve().parent
 UCHRON = LAB.parent / "target/release/uchron"
 CLOCK = LAB.parent / "target/release/uchron-clock"
 PARENT, SHOP_NET, TWINS_NET, SHOP = "uchron-lab-parent", "uchron-lab", "uchron-lab-twins", "lab-shop"
+# The task an intruder writes on.
+FIRST = "Take stock on Friday"
 # A task in a project nobody opens any more, so that only an intruder's own request shows what happened to it.
 LEDGER = 2, "the ledger of 2025"
 STARTED = time.time()
@@ -144,7 +146,7 @@ def build_parent():
         person = owner.api("createUser", username=f"person{n}", password="lab-only")
         for project in (1, 2):
             owner.api("addProjectUser", project_id=project, user_id=person, role="project-member")
-    owner.api("createTask", title="contested", project_id=1)
+    owner.api("createTask", title=FIRST, project_id=1)
     archive = owner.api("createProject", name="Archive")
     if owner.api("createTask", title=LEDGER[1], project_id=archive) != LEDGER[0]:
         raise RuntimeError("the shop is not as the lab expects it")
