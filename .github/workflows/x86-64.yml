@@ -71,7 +71,7 @@ jobs:
       - name: Install virtax, fetch the shop's parts
         run: |
           lab/fetch.sh &
-          POOL_SIZE=10GiB lab/install-virtax.sh
+          POOL_SIZE=20GiB lab/install-virtax.sh
           wait $!
       - name: Build the shop
         run: |

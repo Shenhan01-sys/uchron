@@ -14,6 +14,9 @@ $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in,
 $ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
 $ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed: the journal must survive
+$ python3 lab/points.py unasked  # points nobody asked for, and a patch from a time instead of a point's number
+$ python3 lab/points.py second   # a second patch: on top of the first, and refused from before it
+$ python3 lab/points.py many     # eighty points in a row, of which only a few stay
 $ python3 lab/speed.py        # how fast twins catch up with ten requests a second
 $ python3 lab/gate.py         # what the gate costs on an ordinary day
 ```

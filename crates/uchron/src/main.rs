@@ -240,7 +240,9 @@ async fn watch(raw: &[String]) -> Res<()> {
     }
     let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body));
     let flow = match (virt, &found) {
-        (Ok(v), Ok(_)) => Some(Arc::new(flow::Flow::new(gate.clone(), v, tail, twins_net.clone(), &dir, kept))),
+        (Ok(v), Ok(_)) => {
+            Some(Arc::new(flow::Flow::new(machine.clone(), gate.clone(), v, tail, twins_net.clone(), &dir, kept)))
+        }
         (_, Err(e)) => {
             eprintln!("uchron: {e}; this gate can hold and tell its status, but cannot patch");
             None

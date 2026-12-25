@@ -17,11 +17,15 @@ uchron refuses to swap whatever the patched twin says.
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80     # the gate: every request goes through it, into the journal
-$ uchron point shop                         # now and then: a point to patch from later
-$ uchron patch shop --from pnt_… --with fixed.deb -- 'dpkg -i fixed.deb'          # a rehearsal, with a report
-$ uchron patch shop --from pnt_… --with fixed.deb --swap -- 'dpkg -i fixed.deb'   # and the real thing
+$ uchron patch shop --from 'last tuesday' --with fixed.deb -- 'dpkg -i fixed.deb'          # a rehearsal, with a report
+$ uchron patch shop --from 'last tuesday' --with fixed.deb --swap -- 'dpkg -i fixed.deb'   # and the real thing
 $ uchron undo shop                          # or uchron keep shop, to make it final
 ```
+
+Nobody has to think of points beforehand. `watch` takes one as it starts and then every hour in which somebody came,
+keeps those of the last day and one a day for two weeks before that, and stops before they fill virtax's pool, because
+a full pool stops the machine itself. `--from` starts from the newest point from before the time it is given, and
+`uchron points` shows them all.
 
 This is the report on the nginx update that Ubuntu published, and pulled back the same day:
 
@@ -71,6 +75,10 @@ At 16 requests a second, the twins replayed 45 seconds of visits in 8 to 11 seco
 
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
+
+A point costs virtax's pool what the machine wrote since the last one, and at least 64 MiB for as long as the machine's
+disk lives, even after it is let go of ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)). Every hour of
+every day, that is 1.5 GiB a day. Hours in which nobody came cost nothing.
 
 ## What it cannot do
 

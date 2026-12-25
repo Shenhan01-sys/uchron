@@ -163,6 +163,8 @@ fn last_chars(text: &str, n: usize) -> String {
 }
 
 pub struct Flow {
+    /// The name `uchron watch` was given. Twins and points are named after it, whichever machine answers by now.
+    name: String,
     gate: Arc<Gate>,
     virt: Virt,
     tail: Mutex<Tail>,
@@ -186,9 +188,18 @@ fn last_run(reports: &Path) -> u64 {
 
 impl Flow {
     /// `kept` is the machine that a swap of an earlier gate replaced, when it still waits.
-    pub fn new(gate: Arc<Gate>, virt: Virt, tail: Tail, twins_net: String, dir: &Path, kept: Option<Kept>) -> Self {
+    pub fn new(
+        name: String,
+        gate: Arc<Gate>,
+        virt: Virt,
+        tail: Tail,
+        twins_net: String,
+        dir: &Path,
+        kept: Option<Kept>,
+    ) -> Self {
         let reports = dir.join("reports");
         Flow {
+            name,
             gate,
             virt,
             tail: Mutex::new(tail),
@@ -226,7 +237,7 @@ impl Flow {
                 // Asked only now: a swap may have put another machine there while the gate was still open.
                 let (up, next) = (self.gate.upstream(), self.gate.next_number());
                 let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
-                let id = self.virt.capture(&up.id, &format!("{}-point-{next}", up.name)).await?;
+                let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await?;
                 if let Err(e) = self.gate.journal().point(&id, next, at, own) {
                     let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
                     return Err(format!("the point could not be written down: {e}").into());
@@ -405,7 +416,7 @@ impl Flow {
             return Err(format!("no twin is born: {full}").into());
         }
         let net = self.virt.network(&self.twins_net).await?;
-        let names = [format!("{}-control-{run}", up.name), format!("{}-candidate-{run}", up.name)];
+        let names = [format!("{}-control-{run}", self.name), format!("{}-candidate-{run}", self.name)];
         say(to, format!("two twins are born from {point} on {}, with no way out", self.twins_net));
         let (c, k) = tokio::join!(self.virt.twin(&point, &names[0], &net), self.virt.twin(&point, &names[1], &net));
         let (c, k) = match (c, k) {

@@ -209,7 +209,7 @@ def many(seed):
         restarted = count() - still - idle
         trouble = uchron("status").get("no_points_because")
         patch = uchron("patch", "--json", "--swap", "--from", listed[-1]["point"], "--", "true")
-        after = promises(ledger.promised, named((patch.get("candidate") or {}).get("machine")))
+        after = promises(ledger.promised, named(patch["candidate"]["machine"])) if patch.get("swapped") else None
         waited = waits()
     finally:
         close_gate(gate)
