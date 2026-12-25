@@ -1,0 +1,119 @@
+//! The rules an operator writes: which changes the patch is expected to make, and which requests were the attack.
+
+use crate::{Res, compare::Diff, twin::Change};
+
+#[derive(Clone)]
+pub enum Rule {
+    All,
+    No(u64),
+    /// Requests that carry this header, in lower case.
+    Header(String),
+    /// Requests whose target starts so.
+    Path(String),
+    /// This change and no other, on whichever page it shows.
+    Change(String, String),
+    /// Changes of nothing but blanks.
+    Blanks,
+}
+
+impl Rule {
+    /// `all`, `none`, request numbers, `header:NAME`, `path:/PREFIX`, `change:WAS=>NOW` and `blanks`, separated by
+    /// commas.
+    pub fn parse(list: &str) -> Res<Vec<Rule>> {
+        let mut rules = Vec::new();
+        for r in list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none") {
+            rules.push(match r.split_once(':') {
+                None if r == "all" => Rule::All,
+                None if r == "blanks" => Rule::Blanks,
+                Some(("header", name)) if !name.is_empty() => Rule::Header(name.to_ascii_lowercase()),
+                Some(("path", prefix)) if prefix.starts_with('/') => Rule::Path(prefix.to_string()),
+                Some(("change", c)) if c.split_once("=>").is_some_and(|(was, now)| was != now) => {
+                    let (was, now) = c.split_once("=>").unwrap_or_default();
+                    Rule::Change(was.into(), now.into())
+                }
+                _ => Rule::No(r.parse().map_err(|_| {
+                    format!(
+                        "a rule is all, none, a request number, header:NAME, path:/PREFIX, change:WAS=>NOW or blanks, \
+                         not {r:?}"
+                    )
+                })?),
+            });
+        }
+        Ok(rules)
+    }
+
+    /// The requests `--attack` names, each rule with the words it was written in.
+    pub fn attack(list: &str) -> Res<Vec<(String, Rule)>> {
+        let words = list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none").map(String::from);
+        let rules: Vec<(String, Rule)> = words.zip(Rule::parse(list)?).collect();
+        match rules.iter().find(|(_, r)| matches!(r, Rule::All | Rule::Change(..) | Rule::Blanks)) {
+            Some((word, _)) => Err(format!("--attack names requests, and {word} does not").into()),
+            None => Ok(rules),
+        }
+    }
+
+    /// Whether the rule is about this request, whatever its answer.
+    pub fn names(&self, no: u64, target: &str, marks: &[String]) -> bool {
+        match self {
+            Rule::All => true,
+            Rule::No(n) => *n == no,
+            Rule::Header(name) => marks.iter().any(|m| m == name),
+            Rule::Path(prefix) => target.starts_with(prefix.as_str()),
+            Rule::Change(..) | Rule::Blanks => false,
+        }
+    }
+
+    pub fn covers(&self, no: u64, c: &Change, d: &Diff) -> bool {
+        match self {
+            Rule::Change(was, now) => d.was == *was && d.now == *now,
+            Rule::Blanks => blank(d),
+            _ => self.names(no, &c.target, &c.marks),
+        }
+    }
+}
+
+/// Whether nothing but blanks differs.
+pub fn blank(d: &Diff) -> bool {
+    d.was.chars().chain(d.now.chars()).all(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::judge::tests::change;
+
+    #[test]
+    fn rules_cover_only_what_they_name() {
+        let shell = change("/old/vendor/phpunit/eval-stdin.php", &["host", "x-guest"], (200, 404), &[("a", "b")]);
+        let door = change("/assets/door.php", &["host", "x-guest"], (200, 404), &[("a", "b")]);
+        let covers = |rules: &str| {
+            let rules = Rule::parse(rules).unwrap();
+            [(4, &shell), (5, &door)].iter().all(|(no, c)| rules.iter().any(|r| r.covers(*no, c, &c.diffs[0])))
+        };
+        assert!(!covers("none") && !covers(""));
+        assert!(covers("header:X-Guest") && !covers("header:cookie"));
+        assert!(!covers("path:/old/") && covers("path:/old/, 5") && covers("4,5") && !covers("4"));
+        assert!(covers("all") && covers("change:a=>b") && !covers("change:a=>c") && !covers("blanks"));
+        for wrong in ["path:old", "sometimes", "change:a", "change:a=>a"] {
+            assert!(Rule::parse(wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(
+            Rule::attack("57, path:/old/").unwrap().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["57", "path:/old/"]
+        );
+        assert!(Rule::attack("all").is_err() && Rule::attack("change:a=>b").is_err());
+    }
+
+    #[test]
+    fn a_change_and_blanks_are_told_apart_from_what_else_changed_on_the_page() {
+        let page = change("/", &[], (200, 200), &[("28.4.0", "28.5.0"), ("", "\n\t"), ("3 open", "4 open")]);
+        let rules = Rule::parse("change:28.4.0=>28.5.0,blanks").unwrap();
+        let left: Vec<&str> = page
+            .diffs
+            .iter()
+            .filter(|d| !rules.iter().any(|r| r.covers(1, &page, d)))
+            .map(|d| d.now.as_str())
+            .collect();
+        assert_eq!(left, ["4 open"]);
+    }
+}

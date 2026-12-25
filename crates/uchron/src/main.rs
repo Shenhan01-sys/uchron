@@ -12,9 +12,11 @@ mod flow;
 mod gate;
 mod http1;
 mod journal;
+mod judge;
 mod points;
 mod record;
 mod report;
+mod rules;
 mod serving;
 mod twin;
 mod virt;
@@ -38,8 +40,9 @@ usage:
                          [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
   uchron points <machine> [--json]
   uchron point <machine>
-  uchron patch <machine> [--from now|TIME|POINT] [--swap] [--accept RULES] [--with FILE]...
-                         [--at-once 4] [--anew] [--json] -- COMMAND...
+  uchron requests <machine> [--since TIME] [--only RULES] [--json]
+  uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
+                         [--with FILE]... [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron undo <machine>
   uchron keep <machine>
   uchron report <machine> [--json]
@@ -60,11 +63,18 @@ from before it. uchron points shows them all.
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
-exactly as the machine did, and every answer the patch changed is one RULES accepts: all, none (the default),
-request numbers, header:NAME, path:/PREFIX, separated by commas. The machine it replaced keeps running until
-undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. A point from before an
-earlier swap holds none of the patches that went in since: --swap refuses it, unless --anew says that COMMAND puts
-in all of them.
+exactly as the machine did, and every answer the patch changed is one --accept names. The machine it replaced keeps
+running until undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. A point from
+before an earlier swap holds none of the patches that went in since: --swap refuses it, unless --anew says that
+COMMAND puts in all of them.
+
+--attack names the requests of a break-in, which uchron requests helps to find. A third twin, unpatched, then lives
+through the same history without them, and the patched one, which gets them, must answer as that one does: the hole is
+closed, nothing the attack did still shows, and the patch broke nothing. What follows from the attack never having
+happened then needs no --accept.
+
+RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
+change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks.
 
 patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it; with 3 when
 uchron refused it; and with 1 when something went wrong.
@@ -139,6 +149,7 @@ async fn main() {
         Some("hold") => hold(rest).await,
         Some("report") => report(rest).await,
         Some("points") => list(rest).await,
+        Some("requests") => requests(rest).await,
         Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
         Some("version" | "--version") => {
             println!("uchron {}", env!("CARGO_PKG_VERSION"));
@@ -333,6 +344,21 @@ async fn list(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// The requests in the journal, to find those that were the attack.
+async fn requests(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let only = a.flag("only").unwrap_or("none");
+    rules::Rule::attack(only)?;
+    let since = a.flag("since").map(|at| points::moment(at, gate::now())).transpose()?;
+    let ask = format!("requests {}", json!({"since": since, "only": only}));
+    let r = control::ask(&a.data(a.word(0, "machine")?).join("control.sock"), &ask, |_| ()).await?;
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        return Err(e.into());
+    }
+    println!("{}", if a.flag("json").is_some() { r.to_string() } else { report::requests(&r) });
+    Ok(())
+}
+
 async fn hold(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw)?;
     let ms: u64 = a.flag("for").ok_or("hold needs --for MS")?.parse()?;
@@ -346,7 +372,9 @@ async fn patch(raw: &[String]) -> Res<()> {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
     }
     let accept = a.flag("accept").unwrap_or("none");
-    flow::Rule::parse(accept)?;
+    let attack = a.flag("attack").unwrap_or("none");
+    rules::Rule::parse(accept)?;
+    rules::Rule::attack(attack)?;
     let with: Vec<PathBuf> =
         a.flag("with").into_iter().flat_map(str::lines).map(std::fs::canonicalize).collect::<Result<_, _>>()?;
     // A time is read here, where it was typed, for this shell may have a time zone of its own.
@@ -358,7 +386,7 @@ async fn patch(raw: &[String]) -> Res<()> {
     };
     let ask = json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept,
-        "anew": a.flag("anew").is_some(),
+        "attack": attack, "anew": a.flag("anew").is_some(),
         "command": a.rest.join(" "), "with": with,
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     });

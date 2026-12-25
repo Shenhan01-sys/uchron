@@ -2,9 +2,16 @@
 //! what it was, what it is now, whose requests they were, and the rule that accepts exactly that group.
 //!
 //! Answers are of one group when the same kind of page changed in the same way. When one and the same change shows on
-//! different kinds of page, such as a new version number at the bottom of each, that change is one group.
+//! different kinds of page, such as a new version number at the bottom of each, that change is a group of its own, and
+//! so are changes of nothing but blanks. What else changed on such a page is told apart from them.
 
-use crate::{points::shown, twin::Change};
+use crate::{
+    compare::{Diff, SHOWN},
+    judge::Judged,
+    points::shown,
+    rules::blank,
+    twin::Change,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -40,22 +47,36 @@ fn kind(target: &str) -> String {
 }
 
 /// What was one way in the machine's answer and another way in the twin's.
-type Differences<'a> = Vec<(&'a str, &'a str)>;
+type Pair<'a> = (&'a str, &'a str);
 
 #[derive(PartialEq, Eq, Hash, Clone)]
 enum Key<'a> {
     /// One kind of page, by its method, kind and status before and after, asked for by one kind of client.
     Page(&'a str, String, (u16, u16), Vec<&'a str>),
-    /// One change that shows on several kinds of page.
-    Everywhere(Differences<'a>, Vec<&'a str>),
+    /// Changes that show together, on several kinds of page.
+    Everywhere(BTreeSet<Pair<'a>>, Vec<&'a str>),
+    Blanks(Vec<&'a str>),
+}
+
+/// An answer in a group, with the difference that shows what the group is about.
+struct Member<'a> {
+    no: u64,
+    change: &'a Change,
+    example: Option<&'a Diff>,
 }
 
 fn client(c: &Change) -> Vec<&str> {
     c.marks.iter().map(String::as_str).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-fn differences(c: &Change) -> Differences<'_> {
-    c.diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
+fn pair(d: &Diff) -> Pair<'_> {
+    (&d.was, &d.now)
+}
+
+/// Whether a part of a page is long and plain enough to stand in a rule on its own: `change:3=>4` would take much more
+/// than somebody who accepts it has seen.
+fn telling(text: &str) -> bool {
+    (4..SHOWN).contains(&text.len()) && text.trim() == text && !text.contains([',', '\'', '\n']) && !text.contains("=>")
 }
 
 /// The longest beginning all of them share.
@@ -68,63 +89,111 @@ fn common<'a>(targets: &[&'a str]) -> &'a str {
     (0..=n).rev().find_map(|n| first.get(..n)).unwrap_or_default()
 }
 
-/// The changed answers in groups, the largest first. Each changed answer is in exactly one.
+/// Every change in the group it belongs to. An answer that changed in two ways may be in two groups.
+fn sorted(changed: &BTreeMap<u64, Change>) -> HashMap<Key<'_>, Vec<Member<'_>>> {
+    type Shown<'a> = (BTreeSet<u64>, BTreeSet<(&'a str, String)>);
+    let mut shows: HashMap<Pair, Shown> = HashMap::new();
+    for (no, c) in changed.iter().filter(|(_, c)| c.status.0 == c.status.1) {
+        for d in c.diffs.iter().filter(|d| !blank(d)) {
+            let (requests, kinds) = shows.entry(pair(d)).or_default();
+            requests.insert(*no);
+            kinds.insert((&c.method, kind(&c.target)));
+        }
+    }
+    shows.retain(|_, (_, kinds)| kinds.len() > 1);
+    let mut together: HashMap<&BTreeSet<u64>, BTreeSet<Pair>> = HashMap::new();
+    for (p, (requests, _)) in &shows {
+        together.entry(requests).or_default().insert(*p);
+    }
+    let mut groups: HashMap<Key, Vec<Member>> = HashMap::new();
+    for (no, change) in changed {
+        let mut into: HashMap<Key, &Diff> = HashMap::new();
+        for d in &change.diffs {
+            let everywhere = shows.get(&pair(d)).and_then(|(requests, _)| together.get(requests));
+            let key = match everywhere {
+                Some(pairs) => Key::Everywhere(pairs.clone(), client(change)),
+                None if blank(d) => Key::Blanks(client(change)),
+                None => Key::Page(&change.method, kind(&change.target), change.status, client(change)),
+            };
+            into.entry(key).or_insert(d);
+        }
+        for (key, d) in into {
+            groups.entry(key).or_default().push(Member { no: *no, change, example: Some(d) });
+        }
+    }
+    groups
+}
+
+/// The rule that accepts this group and nothing that is in no group of these requests.
+fn rule(key: &Key, numbers: &[u64], prefix: &str, changed: &BTreeMap<u64, Change>) -> String {
+    let others = || changed.iter().filter(|(no, _)| numbers.binary_search(no).is_err());
+    let by_number = || numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    match key {
+        Key::Everywhere(pairs, _)
+            if pairs.len() <= 3
+                && pairs.iter().all(|(was, now)| telling(was) && telling(now))
+                && !others().any(|(_, c)| c.diffs.iter().any(|d| pairs.contains(&pair(d)))) =>
+        {
+            pairs.iter().map(|(was, now)| format!("change:{was}=>{now}")).collect::<Vec<_>>().join(",")
+        }
+        Key::Blanks(_) if !others().any(|(_, c)| c.diffs.iter().any(blank)) => "blanks".into(),
+        Key::Page(..)
+            if numbers.len() > NAMED
+                && prefix.len() > 1
+                && !prefix.contains([',', '\''])
+                && !others().any(|(_, c)| c.target.starts_with(prefix)) =>
+        {
+            format!("path:{prefix}")
+        }
+        _ => by_number(),
+    }
+}
+
+/// The changed answers in groups, the largest first.
 pub fn groups(changed: &BTreeMap<u64, Change>) -> Vec<Value> {
-    let mut pages: HashMap<Differences, BTreeSet<(&str, String)>> = HashMap::new();
-    for c in changed.values().filter(|c| c.status.0 == c.status.1) {
-        pages.entry(differences(c)).or_default().insert((&c.method, kind(&c.target)));
-    }
-    let mut groups: HashMap<Key, Vec<(u64, &Change)>> = HashMap::new();
-    for (no, c) in changed {
-        let everywhere = c.status.0 == c.status.1 && pages.get(&differences(c)).is_some_and(|p| p.len() > 1);
-        let key = if everywhere {
-            Key::Everywhere(differences(c), client(c))
-        } else {
-            Key::Page(&c.method, kind(&c.target), c.status, client(c))
-        };
-        groups.entry(key).or_default().push((*no, c));
-    }
     // A header every changed request carries tells nothing about whose request it was.
     let shared: BTreeSet<&str> = changed
         .values()
         .map(|c| client(c).into_iter().collect::<BTreeSet<_>>())
         .reduce(|a, b| a.intersection(&b).copied().collect())
         .unwrap_or_default();
-    let mut out: Vec<(usize, u64, Value)> = groups
+    let mut out: Vec<(usize, u64, Value)> = sorted(changed)
         .into_iter()
         .map(|(key, members)| {
-            let (first, example) = members[0];
-            let numbers: Vec<u64> = members.iter().map(|(no, _)| *no).collect();
-            let targets: BTreeSet<&str> = members.iter().map(|(_, c)| c.target.as_str()).collect();
+            let first = &members[0];
+            let numbers: Vec<u64> = members.iter().map(|m| m.no).collect();
+            let targets: BTreeSet<&str> = members.iter().map(|m| m.change.target.as_str()).collect();
+            let kinds = targets.iter().map(|t| kind(t)).collect::<BTreeSet<_>>().len();
+            let on = format!("on {kinds} {} of page", if kinds == 1 { "kind" } else { "kinds" });
             let what = match (&key, targets.len()) {
-                (Key::Everywhere(..), _) => {
-                    format!(
-                        "the same change on {} kinds of page",
-                        targets.iter().map(|t| kind(t)).collect::<BTreeSet<_>>().len()
-                    )
-                }
-                (Key::Page(method, ..), 1) => format!("{method} {}", example.target),
+                (Key::Everywhere(..), _) => format!("the same change {on}"),
+                (Key::Blanks(_), _) => format!("nothing but blanks {on}"),
+                (Key::Page(method, ..), 1) => format!("{method} {}", first.change.target),
                 (Key::Page(method, kind, ..), _) => format!("{method} {kind}"),
             };
             let prefix = common(&targets.into_iter().collect::<Vec<_>>());
-            let exact =
-                changed.iter().all(|(no, c)| !c.target.starts_with(prefix) || numbers.binary_search(no).is_ok());
-            let accept = if members.len() > NAMED && prefix.len() > 1 && exact && !prefix.contains([',', '\'']) {
-                format!("path:{prefix}")
-            } else {
-                numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
-            };
-            let mine: Vec<&str> = client(example).into_iter().filter(|h| !shared.contains(h)).collect();
+            let mine: Vec<&str> = client(first.change).into_iter().filter(|h| !shared.contains(h)).collect();
             let value = json!({
-                "what": what, "count": numbers.len(), "status": [example.status.0, example.status.1],
-                "only_these_carry": mine, "first": first, "example": example.diffs.first().map(|d| json!([d.was, d.now])),
-                "accept": accept, "requests": numbers,
+                "what": what, "count": numbers.len(), "status": [first.change.status.0, first.change.status.1],
+                "only_these_carry": mine, "first": first.no, "example": first.example.map(|d| json!([d.was, d.now])),
+                "accept": rule(&key, &numbers, prefix, changed), "requests": numbers,
             });
-            (members.len(), first, value)
+            (members.len(), first.no, value)
         })
         .collect();
     out.sort_by_key(|(count, first, _)| (std::cmp::Reverse(*count), *first));
     out.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// What the patch itself changed, in groups: first what nobody expects, then what somebody does.
+pub fn judged(j: &Judged) -> Vec<Value> {
+    let marked = |changed, expected: bool| {
+        groups(changed).into_iter().map(move |mut g| {
+            g["expected"] = json!(expected);
+            g
+        })
+    };
+    marked(&j.unexpected, false).chain(marked(&j.expected, true)).collect()
 }
 
 fn short(text: &str, n: usize) -> String {
@@ -158,6 +227,24 @@ pub fn points(r: &Value) -> String {
     if let Some(why) = r["trouble"].as_str() {
         out.push(format!("Now {why}"));
     }
+    out.join("\n")
+}
+
+/// Requests of the journal, as somebody reads them who looks for an attack.
+pub fn requests(r: &Value) -> String {
+    let all = r["requests"].as_array().cloned().unwrap_or_default();
+    let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
+    let mut out = Vec::new();
+    if r["older"].as_u64().unwrap_or(0) > 0 {
+        out.push(format!("{} older ones are not shown: give --since or --only", r["older"]));
+    }
+    if all.is_empty() {
+        out.push("no request in the journal is like that".into());
+    }
+    out.extend(all.iter().map(|q| {
+        let at = shown(q["at"].as_f64().unwrap_or(0.0));
+        format!("{:>8}  {at}  {}  {} {}", q["no"], q["status"], word(&q["method"]), short(&word(&q["target"]), WIDE))
+    }));
     out.join("\n")
 }
 
@@ -216,11 +303,34 @@ pub fn text(r: &Value) -> String {
             count(moments, "answer")
         ));
     }
-    let groups = candidate["groups"].as_array().cloned().unwrap_or_default();
-    if changed(candidate) == 0 {
-        out.push("  patched  the patched twin answered exactly as the machine did".into());
+    let attack = &r["attack"];
+    if !attack.is_null() {
+        let number = |k: &str| attack[k].as_array().map_or(0, Vec::len) as u64;
+        out.push(format!(
+            "  attack   {}, named by {}; the patched twin answered {} otherwise",
+            count(number("requests"), "request"),
+            short(&word(&attack["named"]), 30),
+            number("fended")
+        ));
+        out.push(format!(
+            "  undone   {} the patched twin gave as in the history without the attack",
+            count(attack["undone"].as_u64().unwrap_or(0), "answer")
+        ));
+    }
+    for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push(format!("  against  {against}"));
+    }
+    let (accepted, groups): (Vec<Value>, Vec<Value>) =
+        candidate["groups"].as_array().cloned().unwrap_or_default().into_iter().partition(|g| g["expected"] == true);
+    if groups.is_empty() && accepted.is_empty() {
+        let and = if attack.is_null() { "" } else { " otherwise" };
+        out.push(format!("  patched  the patched twin{and} answered exactly as the machine did"));
+    } else if groups.is_empty() {
+        out.push("  patched  every change of the patch itself is one you expect:".into());
     } else {
-        let (n, g) = (count(changed(candidate), "answer"), count(groups.len() as u64, "group"));
+        let n: BTreeSet<u64> =
+            groups.iter().filter_map(|g| g["requests"].as_array()).flatten().filter_map(Value::as_u64).collect();
+        let (n, g) = (count(n.len() as u64, "answer"), count(groups.len() as u64, "group"));
         out.push(format!("  patched  the patched twin changed {n}, in {g}:"));
     }
     for (i, g) in groups.iter().enumerate() {
@@ -249,13 +359,23 @@ pub fn text(r: &Value) -> String {
         }
         out.push(format!("     as expected?  --accept '{}'", word(&g["accept"])));
     }
+    if !accepted.is_empty() && !groups.is_empty() {
+        out.push("\n  expected, by your rules:".into());
+    }
+    for g in &accepted {
+        let example = match (g["example"][0].as_str(), g["example"][1].as_str()) {
+            (Some(a), Some(b)) => format!(", such as {:?} for {:?}", short(b, 24), short(a, 24)),
+            _ => String::new(),
+        };
+        out.push(format!("  {} × {}{example}", g["count"], short(&word(&g["what"]), 48)));
+    }
     out.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compare::Diff;
+    use crate::{judge::judge, rules::Rule};
 
     fn change(method: &str, target: &str, status: (u16, u16), marks: &[&str], diff: (&str, &str)) -> Change {
         Change {
@@ -272,18 +392,21 @@ mod tests {
         g["requests"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect()
     }
 
-    /// Every changed answer is in exactly one group, and each group's rule accepts that group and nothing else.
+    /// Every changed answer is in a group, each group's rule touches the answers of that group and no other, and with
+    /// all the rules together nothing is left to accept.
     fn sound(changed: &BTreeMap<u64, Change>, groups: &[Value]) {
-        let mut all: Vec<u64> = groups.iter().flat_map(requests).collect();
-        all.sort();
-        assert_eq!(all, changed.keys().copied().collect::<Vec<_>>());
+        let all: BTreeSet<u64> = groups.iter().flat_map(requests).collect();
+        assert_eq!(all.into_iter().collect::<Vec<_>>(), changed.keys().copied().collect::<Vec<_>>());
+        let rules = |g: &Value| Rule::parse(g["accept"].as_str().unwrap()).unwrap();
         for g in groups {
             assert_eq!(g["count"].as_u64(), Some(requests(g).len() as u64));
-            let rules = crate::flow::Rule::parse(g["accept"].as_str().unwrap()).unwrap();
-            let accepted: Vec<u64> =
-                changed.iter().filter(|(no, c)| rules.iter().any(|r| r.covers(**no, c))).map(|(no, _)| *no).collect();
+            let touches =
+                |(no, c): &(&u64, &Change)| c.diffs.iter().any(|d| rules(g).iter().any(|r| r.covers(**no, c, d)));
+            let accepted: Vec<u64> = changed.iter().filter(touches).map(|(no, _)| *no).collect();
             assert_eq!(accepted, requests(g), "the rule of {} takes its own group and no other", g["what"]);
         }
+        let everything: Vec<Rule> = groups.iter().flat_map(rules).collect();
+        assert!(judge(changed, None, &[], &everything).against.is_empty());
     }
 
     #[test]
@@ -334,6 +457,28 @@ mod tests {
         let g = groups(&changed);
         sound(&changed, &g);
         assert_eq!((g.len(), g[0]["what"].as_str()), (1, Some("the same change on 4 kinds of page")));
+        assert_eq!(g[0]["accept"], "change:1.2.60=>1.2.61");
+    }
+
+    #[test]
+    fn a_new_version_on_every_page_does_not_hide_what_else_changed() {
+        let changed: BTreeMap<u64, Change> = (0..12)
+            .map(|n| {
+                let target = ["/", "/boards", "/issues/1"][n as usize % 3];
+                let mut c = change("GET", target, (200, 200), &["host"], ("28.4.0", "28.5.0"));
+                if target == "/boards" {
+                    c.diffs.push(Diff { was: "".into(), now: "\n\t".into(), habit: None });
+                }
+                if n == 5 {
+                    c.diffs.push(Diff { was: "3 open".into(), now: "4 open".into(), habit: None });
+                }
+                (n, c)
+            })
+            .collect();
+        let g = groups(&changed);
+        sound(&changed, &g);
+        let told: Vec<(usize, &str)> = g.iter().map(|g| (requests(g).len(), g["accept"].as_str().unwrap())).collect();
+        assert_eq!(told, [(12, "change:28.4.0=>28.5.0"), (4, "blanks"), (1, "5")]);
     }
 
     #[test]

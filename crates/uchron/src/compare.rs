@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SHOWN: usize = 120;
+pub const SHOWN: usize = 120;
 const COMPARED: [&str; 3] = ["location", "content-type", "set-cookie"];
 /// The machine's clock is sometimes set back a few milliseconds by virtax itself, so each span is widened a little.
 const EDGE: f64 = 0.03;

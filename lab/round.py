@@ -30,13 +30,22 @@ CLOSE_HOLE = (f"sha256sum {FILE} && "
 
 
 def uchron(command, *args):
-    done = subprocess.run([str(UCHRON), command, SHOP, "--data", str(DATA), *args], capture_output=True, text=True, timeout=1100)
-    for line in filter(str.strip, done.stderr.splitlines()):
-        log(line[:240])
+    running = subprocess.Popen([str(UCHRON), command, SHOP, "--data", str(DATA), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    said = []
+
+    def listen():
+        for line in filter(str.strip, running.stderr):
+            said.append(line)
+            log(line.rstrip()[:240])
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    told, code = running.stdout.read(), running.wait(1100)
+    listener.join(10)
     try:
-        return json.loads(done.stdout.strip().splitlines()[-1]) | {"exit": done.returncode}
+        return json.loads(told.strip().splitlines()[-1]) | {"exit": code}
     except (ValueError, IndexError):
-        return {"error": f"no answer: {done.stderr[-300:]}", "exit": done.returncode}
+        return {"error": f"no answer: {''.join(said)[-300:]}", "exit": code}
 
 
 def open_gate(*flags):
@@ -67,11 +76,11 @@ def update(kind):
             f"dpkg-deb -x {package(kind).name} / && nginx && sha256sum {nginx}")
 
 
-def watch_nets(seen, stop):
+def watch_nets(seen, stop, roles=("control", "candidate")):
     """Reads every twin's way out from the API while it lives: uchron's own word for it is not enough."""
     while not stop.is_set():
         for m in machines():
-            if m["name"].startswith((f"{SHOP}-control-", f"{SHOP}-candidate-")) and m["id"] not in seen:
+            if m["name"].startswith(tuple(f"{SHOP}-{role}-" for role in roles)) and m["id"] not in seen:
                 nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
         stop.wait(1)

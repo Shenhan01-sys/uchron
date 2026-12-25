@@ -4,8 +4,9 @@
 
 use crate::{
     Res,
-    flow::{AT_ONCE, Flow, PatchAsk, Rule, Say, Start},
+    flow::{AT_ONCE, Flow, PatchAsk, Say, Start},
     gate::Gate,
+    rules::Rule,
 };
 use serde_json::{Value, json};
 use std::{fs, io, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
@@ -51,9 +52,10 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "patch" | "undo" | "keep" | "report", None) => json!({"error":
+            ("point" | "points" | "requests" | "patch" | "undo" | "keep" | "report", None) => json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
+            ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("report", Some(flow)) => flow.last_report().unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("point" | "patch" | "undo" | "keep", Some(flow)) => long(flow.clone(), word, rest, &mut wr).await,
             _ => json!({"error": format!("unknown command {line:?}")}),
@@ -73,9 +75,15 @@ async fn hold(gate: &Gate, ms: &str) -> Value {
     }
 }
 
+async fn requests(flow: &Flow, text: &str) -> Res<Value> {
+    let v: Value = serde_json::from_str(text)?;
+    flow.asked(v["since"].as_f64().unwrap_or(0.0), &Rule::attack(v["only"].as_str().unwrap_or("none"))?).await
+}
+
 fn patch_ask(text: &str) -> Res<PatchAsk> {
     let v: Value = serde_json::from_str(text)?;
-    let accepting = v["accept"].as_str().unwrap_or("none").to_string();
+    let words = |k: &str| v[k].as_str().unwrap_or("none").to_string();
+    let (accepting, attacking) = (words("accept"), words("attack"));
     Ok(PatchAsk {
         from: match (v["before"].as_f64(), v["from"].as_str()) {
             (Some(at), _) => Start::Before(at),
@@ -84,6 +92,8 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         },
         swap: v["swap"].as_bool().unwrap_or(false),
         accept: Rule::parse(&accepting)?,
+        attack: Rule::attack(&attacking)?,
+        attacking,
         with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
         accepting,
         anew: v["anew"] == true,

@@ -9,8 +9,10 @@ use crate::{
     compare::{self, Diff, Habit, Outcome, Window},
     gate::{self, Upstream},
     http1::{Request, Response},
+    judge::Blow,
     record::{Fate, Record, Tail},
     report,
+    rules::Rule,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -38,6 +40,7 @@ const IN_VAIN: usize = 50;
 pub type Tokens = HashMap<Vec<u8>, Vec<u8>>;
 
 /// A request whose answer from this machine differs from the original's in a way nothing explains.
+#[derive(Clone)]
 pub struct Change {
     pub method: String,
     pub target: String,
@@ -47,6 +50,11 @@ pub struct Change {
     pub diffs: Vec<Diff>,
     /// The request, when it only reads and so can be asked again.
     pub question: Option<Request>,
+}
+
+/// The names of a request's headers, in lower case: they tell whose request it was.
+pub fn marks(req: &Request) -> Vec<String> {
+    req.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
 }
 
 /// How many questions the last look asks at most: more differences than that are not a matter of moments.
@@ -95,6 +103,9 @@ pub struct Twin {
     pub unknown: u64,
     /// How many requests were left out, because they never reached the original.
     never: u64,
+    /// Which requests this twin is spared, and those it was: the attack, for the history in which it never came.
+    spare: Vec<Rule>,
+    pub spared: BTreeMap<u64, Blow>,
     times: u64,
     asked_again: u64,
     /// How many answers differed only for a moment, as the original itself showed when it was asked again.
@@ -145,6 +156,8 @@ impl Twin {
             replayed: 0,
             unknown: 0,
             never: 0,
+            spare: Vec::new(),
+            spared: BTreeMap::new(),
             times: 0,
             asked_again: 0,
             moments: 0,
@@ -158,6 +171,26 @@ impl Twin {
     pub fn at_once(mut self, n: usize) -> Self {
         self.at_once = n.max(1);
         self
+    }
+
+    /// Leaves out every request one of the rules names.
+    pub fn sparing(mut self, rules: Vec<Rule>) -> Self {
+        self.spare = rules;
+        self
+    }
+
+    /// The part of a turn this twin gets. What it is spared counts as done.
+    fn unspared(&mut self, turn: Vec<Record>) -> Vec<Record> {
+        if self.spare.is_empty() {
+            return turn;
+        }
+        let (out, rest): (Vec<Record>, Vec<Record>) = turn.into_iter().partition(|r| {
+            let marks = marks(&r.request);
+            self.spare.iter().any(|rule| rule.names(r.no, &r.request.target, &marks))
+        });
+        self.next += out.len() as u64;
+        self.spared.extend(out.iter().map(|r| (r.no, Blow::of(r))));
+        rest
     }
 
     /// Starts from what an earlier replay into the same machine learned.
@@ -334,7 +367,7 @@ impl Twin {
             let change = Change {
                 method: rec.request.method.clone(),
                 target: rec.request.target.clone(),
-                marks: rec.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect(),
+                marks: marks(&rec.request),
                 status: (rec.response.status, told.res.status),
                 diffs: told.out.diffs,
                 question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
@@ -435,7 +468,10 @@ impl Twin {
                 self.next += 1;
                 self.never += 1;
             } else if !turn.is_empty() {
-                self.replay(&turn, &window).await?;
+                let turn = self.unspared(turn);
+                if !turn.is_empty() {
+                    self.replay(&turn, &window).await?;
+                }
                 since = Instant::now();
             } else if since.elapsed() > Duration::from_secs(10) {
                 let why = format!("request {} is not whole in the journal after 10 s", self.next);
@@ -472,7 +508,7 @@ impl Twin {
             self.restless.iter().map(|(label, shape)| format!("{} {}", text(label), text(shape))).collect();
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
-               "unknown": self.unknown, "never_arrived": self.never,
+               "unknown": self.unknown, "never_arrived": self.never, "spared": self.spared.len(),
                "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "moments": self.moments, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
@@ -644,6 +680,23 @@ mod tests {
         assert_eq!(twin.upstream().tokens.lock().unwrap().len(), twin.tokens().len(), "a swap carries the tickets on");
     }
 
+    #[tokio::test]
+    async fn a_twin_that_is_spared_a_request_lives_as_if_it_never_came() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let (gate, _) = sold_through_a_gate("spared", clock).await;
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        let into = shop(2, false).await;
+        let spare = Rule::parse("0,4").unwrap();
+        let mut twin = Twin::new("without", "t".into(), String::new(), into, clock.port(), 0).at_once(4).sparing(spare);
+        twin.catch_up(&tail, 5).await.unwrap();
+        assert_eq!((twin.next, twin.replayed), (5, 3));
+        assert_eq!(twin.spared.keys().copied().collect::<Vec<_>>(), [0, 4]);
+        // The first sale never was: its ticket is unknown, and nothing is sold when somebody asks.
+        assert_eq!(twin.changed.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!((twin.changed[&2].diffs[0].was.as_str(), twin.changed[&2].diffs[0].now.as_str()), ("1", "0"));
+    }
+
     /// What a slow server saw: every request with the moments it came in and was answered.
     type Seen = Arc<std::sync::Mutex<Vec<(String, Instant, Instant)>>>;
 
@@ -812,7 +865,7 @@ mod tests {
             }
         }
         let mut writer = Twin::new("twin", "twin".into(), String::new(), original, clock.port(), 0);
-        writer.changed.insert(0, crate::flow::tests::change("/sell", &[]));
+        writer.changed.insert(0, crate::judge::tests::change("/sell", &[], (200, 200), &[("a", "b")]));
         assert!(!writer.askable(), "a write is never asked again");
     }
 

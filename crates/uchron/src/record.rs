@@ -215,6 +215,11 @@ impl Tail {
         }
     }
 
+    /// Every whole request from `no` on.
+    pub fn since(&self, no: u64) -> impl Iterator<Item = &Record> {
+        self.records.range(no..self.complete.max(no)).map(|(_, r)| r)
+    }
+
     /// What may be replayed next: the request numbered `no`, and when it only reads, the reads right after it as well,
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.
