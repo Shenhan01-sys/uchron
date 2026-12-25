@@ -55,6 +55,8 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - the nginx update that works: uchron must swap it in, and undo must swap back;
 - a patch that comes after the break-in, put in from a point before it: what the intruder did must never have happened,
   and nothing a visitor did may be lost;
+- the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
+- a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work.
 
@@ -76,9 +78,10 @@ At 16 requests a second, the twins replayed 45 seconds of visits in 8 to 11 seco
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
 
-A point costs virtax's pool what the machine wrote since the last one, and at least 64 MiB for as long as the machine's
-disk lives, even after it is let go of ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)). Every hour of
-every day, that is 1.5 GiB a day. Hours in which nobody came cost nothing.
+A point costs virtax's pool what the machine wrote since the last one. Of that, 128 MiB stayed taken in our lab for as
+long as the machine's disk lives, even after the point is let go of
+([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every hour. Hours in
+which nobody came cost nothing.
 
 ## What it cannot do
 
