@@ -130,7 +130,7 @@ def waits():
 
 def spread(waited):
     ranked = sorted(waited)
-    return {"of": len(ranked), "middle": round(ranked[len(ranked) // 2]), "slowest": round(ranked[-1])} if ranked else None
+    return {"of": len(ranked), "fastest": round(ranked[0]), "middle": round(ranked[len(ranked) // 2]), "slowest": round(ranked[-1])} if ranked else None
 
 
 def pool_used():

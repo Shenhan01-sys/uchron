@@ -153,7 +153,8 @@ def play(kind, seed):
         "every promise is kept in the end, once": after["promised"] > 0 and after["missing"] == after["doubled"] == 0,
     }, {"kind": f"forge {kind}", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": [on_new, after],
         "why": report.get("why") or report.get("error"), "replayed": control.get("replayed"), "changed": [control.get("changed"), candidate.get("changed")],
-        "seconds": report.get("seconds"), "visitors_waited_ms": report.get("visitors_waited_ms"), "first_changes": (control.get("changes") or [])[:12], "undo": undone.get("error") or undone.get("old"),
+        "seconds": report.get("seconds"), "visitors_waited_ms": report.get("visitors_waited_ms"), "undo_waited_ms": undone.get("visitors_waited_ms"),
+        "first_changes": (control.get("changes") or [])[:12], "undo": undone.get("error") or undone.get("old"),
         "log": (DATA / "watch.log").read_text()[-600:]}
 
 

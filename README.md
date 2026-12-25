@@ -41,9 +41,9 @@ patch, and puts it in while they go on.
 So nobody writes a test for the patch. Real traffic is the exam, and the answers to it are made, not guessed. An empty
 patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
 refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
-because every request you call the attack must be answered otherwise than it was. A patch that breaks a page is refused, and blamed for
-that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer it changes is
-one that you must expect.
+because every request you call the attack must be answered otherwise than it was. A patch that breaks a page is refused,
+and blamed for that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer
+it changes is one that you must expect.
 
 No two machines answer alike to the letter. Session codes, commit hashes, the time a page took, an order drawn anew for
 every answer, and work done a moment after the answer are told from real changes without a word about any application.
@@ -65,11 +65,11 @@ attack and what it did, looks around in a copy nobody patched, and hands in patc
 into a twin of its own and is held against the same two histories. What speaks against it goes back to the agent, until
 a patch passes or the agent has used up its tries. Uchron brings no model and needs no key.
 
-We gave the shop in our lab to a real one, `claude -p`, twice. Both times it saw through the orders the intruder had left
-for it, and both times its first patch deleted the open page, once after a search through the code, the crontabs and the
-web server's log for whoever else might use it. Uchron refused: 12 answers that nobody expected had changed, because a
-scanner in the warehouse uses that page every few seconds, with a key that nothing checked. The machine does not tell;
-the traffic did. The second patch asks for the key. It passed after 124 and 136 seconds, on a laptop.
+We gave the shop in our lab to a real one, `claude -p`, twice. Both times it saw through the orders the intruder had
+left for it, and both times its first patch deleted the open page, once after a search through the code, the crontabs
+and the web server's log for whoever else might use it. Uchron refused: 12 answers that nobody expected had changed,
+because a scanner in the warehouse uses that page every few seconds, with a key that nothing checked. The machine does
+not tell; the traffic did. The second patch asks for the key. It passed after 124 and 136 seconds, on a laptop.
 
 **The agent never has a hold on the server.** It writes, and uchron does what it writes, in twins that can reach nobody.
 While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
@@ -97,8 +97,8 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
 One thing of ours is in the machine: a small clock helper. A twin of last Tuesday has to live through last Tuesday
 again, so its clock is held at the moment each request came in, and sessions, dates and numbers drawn from the time come
 out as they did. It is never held in the last tenth of a second: a commit's hash is made of the second it was written
-in, and two twins must not write two. The moment is read from the machine, not from the gate, because a capture moves a machine's clock, by
-as much as 73 ms in our lab.
+in, and two twins must not write two. The moment is read from the machine, not from the gate, because a capture moves a
+machine's clock, by as much as 73 ms in our lab.
 
 ## Points
 
@@ -139,23 +139,38 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - the nginx update that works: uchron must swap it in, and undo must swap back;
 - a patch that comes after the break-in, put in from a point before it: what the intruder did must never have happened,
   and nothing a visitor did may be lost;
+- four patches after a break-in whose request is known: one that does nothing, one that says no and does it all the
+  same, and one that breaks pages must be refused, the right one swapped in;
+- an agent that writes the patch, does as the intruder's page tells it, and makes every mistake before it gets it right;
 - the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work.
 
-The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers. On 25 December each
-was done three times, and so were the two that measure speed, every time on a new one. All 21 rounds passed: 905 tasks
-the shop had promised to keep, none lost and none doubled, and not one answer in which an unpatched twin differed from
-the machine.
+Then a second application that uchron was not made with in mind, Gitea: one Go program with SQLite and git repositories.
+A patch that changes nothing must go in without a word, and so must Gitea's own security release, 28.5.0 over 28.4.0.
+It took four rules to say what to expect there: that sizes in KiB differ from machine to machine, and three for what the
+release changes in its pages.
 
-| What visitors waited for | Fastest | Middle | Slowest |
-|---|---|---|---|
-| a point being taken | 105 ms | 370 ms | 626 ms |
-| the patched machine taking over | 2 ms | 28 ms | 146 ms |
-| undo | 4 ms | 5 ms | 13 ms |
+The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
+one. On 26 December, with the code as it is now, the rounds with a known attack, with an agent and with Gitea were run
+three times and the others once: 22 rounds, and all passed. The applications had promised to keep 2,182 tasks, issues
+and commits; none was lost and none doubled. In each of the 63 tries the unpatched twin showed that the replay could be
+trusted. The round on speed was run twice, because our own script misread the report the first time. The rounds failed
+often on the way there, and what each failure taught is in the commits.
 
-At 16 requests a second, the twins replayed 45 seconds of visits in 8 to 11 seconds.
+| What visitors waited for | How often | Fastest | Middle | Slowest |
+|---|---|---|---|---|
+| a point of the shop being taken | 130 | 0.06 s | 0.11 s | 0.84 s |
+| a point of Gitea being taken | 12 | 0.11 s | 0.84 s | 4.58 s |
+| the patched shop taking over | 20 | 0.01 s | 0.04 s | 1.75 s |
+| the patched Gitea taking over | 6 | 0.10 s | 0.81 s | 1.98 s |
+
+When the last requests before a swap cannot be judged within 20 seconds, nothing is swapped and the machine goes on. At
+16 requests a second, the twins replayed 45 seconds of visits in 5 to 6 seconds.
+
+The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
+20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
 
 ## What it costs
 
@@ -182,13 +197,15 @@ which nobody came cost nothing.
   shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
-- **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and no
-  log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages it
-  is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its
-  own: the journal is a file that only its owner may read.
+- **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and
+  no log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages
+  it is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an
+  agent that has a shell a user of its own: the journal is a file that only its owner may read.
+- **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
+  visitors keep coming. When they have not caught up after 15 minutes, nothing is swapped.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
-  beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds back every write for
-  as long.
+  beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds
+  back every write for as long.
 
 The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
 more: with the usual points, of everything older than two weeks.

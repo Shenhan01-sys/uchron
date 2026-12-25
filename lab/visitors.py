@@ -129,12 +129,12 @@ def warm_up(visitor, times=2):
     """Opens every kind of page, so that the application is loaded like that of a server that has run for a while."""
     for n in range(times):
         visitor.log_in()
-        task = visitor.api("createTask", title=f"warm {n}", project_id=1)
-        visitor.api("updateTask", id=task, description="warm")
-        visitor.api("createComment", task_id=task, user_id=1, content="warm")
+        task = visitor.api("createTask", title=f"Water the plants on floor {n + 1}", project_id=1)
+        visitor.api("updateTask", id=task, description="as every week")
+        visitor.api("createComment", task_id=task, user_id=1, content="done")
         for project in (1, 2):
             visitor.board(project)
-            visitor.fill_in_form(project, f"warm form {n}")
+            visitor.fill_in_form(project, f"Check the lights in hall {n + 1}")
         for sheet in ("vendor", "light", "print"):
             visitor.style(sheet)
     if visitor.ledger.failed:

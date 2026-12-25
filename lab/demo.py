@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """The whole story, once, as it looks to whoever types the commands.
 
-    demo.py [--agent COMMAND] [--stay]
+    demo.py [--agent COMMAND] [--pace SECONDS] [--stay]
 
 A shop is open, five people work in it, and a scanner in the warehouse renames its crate through an old page that never
 asked for the scanner's key. An intruder finds the page. Then `uchron mend` lets an agent write the patch, and the patch
 goes in, from before the break-in, while everybody keeps working. Without --agent the agent is a script, `agent.py`,
 that makes every mistake there is before it gets it right; `--agent 'claude -p'` lets a real one try. With --stay the
-shop stays open afterwards, to try things on. The reports are written to `uchron-demo/`."""
+shop stays open afterwards, to try things on. Everybody rests about --pace seconds between two things they do, 2 when
+nothing is said: a laptop that runs all of this in a machine of its own needs more, or the twins never overtake them.
+The reports are written to `uchron-demo/`."""
 import argparse
 import os
 import subprocess
@@ -48,7 +50,7 @@ def strike(what):
     return intruder.ask("the hole", "POST", HOLE, {"id": 1, "title": what})[0]
 
 
-def story(agent, stay):
+def story(agent, pace, stay):
     say("A shop opens. Every request goes through uchron's gate, into the journal.")
     shop, ip = begin()
     HOME.parent.mkdir(parents=True, exist_ok=True)
@@ -59,8 +61,8 @@ def story(agent, stay):
     try:
         warm_up(Visitor(7, ("127.0.0.1", PORT), Ledger(), threading.Event()))
         ledger, leave = Ledger(), threading.Event()
-        go_home = five_visitors(ledger, 2.0, 1)
-        scanner = Scanner(8, ("127.0.0.1", PORT), ledger, leave, 2.0, 1)
+        go_home = five_visitors(ledger, pace, 1)
+        scanner = Scanner(8, ("127.0.0.1", PORT), ledger, leave, pace, 1)
         scanner.start()
         time.sleep(12)
         typed(f"uchron points {SHOP}")
@@ -108,6 +110,7 @@ def story(agent, stay):
 if __name__ == "__main__":
     ask = argparse.ArgumentParser()
     ask.add_argument("--agent", default=f"python3 {LAB}/agent.py")
+    ask.add_argument("--pace", type=float, default=2.0)
     ask.add_argument("--stay", action="store_true")
     ask = ask.parse_args()
-    sys.exit(0 if story(ask.agent, ask.stay) else 1)
+    sys.exit(0 if story(ask.agent, ask.pace, ask.stay) else 1)
