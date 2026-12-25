@@ -14,12 +14,13 @@ use crate::{
     compare::Window,
     gate::{self, Gate, Held, Upstream},
     judge::{Judged, Without, judge},
+    names::Tokens,
     points::{self, Plan},
     record::{Point, Record, Tail},
     report,
     rules::Rule,
     serving::Serving,
-    twin::{Change, QUESTIONS, Tokens, Twin, marks},
+    twin::{Change, Hearing, QUESTIONS, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
 };
 use futures_util::future::join_all;
@@ -194,8 +195,9 @@ impl Birth {
 fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     let without = unpatched.without.as_ref().map(|w| {
         let both = w.changed.iter().filter_map(|(no, w)| Some((no, w.response.as_ref()?, candidate.changed.get(no)?)));
-        let apart =
-            both.filter_map(|(no, w, c)| Some((*no, candidate.apart(w, c.response.as_ref()?, &unpatched.window))));
+        let names = w.theirs();
+        let apart = both
+            .filter_map(|(no, w, c)| Some((*no, candidate.apart(w, &names, c.response.as_ref()?, &unpatched.window))));
         Without { changed: &w.changed, spared: &w.spared, apart: apart.collect() }
     });
     judge(&candidate.changed, without, &ask.attack, &ask.accept)
@@ -871,7 +873,7 @@ impl Flow {
         let until = other.next.max(candidate.next);
         tokio::try_join!(other.catch_up(&self.tail, until), candidate.catch_up(&self.tail, until))?;
         let window = self.tail.lock().await.window.clone();
-        let same = candidate.same_now(&other.upstream(), &questions, &window, &ask.accept).await?;
+        let same = candidate.same_now(&other.upstream(), &other.theirs(), &questions, &window, &ask.accept).await?;
         if same.len() < questions.len() {
             return Ok(()); // it still answers otherwise, and an unpatched machine does not
         }
@@ -890,16 +892,17 @@ impl Flow {
             None => self.bear(birth, self.next_run(), &["second"]).await?.pop().ok_or("a twin was not born")?,
         };
         second.learn_from(candidate);
-        second = second.sparing(ask.spared()).hearing(told.clone(), &ask.accept);
-        let heard = async {
+        second = second.sparing(ask.spared()).hearing(Hearing::of(candidate, told.clone(), &ask.accept, window));
+        let lived = async {
             second.ready().await?;
             second.catch_up(&self.tail, last).await
         }
         .await;
         self.virt.remove(&second.id).await;
-        heard?;
-        say(to, format!("it answered {} of them just as the patched one did", second.heard.len()));
-        for no in &second.heard {
+        lived?;
+        let heard = second.heard();
+        say(to, format!("it answered {} of them just as the patched one did", heard.len()));
+        for no in &heard {
             candidate.moments += 1;
             match &mut unpatched.without {
                 Some(w) => match told.get(no).cloned().flatten() {
@@ -932,11 +935,12 @@ impl Flow {
         }
         let window = self.tail.lock().await.window.clone();
         let agreed = unpatched.control.ask_both(up, &window).await?;
+        let names = unpatched.control.theirs();
         if let Some(candidate) = candidate {
-            candidate.forgive(&agreed, &window);
+            candidate.forgive(&agreed, &names, &window);
         }
         if let Some(w) = &mut unpatched.without {
-            w.forgive(&agreed, &window);
+            w.forgive(&agreed, &names, &window);
         }
         Ok(Ok(until))
     }

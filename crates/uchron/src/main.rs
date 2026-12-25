@@ -14,6 +14,7 @@ mod http1;
 mod journal;
 mod judge;
 mod mend;
+mod names;
 mod points;
 mod record;
 mod report;

@@ -1,0 +1,115 @@
+//! What a twin calls the things an application makes up. A session, a form's token, a commit made anew in the twin: each
+//! has another random name there than in the original, and a visitor who comes with the original's must get the twin's.
+//!
+//! The names go both ways, and that tells more. When the original shows its fourth commit and the twin its fifth, both
+//! are random codes that never met before; only because the twin's is known by another name is it seen that the page
+//! tells of something else.
+
+use crate::{
+    compare::{beginnings, substitute},
+    http1::Response,
+};
+use std::collections::HashMap;
+
+/// Names on one side, and in their place those on the other.
+pub type Tokens = HashMap<Vec<u8>, Vec<u8>>;
+
+/// The request in which a name was learned that was known from the start.
+const BEFORE: u64 = u64::MAX;
+
+#[derive(Default)]
+pub struct Names {
+    /// The original's names, and this twin's in their place, with the request in which each was learned.
+    mine: Tokens,
+    since: HashMap<Vec<u8>, u64>,
+    /// This twin's names, and the original's.
+    theirs: Tokens,
+}
+
+impl Names {
+    pub fn knowing(mine: Tokens) -> Self {
+        let theirs = mine.iter().map(|(x, y)| (y.clone(), x.clone())).collect();
+        let since = mine.keys().map(|x| (x.clone(), BEFORE)).collect();
+        Names { mine, since, theirs }
+    }
+
+    pub fn mine(&self) -> &Tokens {
+        &self.mine
+    }
+
+    pub fn theirs(&self) -> &Tokens {
+        &self.theirs
+    }
+
+    fn insert(&mut self, x: Vec<u8>, y: Vec<u8>, no: u64) {
+        self.since.insert(x.clone(), no);
+        self.theirs.insert(y.clone(), x.clone());
+        if let Some(old) = self.mine.insert(x, y)
+            && self.theirs.get(&old).is_some_and(|x| self.mine.get(x) != Some(&old))
+        {
+            self.theirs.remove(&old);
+        }
+    }
+
+    /// In the answer to request `no` the original told `x` where this twin told `y`. Gives what the original calls that,
+    /// when the two are not the same thing. A twin that is asked the same again may give the same thing a new name; one
+    /// that stood in two of the original's answers it has to keep.
+    pub fn learn(&mut self, x: Vec<u8>, y: Vec<u8>, no: u64) -> Result<(), Vec<u8>> {
+        if self.mine.get(&x) == Some(&y) {
+            return Ok(());
+        }
+        match self.theirs.get(&y) {
+            Some(other) if *other != x => return Err(other.clone()),
+            _ if self.since.get(&x).is_some_and(|since| *since != no) => return Err(y),
+            _ => {}
+        }
+        for (x, y) in beginnings(&x, &y) {
+            self.insert(x, y, no);
+        }
+        self.insert(x, y, no);
+        Ok(())
+    }
+}
+
+/// An answer in the original's names, out of its compression.
+pub fn renamed(r: &Response, theirs: &Tokens) -> Response {
+    let headers = r
+        .headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(k, v)| (k.clone(), substitute(theirs, v)))
+        .collect();
+    Response { status: r.status, reason: r.reason.clone(), headers, body: substitute(theirs, &r.plain()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_twin_that_shows_another_thing_is_not_taken_for_one_that_named_it_anew() {
+        let mut n = Names::default();
+        let commit = |c: char| word(&format!("{c}1").repeat(20));
+        let (fourth, fifth, mine_4, mine_5) = (commit('a'), commit('b'), commit('c'), commit('d'));
+        assert_eq!(n.learn(fourth.clone(), mine_4.clone(), 7), Ok(()));
+        assert_eq!(n.learn(fifth.clone(), mine_5.clone(), 8), Ok(()));
+        assert_eq!(n.learn(fourth.clone(), mine_5.clone(), 9), Err(fifth.clone()), "the twin is one commit ahead");
+        assert_eq!(n.mine()[&fourth], mine_4, "and the names stay as they were");
+        assert_eq!(n.mine()[&fifth[..10]], mine_5[..10], "short names are known as well");
+        assert_eq!(n.learn(fourth, commit('e'), 9), Err(commit('e')), "a commit has one name");
+    }
+
+    #[test]
+    fn asked_again_a_twin_may_give_a_new_name() {
+        let mut n = Names::knowing(Tokens::from([(word("old"), word("mine"))]));
+        assert_eq!(n.learn(word("form"), word("first"), 3), Ok(()));
+        assert_eq!(n.learn(word("form"), word("second"), 3), Ok(()));
+        assert_eq!(n.mine()[&word("form")], word("second"));
+        assert_eq!(n.theirs().get(&word("first")), None);
+        assert_eq!(n.learn(word("old"), word("other"), 3), Err(word("other")), "known from before the replay");
+    }
+}
