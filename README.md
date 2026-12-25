@@ -3,31 +3,65 @@
 **Patch today, effective before the break-in.**
 
 Uchron puts a gate in front of a [virtax](https://virtax.dev) machine and writes every request into a journal. When a
-patch comes out, one command:
+patch comes out, or a break-in comes to light, one command:
 
-1. gives birth to two twins of the machine from a point in its past, on a network they cannot leave;
+1. gives birth to twins of the machine from a point in its past, on a network they cannot leave;
 2. patches one of them;
-3. replays every request since that point into both, with their clocks held at the moment each request came in;
-4. compares their answers with what the machine answered then;
-5. swaps the patched twin in, if the unpatched one answered exactly as the machine did and nothing changed that you do
-   not expect. `uchron undo` swaps back, with everything written since.
-
-The unpatched twin is the witness. If it does not answer exactly as the machine did, the replay cannot be trusted, and
-uchron refuses to swap whatever the patched twin says.
+3. replays every request since that point into all of them, with their clocks held at the moment each request came in;
+4. holds the patched twin's answers against the others';
+5. swaps it in, if nothing speaks against it. `uchron undo` swaps back, with everything written since.
 
 ```console
-$ uchron watch shop --listen 0.0.0.0:80     # the gate: every request goes through it, into the journal
-$ uchron patch shop --from 'last tuesday' --with fixed.deb -- 'dpkg -i fixed.deb'          # a rehearsal, with a report
-$ uchron patch shop --from 'last tuesday' --with fixed.deb --swap -- 'dpkg -i fixed.deb'   # and the real thing
-$ uchron undo shop                          # or uchron keep shop, to make it final
+$ uchron watch shop --listen 0.0.0.0:80      # the gate: every request goes through it, into the journal
+$ uchron requests shop --only path:/old/     # which requests were the attack?
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # and the real thing
+$ uchron undo shop                           # or uchron keep shop, to make it final
 ```
+
+## Three histories
+
+| Twin | Patched | Gets the attack | What it is for |
+|---|---|---|---|
+| the witness | no | yes | It must answer every request exactly as the machine did. If it does not, the replay cannot be trusted, and nothing is swapped. |
+| the history without the attack | no | no | It shows what everybody would have seen had the intruder never come. |
+| the patched one | yes | yes | It gets the attack like the machine did, and must answer like the history in which it never came. |
+
+So nobody writes a test for the patch. Real traffic is the exam, and the answers to it are made, not guessed. An empty
+patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
+refused, because its work still shows in what visitors were told. A patch that breaks a page is refused, and blamed for
+that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer it changes is
+one that you must expect.
+
+## An agent writes the patch
+
+```console
+$ uchron mend shop --from 'last tuesday' --attack 58 --agent 'claude -p'
+```
+
+`mend` lets an agent of your own look for the patch: any command that reads a text and writes one. The agent sees the
+attack and what it did, looks around in a copy nobody patched, and hands in patches, up to three at a time. Each goes
+into a twin of its own and is held against the same two histories. What speaks against it goes back to the agent, until
+a patch passes or the agent has used up its tries. Uchron brings no model and needs no key.
+
+**The agent never has a hold on the server.** It writes, and uchron does what it writes, in twins that can reach nobody.
+While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
+become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
+scanner sends is the one in the settings. What strangers wrote is marked as theirs: an intruder can leave orders for an
+agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
+said, and the command by which a person puts the patch in.
+
+## Points
 
 Nobody has to think of points beforehand. `watch` takes one as it starts and then every hour in which somebody came,
 keeps those of the last day and one a day for two weeks before that, and stops before they fill virtax's pool, because
 a full pool stops the machine itself. `--from` starts from the newest point from before the time it is given, and
 `uchron points` shows them all.
 
-This is the report on the nginx update that Ubuntu published, and pulled back the same day:
+## The report
+
+This is the one on the nginx update that Ubuntu published, and pulled back the same day. `--html` writes it as a page of
+its own, with the histories side by side:
 
 ```
 lab-shop run 1: the patch changed 11 answers, not all of them accepted: nothing swapped
@@ -92,10 +126,17 @@ which nobody came cost nothing.
   for part of its answers will answer differently there, and uchron then refuses to swap.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
-- **Test what nobody asked for.** Only the requests in the journal are replayed.
-- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today.
+- **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
+  or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **Keep everything from an agent.** What looks like a secret is hidden, but the pages it is shown may hold customers'
+  names. Give `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its
+  own: the journal is a file that only its owner may read.
+- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Streams of events pass by without
+  being recorded, WebSockets are not passed on, and a read that the application keeps waiting holds back every write for
+  as long.
 
-The journal holds passwords and customers' data. Only its owner may read it, and nothing shortens it yet.
+The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
+more: with the usual points, of everything older than two weeks.
 
 ## The name
 
