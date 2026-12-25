@@ -21,13 +21,27 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, watch},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
     time::timeout,
 };
 
 const CONNECT: Duration = Duration::from_secs(5);
-const ANSWER: Duration = Duration::from_secs(300);
+/// How long the server has to take a request and to answer it.
+pub const ANSWER: Duration = Duration::from_secs(300);
+/// How long a visitor has to send the head of the next request, and to send a body or take an answer.
+const IDLE: Duration = Duration::from_secs(75);
+const TRANSFER: Duration = Duration::from_secs(900);
+/// How many visitors are served at once, when the system allows as many open files, and what is kept for everything
+/// else. The rest wait to be let in, and are not turned away.
+const VISITORS: usize = 4096;
+const SPARE_FILES: usize = 128;
+/// A body from this size on is one of only a few that are held at once.
+const LARGE: usize = 1 << 20;
+const LARGE_AT_ONCE: usize = 16;
 /// The largest body a replay reads back, the same as the gate's default.
 pub const MAX_BODY: usize = 64 << 20;
 
@@ -79,7 +93,14 @@ pub struct Gate {
     holds: AtomicU64,
     /// Tells the streams that another machine answers now.
     moved: watch::Sender<()>,
+    large: Semaphore,
     started: Instant,
+}
+
+/// What follows the head of a stream of events, and the news that ends it.
+struct Stream {
+    rest: Reader<OwnedReadHalf>,
+    moved: watch::Receiver<()>,
 }
 
 /// How long a hold waited for the requests inside to finish, and how long it kept the gate closed.
@@ -125,6 +146,7 @@ impl Gate {
             in_flight: AtomicU64::new(0),
             holds: AtomicU64::new(0),
             moved: watch::Sender::new(()),
+            large: Semaphore::new(LARGE_AT_ONCE),
             started: Instant::now(),
         }
     }
@@ -142,13 +164,25 @@ impl Gate {
         self.journal.path()
     }
 
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+    /// Lets visitors in for as long as the gate runs. Nothing a visitor does ends it.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        // Each visitor takes a connection of their own and one to the server.
+        let room = Arc::new(Semaphore::new((open_files().saturating_sub(SPARE_FILES) / 2).clamp(16, VISITORS)));
         loop {
-            let (sock, _) = listener.accept().await?;
+            let Ok(seat) = room.clone().acquire_owned().await else { return };
+            let sock = match listener.accept().await {
+                Ok((sock, _)) => sock,
+                Err(e) => {
+                    eprintln!("uchron: a visitor could not be let in: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             let _ = sock.set_nodelay(true);
             let gate = self.clone();
             tokio::spawn(async move {
                 let _ = gate.visitor(sock).await; // a visitor who leaves early only ends their own connection
+                drop(seat);
             });
         }
     }
@@ -156,11 +190,16 @@ impl Gate {
     async fn visitor(&self, sock: TcpStream) -> io::Result<()> {
         let (rd, mut wr) = sock.into_split();
         let mut rd = Reader::new(rd);
-        while let Some(head) = rd.request_head().await? {
+        while let Some(head) = in_time(IDLE, rd.request_head()).await? {
+            // Held until the answer is there: what a crowd of visitors sends must not fill the memory.
+            let _large = match head.length() {
+                Some(n) if n < LARGE => None,
+                _ => self.large.acquire().await.ok(),
+            };
             if head.expects_continue() {
                 wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             }
-            let req = match rd.request_body(head, self.max_body).await {
+            let req = match in_time(TRANSFER, rd.request_body(head, self.max_body)).await {
                 Ok(mut req) => {
                     req.readable();
                     req
@@ -171,12 +210,12 @@ impl Gate {
                     break;
                 }
             };
-            if req.streams() {
-                return self.stream(&req, &mut wr).await;
-            }
             let close = !req.keep_alive();
-            let res = self.pass(&req).await;
-            wr.write_all(&res.encode(req.is_head(), close)).await?;
+            let (res, stream) = self.answer(&req).await;
+            if let Some(stream) = stream {
+                return pass_by(&res, stream, &mut wr).await;
+            }
+            in_time(TRANSFER, wr.write_all(&res.encode(req.is_head(), close))).await?;
             if close {
                 break;
             }
@@ -185,35 +224,27 @@ impl Gate {
         Ok(())
     }
 
-    /// A stream of events goes past the order and the journal: kept inside, it would hold back every write for as long
-    /// as somebody looks at the page. It ends when another machine takes over, and browsers then ask for a new one.
-    async fn stream(&self, req: &Request, wr: &mut OwnedWriteHalf) -> io::Result<()> {
-        let mut moved = self.moved.subscribe();
-        let up = self.upstream();
-        let mut sock = match connect(up.addr).await {
-            Ok(sock) => sock,
-            Err(e) => {
-                let why = format!("{} did not answer: {e}", up.name);
-                return wr.write_all(&Response::own(502, "Bad Gateway", &why).encode(false, true)).await;
-            }
-        };
-        sock.write_all(&up.translate(req).as_ref().unwrap_or(req).encode()).await?;
-        tokio::select! {
-            copied = tokio::io::copy(&mut sock, wr) => copied.map(drop),
-            _ = moved.changed() => Ok(()),
-        }
+    #[cfg(test)]
+    pub async fn pass(&self, req: &Request) -> Response {
+        self.answer(req).await.0
     }
 
     /// One request: its turn, its number, the server's clock before and after, and both halves in the journal. The
     /// request half is written before the server sees it, so the journal never misses a change the server made.
-    pub async fn pass(&self, req: &Request) -> Response {
+    ///
+    /// A stream of events has its turn until its head is there, and is in the journal like any other request. What
+    /// follows goes past the order: kept inside, it would hold back every write for as long as somebody looks at the
+    /// page.
+    async fn answer(&self, req: &Request) -> (Response, Option<Stream>) {
         let write = writes(&req.method);
         let _turn = if write { Turn::Write(self.order.write().await) } else { Turn::Read(self.order.read().await) };
         self.in_flight.fetch_add(1, SeqCst);
         let no = self.next.fetch_add(1, SeqCst);
-        let up = self.upstream.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let moved = self.moved.subscribe();
+        let up = self.upstream();
         let t0 = up.clock.read().await.ok();
         let g0 = self.since();
+        let mut stream = None;
         let res = match self.journal.request(no, t0, g0, write, req, &up.name) {
             Err(e) => Response::own(503, "Service Unavailable", &format!("the journal cannot be written: {e}")),
             Ok(()) => {
@@ -223,9 +254,10 @@ impl Gate {
                     Err(e) => (false, Err(e)),
                 };
                 match answer {
-                    Ok(res) => {
+                    Ok((res, rest)) => {
                         let t1 = up.clock.read().await.ok();
                         self.journal.answer(no, t1, self.since(), &res);
+                        stream = res.streams().then_some(Stream { rest, moved });
                         res
                     }
                     Err(e) => {
@@ -236,7 +268,7 @@ impl Gate {
             }
         };
         self.in_flight.fetch_sub(1, SeqCst);
-        res
+        (res, stream)
     }
 
     /// Closes the gate at a quiet moment: waits for every request inside to finish, lets no new one start, then
@@ -321,25 +353,54 @@ impl Gate {
     }
 }
 
+/// Passes a stream of events on. It ends when another machine takes over, and browsers then ask for a new one.
+async fn pass_by(head: &Response, mut stream: Stream, wr: &mut OwnedWriteHalf) -> io::Result<()> {
+    wr.write_all(&head.encode_stream()).await?;
+    let (early, mut rest) = stream.rest.into_parts();
+    wr.write_all(&early).await?;
+    tokio::select! {
+        copied = tokio::io::copy(&mut rest, wr) => copied.map(drop),
+        _ = stream.moved.changed() => Ok(()),
+    }
+}
+
+/// How many files this process may have open, after asking for as many as the system lets it.
+fn open_files() -> usize {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    let _ = setrlimit(Resource::Nofile, Rlimit { current: now.maximum, maximum: now.maximum });
+    getrlimit(Resource::Nofile).current.map_or(usize::MAX, |n| n as usize)
+}
+
+async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let late = || io::Error::new(io::ErrorKind::TimedOut, format!("nothing within {} s", limit.as_secs()));
+    timeout(limit, work).await.map_err(|_| late())?
+}
+
 /// Sends one request to the server on a connection of its own and reads the whole answer.
 pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
-    ask(connect(addr).await?, req, max).await
+    Ok(ask(connect(addr).await?, req, max).await?.0)
 }
 
 async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    timeout(CONNECT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no connection within 5 s"))?
+    in_time(CONNECT, TcpStream::connect(addr)).await
 }
 
-async fn ask(sock: TcpStream, req: &Request, max: usize) -> io::Result<Response> {
+/// The answer, and the connection, on which more comes when it is a stream.
+async fn ask(sock: TcpStream, req: &Request, max: usize) -> io::Result<(Response, Reader<OwnedReadHalf>)> {
     let _ = sock.set_nodelay(true);
     let (rd, mut wr) = sock.into_split();
-    wr.write_all(&req.encode()).await?;
     let mut rd = Reader::new(rd);
-    timeout(ANSWER, rd.response(req.is_head(), max))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer within 300 s"))?
+    let whole = async {
+        // A server may answer, and hang up, before it has read all of a large body.
+        let sent = wr.write_all(&req.encode()).await;
+        match rd.response(req.is_head(), max).await {
+            Err(_) if sent.is_err() => Err(sent.err().unwrap_or_else(|| io::ErrorKind::BrokenPipe.into())),
+            answer => answer,
+        }
+    };
+    let res = in_time(ANSWER, whole).await?;
+    Ok((res, rd))
 }
 
 #[cfg(test)]
@@ -483,8 +544,14 @@ mod tests {
         let held = timeout(Duration::from_secs(2), gate.hold(|| async { gate.set_upstream(Arc::new(other)) })).await;
         assert!(held.is_ok(), "the gate closes although somebody listens");
         assert_eq!(timeout(Duration::from_secs(2), s.read(&mut told)).await.unwrap().unwrap(), 0, "the stream ends");
-        assert_eq!(gate.requests(), 0, "a stream is not in the journal");
+        assert_eq!(gate.requests(), 1, "nobody keeps a request out of the journal by asking for a stream");
         assert!(visit(addr, true, 1).await.starts_with("HTTP/1.1 200 OK"));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let ask = b"GET /page HTTP/1.1\r\nHost: t\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n";
+        s.write_all(ask).await.unwrap();
+        let mut page = String::new();
+        timeout(Duration::from_secs(2), s.read_to_string(&mut page)).await.unwrap().unwrap();
+        assert!(page.contains("Content-Length: ") && gate.requests() == 3, "a page is one, whatever was asked for");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

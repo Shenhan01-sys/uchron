@@ -7,8 +7,8 @@
 
 use crate::{
     Res,
-    compare::{Diff, SHOWN},
-    judge::Judged,
+    compare::{self, Diff, SHOWN},
+    judge::{Judged, numbers},
     points::shown,
     rules::blank,
     twin::Change,
@@ -39,6 +39,8 @@ pub fn read(reports: &Path, run: Option<u64>) -> Res<Value> {
 /// How many request numbers the text names before it only counts the rest.
 const NAMED: usize = 5;
 const WIDE: usize = 72;
+/// How many headers are named that only some requests for one page carry.
+const ODD: usize = 3;
 
 /// The kind of page a target asks for: numbers and codes become `#`, and a file is known by its folder and its ending.
 pub fn kind(target: &str) -> String {
@@ -198,6 +200,7 @@ pub fn groups(changed: &BTreeMap<u64, Change>) -> Vec<Value> {
                 "what": what, "count": numbers.len(), "status": [first.change.status.0, first.change.status.1],
                 "only_these_carry": mine, "first": first.no, "example": first.example.map(|d| json!([d.was, d.now])),
                 "unit": first.example.and_then(|d| d.unit.as_deref()),
+                "reads": first.example.and_then(|d| compare::around(&first.change.response.as_ref()?.plain(), d)),
                 "accept": rule(&key, &numbers, prefix, changed), "requests": numbers,
             });
             (members.len(), first.no, value)
@@ -263,9 +266,30 @@ pub fn requests(r: &Value) -> String {
     if all.is_empty() {
         out.push("no request in the journal is like that".into());
     }
+    // An intruder often is somebody who lacks a header everybody else sends to the same page, or the other way round.
+    let page = |q: &Value| format!("{} {}", word(&q["method"]), kind(&word(&q["target"])));
+    let carried = |q: &Value| -> BTreeSet<String> { q["headers"].as_array().into_iter().flatten().map(word).collect() };
+    let mut headers: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut pages: HashMap<String, usize> = HashMap::new();
+    for q in &all {
+        *pages.entry(page(q)).or_default() += 1;
+        let of_page = headers.entry(page(q)).or_default();
+        carried(q).into_iter().for_each(|h| *of_page.entry(h).or_default() += 1);
+    }
+    let apart = |q: &Value| -> String {
+        let (n, mine) = (pages[&page(q)], carried(q));
+        let mut odd: Vec<(usize, String)> = headers[&page(q)]
+            .iter()
+            .filter(|(_, with)| **with < n)
+            .map(|(h, with)| if mine.contains(h) { (*with, h.clone()) } else { (n - with, format!("no {h}")) })
+            .collect();
+        odd.sort(); // what the fewest do first
+        let odd: Vec<String> = odd.into_iter().take(ODD).map(|(_, h)| h).collect();
+        if odd.is_empty() { String::new() } else { format!("  [{}]", odd.join(", ")) }
+    };
     out.extend(all.iter().map(|q| {
-        let at = shown(q["at"].as_f64().unwrap_or(0.0));
-        format!("{:>8}  {at}  {}  {} {}", q["no"], q["status"], word(&q["method"]), short(&word(&q["target"]), WIDE))
+        let (at, target) = (shown(q["at"].as_f64().unwrap_or(0.0)), short(&word(&q["target"]), WIDE));
+        format!("{:>8}  {at}  {}  {} {target}{}", q["no"], q["status"], word(&q["method"]), apart(q))
     }));
     out.join("\n")
 }
@@ -341,6 +365,17 @@ pub fn text(r: &Value) -> String {
             short(&word(&attack["named"]), 30),
             number("fended")
         ));
+        let mut became: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for f in attack["became"].as_array().into_iter().flatten() {
+            let (was, now) = (&f["status"][0], &f["status"][1]);
+            let how =
+                if was == now { format!("still {now}, with other content") } else { format!("{was} became {now}") };
+            became.entry(how).or_default().extend(f["no"].as_u64());
+        }
+        for (how, all) in &became {
+            let look = if how.starts_with("still") { ": look whether that is a no" } else { "" };
+            out.push(format!("           {how}, for {}{look}", numbers(all)));
+        }
         out.push(format!(
             "  undone   {} the patched twin gave as in the history without the attack",
             count(attack["undone"].as_u64().unwrap_or(0), "answer")
@@ -379,8 +414,8 @@ pub fn text(r: &Value) -> String {
         if before == after
             && let (Some(a), Some(b)) = (g["example"][0].as_str(), g["example"][1].as_str())
         {
-            let unit = g["unit"].as_str().map_or(String::new(), |u| format!(", a number of {}", short(u, 12)));
-            out.push(format!("     for example {:?} became {:?}{unit}", short(a, 30), short(b, 30)));
+            let reads = g["reads"].as_str().map_or(String::new(), |r| format!(", as in {:?}", short(r, 40)));
+            out.push(format!("     for example {:?} became {:?}{reads}", short(a, 30), short(b, 30)));
         }
         let only: Vec<&str> =
             g["only_these_carry"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -432,8 +467,9 @@ mod tests {
         let rules = |g: &Value| Rule::parse(g["accept"].as_str().unwrap()).unwrap();
         for g in groups {
             assert_eq!(g["count"].as_u64(), Some(requests(g).len() as u64));
-            let touches =
-                |(no, c): &(&u64, &Change)| c.diffs.iter().any(|d| rules(g).iter().any(|r| r.covers(**no, c, d)));
+            let touches = |(no, c): &(&u64, &Change)| {
+                c.diffs.iter().any(|d| rules(g).iter().any(|r| r.covers(**no, &c.target, &c.marks, d)))
+            };
             let accepted: Vec<u64> = changed.iter().filter(touches).map(|(no, _)| *no).collect();
             assert_eq!(accepted, requests(g), "the rule of {} takes its own group and no other", g["what"]);
         }
@@ -529,6 +565,17 @@ mod tests {
         );
         r["control"]["changed"] = json!(1);
         assert!(text(&r).contains("DO NOT TRUST"));
+    }
+
+    #[test]
+    fn a_request_is_shown_with_what_tells_it_from_others_for_the_same_page() {
+        let ask = |no: u64, target: &str, headers: &[&str]| json!({"no": no, "at": 0.0, "status": 200, "method": "POST", "target": target, "headers": headers});
+        let all = json!({"older": 0, "requests": [ask(3, "/old/rename", &["host", "x-key"]), ask(4, "/old/rename", &["host"]),
+            ask(5, "/old/rename", &["host", "x-key"]), ask(6, "/", &["host", "cookie"])]});
+        let told = super::requests(&all);
+        let lines: Vec<&str> = told.lines().collect();
+        assert!(lines[0].ends_with("/old/rename  [x-key]") && lines[1].ends_with("[no x-key]"), "{told}");
+        assert!(lines[3].ends_with("POST /"), "{told}");
     }
 
     #[test]

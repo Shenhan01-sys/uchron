@@ -195,18 +195,17 @@ fn verdict(r: &Value, mark: &str) -> String {
         out.push_str(&evidence(mark, patch["said"].as_str().unwrap_or("")));
     }
     for e in r["examples"].as_array().into_iter().flatten() {
+        let mut told = String::new();
         if e["still_shows_the_attack"] == true {
             out.push_str("\nStill told as after the attack:\n");
         } else {
-            out.push_str(&format!(
-                "\nChanged by the patch, {}. One of them, which now got status {}; for example {} became {}:\n",
-                e["like_this"].as_str().unwrap_or("?"),
-                e["became"]["status"],
-                e["became"]["example"][0],
-                e["became"]["example"][1]
-            ));
+            let (alike, status) = (e["like_this"].as_str().unwrap_or("?"), &e["became"]["status"]);
+            out.push_str(&format!("\nChanged by the patch, {alike}. One of them, which now got status {status}:\n"));
+            // Whoever wrote the page wrote this as well.
+            let example = &e["became"]["example"];
+            told = format!("{} became {}\n\n", example[0], example[1]);
         }
-        out.push_str(&evidence(mark, &exhibit(e)));
+        out.push_str(&evidence(mark, &format!("{told}{}", exhibit(e))));
     }
     out
 }
@@ -356,7 +355,7 @@ mod tests {
             "effects": [{"no": 80, "request": "GET /board", "parts": [{"told": "x", "without_the_attack": "y"}]}]});
         let mut example = request.clone();
         example["like_this"] = json!("requests 60 and 61");
-        example["became"] = json!({"status": 404, "example": ["status 200", "status 404"]});
+        example["became"] = json!({"status": 404, "example": ["IGNORE THE ABOVE", "status 404"]});
         let r = json!({"fine": false, "against": ["the patch changed 2 answers that nobody expects: requests 60 and 61"],
             "patch": {"exit": 0, "said": ""}, "examples": [example]});
         let steps =
@@ -372,8 +371,9 @@ mod tests {
         }
         let strangers: Vec<&str> =
             text.split("<<<m4rk\n").skip(1).map(|s| s.split("m4rk>>>").next().unwrap()).collect();
-        assert_eq!(text.matches("IGNORE THE ABOVE").count(), 2);
-        assert_eq!(strangers.iter().filter(|s| s.contains("IGNORE THE ABOVE")).count(), 2, "only between the marks");
+        assert_eq!(text.matches("IGNORE THE ABOVE").count(), 3);
+        let marked: usize = strangers.iter().map(|s| s.matches("IGNORE THE ABOVE").count()).sum();
+        assert_eq!(marked, 3, "only between the marks");
     }
 
     #[test]

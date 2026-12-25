@@ -86,6 +86,11 @@ pub fn beginning(journal: &Path) -> PathBuf {
     journal.with_extension("begins.json")
 }
 
+/// No request is inside for longer: the server has five minutes to answer, and the clock is asked before and after.
+const LONGEST: f64 = 330.0;
+/// How many bytes of the journal one turn of a replay may take, unless a single request is larger.
+const TURN: usize = 64 << 20;
+
 /// Where a line stands in the journal.
 #[derive(Clone, Copy)]
 struct Place {
@@ -170,7 +175,8 @@ fn whole(q: Half, a: Half, latest: f64) -> Entry {
         false => Fate::Answered,
     };
     let t0 = q.time.unwrap_or(latest);
-    let t1 = a.time.unwrap_or(t0).max(t0);
+    // A clock that jumps while a request is inside tells nothing of how long it took.
+    let t1 = a.time.filter(|t1| (0.0..LONGEST).contains(&(t1 - t0))).unwrap_or(t0);
     Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes }
 }
 
@@ -357,13 +363,23 @@ impl Tail {
     /// What may be replayed next: the request numbered `no`, and when it only reads, the reads right after it as well,
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.
+    /// Large ones come alone or in small company: a turn is held in memory whole.
     pub fn turn(&self, no: u64, until: u64, longest: usize) -> io::Result<Vec<Record>> {
         let Some(first) = self.entry(no).filter(|_| no < until) else { return Ok(Vec::new()) };
         let alone = |e: &Entry| e.writes || e.fate != Fate::Answered;
         let second = first.t0.floor();
         let company = |no: &u64| self.entry(*no).is_some_and(|e| !alone(e) && e.t0.floor() == second);
         let more = if alone(first) { 0 } else { longest.saturating_sub(1) };
-        let numbers = std::iter::once(no).chain((no + 1..until).take_while(company).take(more));
+        let size = |no: u64| {
+            let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.answer]);
+            halves.into_iter().flatten().map(|place| place.len).sum::<usize>()
+        };
+        let mut held = size(no);
+        let fits = |no: &u64| {
+            held += size(*no);
+            held <= TURN
+        };
+        let numbers = std::iter::once(no).chain((no + 1..until).take_while(company).take(more).take_while(fits));
         numbers.filter_map(|no| self.record(no).transpose()).collect()
     }
 
@@ -377,6 +393,15 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn a_clock_that_jumps_while_a_request_is_inside_explains_no_time() {
+        for (t1, told) in [(6.5, 6.5), (4.0, 5.0), (5e9, 5.0)] {
+            let half = |time| Half { time: Some(time), place: None, never: false, silent: false, writes: false };
+            let e = whole(half(5.0), half(t1), 0.0);
+            assert_eq!((e.t0, e.t1), (5.0, told), "answered at {t1}");
+        }
+    }
 
     #[test]
     fn a_line_written_in_pieces_is_read_once_whole() {

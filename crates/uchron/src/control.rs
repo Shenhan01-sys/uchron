@@ -138,7 +138,7 @@ async fn attended<T>(lines: &mut Lines, wr: &mut OwnedWriteHalf, work: impl Asyn
 /// answered when every twin is cleared away.
 async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
     let ask = patch_ask(rest)?;
-    let turn = flow.turn_for(&ask)?;
+    let turn = flow.turn_for(&ask).await?;
     let run = turn.run;
     let opened = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await;
     let (mut exam, brief) = match opened.and_then(|opened| opened) {
@@ -187,14 +187,14 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
         },
         _ => None,
     };
-    let word = word.to_string();
+    let (word, anyway) = (word.to_string(), rest.trim() == "anyway");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let job = tokio::spawn(async move {
         let to = Say::new(tx);
         match (word.as_str(), ask) {
             ("patch", Some(ask)) => flow.patch(ask, &to).await,
             ("point", _) => flow.point(false, &to).await,
-            ("undo", _) => flow.undo(&to).await,
+            ("undo", _) => flow.undo(anyway, &to).await,
             _ => flow.keep(&to).await,
         }
     });

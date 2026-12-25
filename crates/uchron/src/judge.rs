@@ -7,21 +7,30 @@
 
 use crate::{
     compare::Diff,
-    record::Record,
+    record::{Fate, Record},
     rules::Rule,
     twin::{Change, marks},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A request of the attack, as the machine got it.
 pub struct Blow {
     pub target: String,
     pub marks: Vec<String>,
+    /// What the machine answered, when that is known.
+    pub status: Option<u16>,
 }
 
 impl Blow {
     pub fn of(r: &Record) -> Self {
-        Blow { target: r.request.target.clone(), marks: marks(&r.request) }
+        let status = (r.fate != Fate::Unknown).then_some(r.response.status);
+        Blow { target: r.request.target.clone(), marks: marks(&r.request), status }
+    }
+
+    /// Whether a patched machine has to answer it otherwise: not when the machine itself said no, and not when nobody
+    /// knows what it said.
+    fn landed(&self) -> bool {
+        self.status.is_some_and(|s| !(400..500).contains(&s))
     }
 }
 
@@ -41,9 +50,9 @@ pub struct Judged {
     /// What the patch changed and nobody expects, and what somebody does.
     pub unexpected: BTreeMap<u64, Change>,
     pub expected: BTreeMap<u64, Change>,
-    /// The attack's requests, and those of them the patched twin answered otherwise.
+    /// The attack's requests, and those of them the patched twin answered otherwise, with what became of the answer.
     pub attack: Vec<u64>,
-    pub fended: Vec<u64>,
+    pub fended: BTreeMap<u64, Change>,
     /// The answers that differ because the attack never happened.
     pub undone: Vec<u64>,
     /// Where the attack's work still shows.
@@ -68,7 +77,7 @@ pub fn judge(
     accept: &[Rule],
 ) -> Judged {
     let mut j = Judged::default();
-    let accepts = |no: u64, c: &Change, d: &Diff| accept.iter().any(|r| r.covers(no, c, d));
+    let accepts = |no: u64, c: &Change, d: &Diff| accept.iter().any(|r| r.covers(no, &c.target, &c.marks, d));
     let nothing = BTreeMap::new();
     let (clean, spared, apart) = match without {
         Some(w) => (w.changed, Some(w.spared), w.apart),
@@ -76,23 +85,35 @@ pub fn judge(
     };
     if let Some(spared) = spared {
         j.attack = spared.keys().copied().collect();
-        j.fended = j.attack.iter().copied().filter(|no| candidate.contains_key(no)).collect();
-        for (word, rule) in attack {
-            let named: Vec<u64> =
-                spared.iter().filter(|(no, b)| rule.names(**no, &b.target, &b.marks)).map(|(no, _)| *no).collect();
-            if !named.iter().any(|no| j.fended.contains(no)) {
-                j.against.push(match named.len() {
-                    0 => format!("no request came that --attack {word} names"),
-                    _ => {
-                        format!("the attack is answered as it was then, so the hole is still open: {}", numbers(&named))
-                    }
-                });
+        // A new version number at the bottom of the page is no answer to an attack.
+        let of_any_page = |d: &Diff| accept.iter().any(|r| r.about_content() && r.covers(0, "", &[], d));
+        for no in &j.attack {
+            if let Some(c) = candidate.get(no)
+                && let diffs = c.diffs.iter().filter(|d| !of_any_page(d)).cloned().collect::<Vec<Diff>>()
+                && !diffs.is_empty()
+            {
+                j.fended.insert(*no, Change { diffs, ..c.clone() });
             }
+        }
+        let mut open = BTreeSet::new();
+        for (word, rule) in attack {
+            let named = || spared.iter().filter(|(no, b)| rule.names(**no, &b.target, &b.marks));
+            if named().next().is_none() {
+                j.against.push(format!("no request came that --attack {word} names"));
+            } else if !named().any(|(no, _)| j.fended.contains_key(no)) {
+                open.extend(named().map(|(no, _)| *no));
+            }
+            open.extend(named().filter(|(no, b)| b.landed() && !j.fended.contains_key(no)).map(|(no, _)| *no));
+        }
+        if !open.is_empty() {
+            let some = if j.fended.is_empty() { "" } else { ". Those that do no harm must not be named in --attack" };
+            let open = numbers(&open);
+            j.against.push(format!("the attack is answered as it was then, so the hole is still open: {open}{some}"));
         }
     }
     let mut lost = Vec::new();
     let named = |no: &u64, c: &Change| accept.iter().any(|r| r.names(*no, &c.target, &c.marks));
-    for (no, c) in candidate.iter().filter(|(no, _)| !j.fended.contains(no)) {
+    for (no, c) in candidate.iter().filter(|(no, _)| spared.is_none_or(|s| !s.contains_key(no))) {
         let mut own = c.diffs.clone();
         if let Some(w) = clean.get(no) {
             // Told of the attack as the machine did, where the history without it tells something else.
@@ -171,8 +192,7 @@ pub mod tests {
     /// The attack is request 3, and the boards of requests 5 and 8 showed what it did.
     fn verdict(candidate: Vec<(u64, Change)>, accept: &str) -> Judged {
         let clean = BTreeMap::from([(5, page("contested")), (8, page("contested"))]);
-        let blow = Blow { target: "/old/rename.php".into(), marks: vec![] };
-        let spared = BTreeMap::from([(3, blow)]);
+        let spared = BTreeMap::from([(3, blow("/old/rename.php", 200))]);
         let attack = Rule::attack("path:/old/").unwrap();
         judge(
             &BTreeMap::from_iter(candidate),
@@ -180,6 +200,10 @@ pub mod tests {
             &attack,
             &Rule::parse(accept).unwrap(),
         )
+    }
+
+    fn blow(target: &str, status: u16) -> Blow {
+        Blow { target: target.into(), marks: vec![], status: Some(status) }
     }
 
     fn fended() -> (u64, Change) {
@@ -197,7 +221,7 @@ pub mod tests {
     #[test]
     fn a_patch_that_only_says_no_is_caught_by_what_visitors_saw() {
         let j = verdict(vec![fended()], "none");
-        assert_eq!((j.against.len(), j.fended.as_slice()), (1, &[3][..]), "{:?}", j.against);
+        assert_eq!((j.against.len(), j.fended.keys().copied().collect::<Vec<_>>()), (1, vec![3]), "{:?}", j.against);
         assert!(j.against[0].contains("still shows"));
     }
 
@@ -226,7 +250,7 @@ pub mod tests {
     fn answers_are_held_against_each_other_and_not_what_a_diff_happened_to_say() {
         // The title has more words than before, so the two diffs cut the page in different places.
         let clean = BTreeMap::from([(5, page("one way to cut it")), (8, page("contested"))]);
-        let spared = BTreeMap::from([(3, Blow { target: "/x".into(), marks: vec![] })]);
+        let spared = BTreeMap::from([(3, blow("/x", 200))]);
         let candidate = BTreeMap::from([fended(), (5, page("another way")), (8, page("intruder, on a new page"))]);
         let part = |was: &str, now: &str| Diff { was: was.into(), now: now.into(), ..Diff::default() };
         let told = |at_8: Diff| {
@@ -252,7 +276,7 @@ pub mod tests {
     fn an_honest_visitor_who_fails_without_the_attack_is_a_loss_somebody_must_accept() {
         let gone = || change("/task/99", &["cookie"], (200, 404), &[("status 200", "status 404")]);
         let clean = BTreeMap::from([(6, gone())]);
-        let spared = BTreeMap::from([(3, Blow { target: "/x".into(), marks: vec![] })]);
+        let spared = BTreeMap::from([(3, blow("/x", 200))]);
         let candidate = BTreeMap::from([fended(), (6, gone())]);
         let attack = Rule::attack("3").unwrap();
         let says = |accept: &str| {
@@ -266,6 +290,28 @@ pub mod tests {
         };
         assert_eq!(says("none"), ["without the attack, request 6 of honest visitors would have failed"]);
         assert!(says("6").is_empty() && says("path:/task/").is_empty());
+    }
+
+    #[test]
+    fn every_request_of_the_attack_has_to_be_answered_otherwise_unless_the_machine_said_no_itself() {
+        let nothing = BTreeMap::new();
+        let says = |others: &[(u64, u16)], candidate: Vec<(u64, Change)>, accept: &str| {
+            let spared = others.iter().map(|(no, status)| (*no, blow("/old/x", *status)));
+            let spared = spared.chain([(3, blow("/old/rename.php", 200))]).collect();
+            let without = Without { changed: &nothing, spared: &spared, apart: BTreeMap::new() };
+            let accept = Rule::parse(accept).unwrap();
+            judge(&BTreeMap::from_iter(candidate), Some(without), &Rule::attack("path:/old/").unwrap(), &accept).against
+        };
+        assert!(says(&[], vec![fended()], "none").is_empty());
+        assert!(says(&[(4, 403)], vec![fended()], "none").is_empty(), "the machine had said no itself");
+        let open = says(&[(4, 200), (7, 500)], vec![fended()], "none");
+        assert!(open.len() == 1 && open[0].contains("still open: requests 4 and 7. Those that do no harm"), "{open:?}");
+        // The page of the attack tells the new version like every other page, and nothing else.
+        let version = |no| (no, change("/old/x", &[], (200, 200), &[("1.0", "1.1")]));
+        let open = says(&[(4, 200)], vec![fended(), version(4)], "change:1.0=>1.1");
+        assert!(open.len() == 1 && open[0].contains("still open: request 4"), "{open:?}");
+        assert!(says(&[(4, 200)], vec![fended(), version(4)], "none").is_empty(), "nobody said that means nothing");
+        assert_eq!(says(&[], vec![version(3)], "change:1.0=>1.1").len(), 1);
     }
 
     #[test]

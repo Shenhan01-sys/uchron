@@ -3,8 +3,8 @@
 //! anew for every answer, such as how long it worked on the page, is told apart by its label and its shape: a
 //! [`Habit`], which a twin has when its own two answers to one question differ there.
 //!
-//! Only the status, the Location, Content-Type and Set-Cookie headers, and the body are compared. Other headers,
-//! such as Date, differ between any two answers.
+//! The status, the body and the headers are compared, but for the few headers that differ between any two answers or
+//! only tell which software gave them.
 
 use crate::http1::Response;
 use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
@@ -15,7 +15,23 @@ use std::{
 };
 
 pub const SHOWN: usize = 120;
-const COMPARED: [&str; 3] = ["location", "content-type", "set-cookie"];
+/// Headers of the connection and of the moment, and the names and versions of what a patch is meant to change.
+const LEFT_OUT: [&str; 14] = [
+    "date",
+    "age",
+    "etag",
+    "expires",
+    "last-modified",
+    "content-length",
+    "content-encoding",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "trailer",
+    "alt-svc",
+    "server",
+    "x-powered-by",
+];
 /// The machine's clock is sometimes set back a few milliseconds by virtax itself, so each span is widened a little.
 const EDGE: f64 = 0.03;
 
@@ -81,11 +97,19 @@ pub struct Diff {
     pub unit: Option<String>,
 }
 
+/// Two codes in one place, and the label they stand behind.
+#[derive(Debug, Clone)]
+pub struct Code {
+    pub was: Vec<u8>,
+    pub now: Vec<u8>,
+    pub label: Option<Vec<u8>>,
+}
+
 /// What one comparison found.
 #[derive(Default, Debug)]
 pub struct Outcome {
-    /// Random tokens of the original and the twin's matching ones, to be swapped in later requests.
-    pub tokens: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What looks like a random code in the original, and the twin's in its place.
+    pub codes: Vec<Code>,
     pub diffs: Vec<Diff>,
     /// Timestamps that differ only inside a request's span.
     pub times: u64,
@@ -95,7 +119,7 @@ pub struct Outcome {
 
 impl Outcome {
     fn add(&mut self, other: Outcome) {
-        self.tokens.extend(other.tokens);
+        self.codes.extend(other.codes);
         self.diffs.extend(other.diffs);
         self.times += other.times;
         self.reshaped |= other.reshaped;
@@ -165,8 +189,13 @@ fn shape(value: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The nearest word before `at` that a person would read as a name for what stands there, with the signs between the
-/// two. Tags are looked through, or every cell of a table would have the same label.
+/// two. Another number on the way is only told to be one, for its value may change as well. Tags are looked through, or every cell of a table would have the same label. What stands inside a tag has the
+/// tag up to there for its label: `value="` alone would be the name of every field of every form.
 fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
+    let sign = |w: &&[u8]| matches!(*w, b"<" | b">");
+    if let Some(tag) = words[..at].iter().rposition(sign).filter(|i| words[*i] == b"<" && at - i < 200) {
+        return Some(words[tag..at].concat());
+    }
     let (mut signs, mut in_tag) = (Vec::new(), false);
     for w in words[..at].iter().rev().take(200) {
         match *w {
@@ -178,10 +207,42 @@ fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
                 signs.iter().rev().for_each(|sign: &&[u8]| label.extend_from_slice(sign));
                 return Some(label);
             }
+            w if w[0].is_ascii_digit() => signs.push(b"#"),
             w => signs.push(w),
         }
     }
     None
+}
+
+/// What stands around a value on the page somebody reads: the nearest words before and after it, tags looked through.
+/// Only for a value with a label, which tells which of several places is meant.
+pub fn around(page: &[u8], d: &Diff) -> Option<String> {
+    let (words, wanted) = (words(page), d.habit.as_ref()?);
+    let at =
+        (0..words.len()).find(|i| words[*i] == d.now.as_bytes() && label(&words, *i).as_ref() == Some(&wanted.0))?;
+    let (mut before, mut after, mut in_tag) = (Vec::new(), Vec::new(), false);
+    let near = 120;
+    for w in words[..at].iter().rev().take(near) {
+        match *w {
+            b">" => in_tag = true,
+            b"<" => in_tag = false,
+            w if !in_tag && before.len() < 2 && w[0].is_ascii_alphabetic() => before.push(w),
+            _ => {}
+        }
+    }
+    in_tag = false;
+    for w in words[at + 1..].iter().take(near) {
+        match *w {
+            b"<" => in_tag = true,
+            b">" => in_tag = false,
+            w if !in_tag && after.len() < 2 && w[0].is_ascii_alphabetic() => after.push(w),
+            _ => {}
+        }
+    }
+    before.reverse();
+    before.push(words[at]);
+    let all: Vec<_> = before.into_iter().chain(after).map(String::from_utf8_lossy).collect();
+    (all.len() > 1).then(|| all.join(" "))
 }
 
 /// What a number at `at` counts: what is written on to it, or the word after it.
@@ -270,7 +331,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
             out.times += 1;
         } else if times.is_none() && random_like(&x, &y) {
-            out.tokens.push((x, y));
+            out.codes.push(Code { was: x, now: y, label: label(&a, at) });
         } else {
             let habit = shape(&x).filter(|s| shape(&y).as_ref() == Some(s)).and_then(|s| Some((label(&a, at)?, s)));
             let numbers = shape(&x).zip(shape(&y)).is_some_and(|(p, q)| p == q && p[0] == b'#');
@@ -282,13 +343,14 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
 }
 
 fn compared_headers(r: &Response) -> Vec<u8> {
-    let lines: Vec<String> = r
+    let mut lines: Vec<(String, String)> = r
         .headers
         .iter()
-        .filter(|(k, _)| COMPARED.contains(&k.to_ascii_lowercase().as_str()))
-        .map(|(k, v)| format!("{}: {}", k.to_ascii_lowercase(), String::from_utf8_lossy(v)))
+        .map(|(k, v)| (k.to_ascii_lowercase(), String::from_utf8_lossy(v).into_owned()))
+        .filter(|(k, _)| !LEFT_OUT.contains(&k.as_str()))
         .collect();
-    lines.join("\n").into_bytes()
+    lines.sort_by(|a, b| a.0.cmp(&b.0)); // the order of headers of different names means nothing
+    lines.iter().map(|(k, v)| format!("{k}: {v}\n")).collect::<String>().into_bytes()
 }
 
 /// Compares the original's answer with a twin's. Two answers of different status are not the same page, so nothing in
@@ -328,7 +390,9 @@ mod tests {
         let orig = b"<input value=\"a1b2c3d4e5f6g7h8\"> made 1767225601 by ana";
         let twin = b"<input value=\"z9y8x7w6v5u4t3s2\"> made 1767225600 by ana";
         let out = bytes(orig, twin, &w);
-        assert_eq!(out.tokens, vec![(b"a1b2c3d4e5f6g7h8".to_vec(), b"z9y8x7w6v5u4t3s2".to_vec())]);
+        let Code { was, now, label } = &out.codes[0];
+        assert_eq!((was.as_slice(), now.as_slice()), (&b"a1b2c3d4e5f6g7h8"[..], &b"z9y8x7w6v5u4t3s2"[..]));
+        assert_eq!(label.as_deref(), Some(&b"<input value=\""[..]));
         assert_eq!((out.times, out.diffs.len()), (1, 0));
     }
 
@@ -342,7 +406,7 @@ mod tests {
         };
         let page = |code: &str, tasks: u8| pack(&format!("<input value=\"{code}\"> {tasks} tasks"));
         let out = answers(&page("a1b2c3d4e5f6g7h8", 3), &page("z9y8x7w6v5u4t3s2", 4), &Window::default());
-        assert_eq!((out.tokens.len(), out.diffs.len()), (1, 1));
+        assert_eq!((out.codes.len(), out.diffs.len()), (1, 1));
         assert_eq!((out.diffs[0].was.as_str(), out.diffs[0].now.as_str()), ("3", "4"));
     }
 
@@ -350,7 +414,7 @@ mod tests {
     fn a_random_code_that_happens_to_have_no_letter_is_one_all_the_same() {
         let told = |x: &str, y: &str| bytes(x.as_bytes(), y.as_bytes(), &Window::default());
         let out = told("i_like_gitea=7788138244053833; Path=/", "i_like_gitea=8db01b40a0d58dbb; Path=/");
-        assert_eq!((out.tokens.len(), out.diffs.len()), (1, 0));
+        assert_eq!((out.codes.len(), out.diffs.len()), (1, 0));
         assert_eq!(told("order 1234567890123456", "order 1234567890123457").diffs.len(), 1, "two numbers are content");
     }
 
@@ -401,7 +465,12 @@ mod tests {
         assert_eq!(habit("Page: <strong>13ms</strong>", "Page: <strong>9ms</strong>"), of("Page:", "#ms"));
         assert_eq!(habit("Page: <b>1.5s</b>", "Page: <b>12s</b>"), of("Page:", "#s"));
         assert_eq!(habit(r#"{"seed":12}"#, r#"{"seed":7}"#), of("seed\":", "#"));
-        assert_eq!(habit("<p data-in=\"3ms\">", "<p data-in=\"4ms\">"), of("data-in=\"", "#ms"));
+        assert_eq!(habit("<p data-in=\"3ms\">", "<p data-in=\"4ms\">"), of("<p data-in=\"", "#ms"));
+        assert_ne!(
+            habit("<input name=nonce value=\"48\">", "<input name=nonce value=\"49\">"),
+            habit("<input name=qty value=\"3\">", "<input name=qty value=\"4\">"),
+            "a field is known by its name"
+        );
         assert_eq!(
             habit(
                 "<td class=\"n\">Total</td><td class=\"n\">3</td>",
@@ -410,6 +479,12 @@ mod tests {
             of("Total", "#"),
             "each row of a table has its own label"
         );
+        assert_eq!(
+            habit("<td>Total</td><td>3</td><td>8</td>", "<td>Total</td><td>4</td><td>8</td>"),
+            of("Total", "#"),
+            "the first number of the row"
+        );
+        assert_eq!(habit("<b>Total</b> 3 <b>8</b>", "<b>Total</b> 3 <b>9</b>"), of("Total#", "#"), "and the second");
         assert_eq!(habit("id a8f3k2", "id b9g4l3"), of("id", "~6"));
         assert_eq!(habit("made by ana", "made by bob"), None, "words are content");
         assert_eq!(habit("took 3ms", "took 3s"), None);
@@ -426,6 +501,26 @@ mod tests {
         assert_eq!(unit("3 4 5", "3 5 5"), None);
         assert_eq!(unit("18 KiB", "18 MiB"), None, "that is another unit, not another number");
         assert_eq!(unit("last 3", "last 4"), None);
+    }
+
+    #[test]
+    fn a_number_is_shown_with_the_words_around_it() {
+        let page =
+            |n: u8| format!("<a href=\"/x\">Code <b>7</b> tags</a><a><i></i> <b>{n}</b> commits</a><p>on main</p>");
+        let d = bytes(page(44).as_bytes(), page(45).as_bytes(), &Window::default()).diffs.remove(0);
+        assert_eq!(around(page(45).as_bytes(), &d).as_deref(), Some("Code tags 45 commits on"));
+    }
+
+    #[test]
+    fn every_header_counts_but_those_of_the_moment() {
+        let told = |headers: &[(&str, &str)]| {
+            let headers = headers.iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+            Response { status: 200, reason: "OK".into(), headers, body: b"x".to_vec() }
+        };
+        let was = told(&[("Date", "now"), ("Server", "nginx/1.27.0"), ("X-Frame-Options", "DENY"), ("ETag", "a")]);
+        let same = told(&[("x-frame-options", "DENY"), ("date", "then"), ("server", "nginx/1.27.4")]);
+        assert!(answers(&was, &same, &Window::default()).diffs.is_empty());
+        assert_eq!(answers(&was, &told(&[("Date", "now")]), &Window::default()).diffs.len(), 1, "one was dropped");
     }
 
     #[test]

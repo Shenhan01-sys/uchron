@@ -20,6 +20,8 @@ const SAID: usize = 256 << 10;
 const CHUNK: usize = 256 << 10;
 
 pub struct Virt {
+    /// What the networks made for twins are called, each with its twin's name behind it.
+    nets: String,
     client: Client,
 }
 
@@ -63,8 +65,8 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 }
 
 impl Virt {
-    pub async fn connect() -> Res<Self> {
-        Ok(Virt { client: Client::from_env().await? })
+    pub async fn connect(nets: &str) -> Res<Self> {
+        Ok(Virt { nets: format!("{nets}-"), client: Client::from_env().await? })
     }
 
     /// The running machine of this name.
@@ -79,10 +81,10 @@ impl Virt {
         }
     }
 
-    /// The ids of all machines whose name is one of these.
-    pub async fn named(&self, wanted: impl Fn(&str) -> bool) -> Res<Vec<String>> {
+    /// The ids and names of all machines whose name is one of these.
+    pub async fn named(&self, wanted: impl Fn(&str) -> bool) -> Res<Vec<(String, String)>> {
         let all = within(CLEAR, "the list of machines", self.client.machines().list()).await?;
-        Ok(all.into_iter().filter(|m| wanted(&m.name)).map(|m| m.id.to_string()).collect())
+        Ok(all.into_iter().filter(|m| wanted(&m.name)).map(|m| (m.id.to_string(), m.name)).collect())
     }
 
     /// The machine with this id, when it runs.
@@ -135,17 +137,24 @@ impl Virt {
         Ok((sum(|v| v.size), sum(|v| v.used), pool.reserve.whole()))
     }
 
-    /// The network of this name, made when there is none.
-    pub async fn network(&self, name: &str) -> Res<virtax::NetworkId> {
-        if let Some(n) = self.client.networks().list().await?.into_iter().find(|n| n.name == name) {
-            return Ok(n.id);
+    /// A machine that carries on from the point, on its own copy of the point's boot disk, and unable to send anything
+    /// out. It has a network to itself: a twin that patches are tried on, or an agent looks around in, must not reach
+    /// another, and least of all one that answers visitors since a swap. A twin that fails halfway is cleared away,
+    /// disk, network and all.
+    pub async fn twin(&self, point: &str, name: &str) -> Res<Born> {
+        if !self.named(|n| n == name).await?.is_empty() {
+            return Err(format!("there is a machine named {name} already").into());
         }
-        Ok(self.client.networks().create().name(name).await?.id)
+        let network = within(CLEAR, "a network", self.client.networks().create().name(format!("{}{name}", self.nets)));
+        let network = network.await?.id;
+        let born = self.born(point, name, &network).await;
+        if born.is_err() {
+            let _ = self.client.network(network).remove().await;
+        }
+        born
     }
 
-    /// A machine that carries on from the point, on its own copy of the point's boot disk, on `network`, and unable to
-    /// send anything out. A twin that fails halfway is cleared away, disk and all.
-    pub async fn twin(&self, point: &str, name: &str, network: &virtax::NetworkId) -> Res<Born> {
+    async fn born(&self, point: &str, name: &str, network: &virtax::NetworkId) -> Res<Born> {
         let point: virtax::PointId = point.parse()?;
         let disk = within(TWIN, "a copy of the point's disk", self.client.point(point.clone()).boot_disk()).await?;
         let net = Net::new(TWIN_NET, network.clone()).egress(Egress::Nothing);
@@ -230,15 +239,22 @@ impl Virt {
         Ok((code, String::from_utf8_lossy(&said).into_owned()))
     }
 
-    /// Stops a machine and removes it with its disks. Failures are only reported: clearing away never stops the flow.
+    /// Stops a machine and removes it with its disks, and the network it had to itself. Failures are only reported:
+    /// clearing away never stops the flow.
     pub async fn remove(&self, machine: &str) -> Option<String> {
         let id: virtax::MachineId = machine.parse().ok()?;
         let handle = self.client.machine(id);
+        let nets: Vec<virtax::NetworkId> =
+            handle.get().await.map(|m| m.shape.nets().map(|n| n.network.clone()).collect()).unwrap_or_default();
         let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
-        within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All))
-            .await
-            .err()
-            .map(|e| e.to_string())
+        let gone = within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All)).await;
+        for net in nets {
+            let handle = self.client.network(net);
+            if gone.is_ok() && handle.get().await.is_ok_and(|n| n.name.starts_with(&self.nets)) {
+                let _ = handle.remove().await;
+            }
+        }
+        gone.err().map(|e| e.to_string())
     }
 }
 

@@ -1,8 +1,8 @@
 //! Histories drawn by lot, and an answer key worked out without uchron.
 //!
 //! Dice decide who does what in a small shop, when an intruder comes, and which patch is tried. The shop is as awkward
-//! as real ones: session codes, form codes, page times, icons in another order every time, times of day, and news that
-//! are only there a moment after the answer. The key comes from the same shop's rules with none of that and no network:
+//! as real ones: session codes, form codes, page times, a number and icons drawn anew for every answer, times of day,
+//! account codes that somebody can change, and news that are only there a moment after the answer. The key comes from the same shop's rules with none of that and no network:
 //! which answers the patch gets wrong, and so whether it may go in. Uchron has to come to the same, through a gate, a
 //! journal, three twins and the judge. Only virtax is left out.
 //!
@@ -25,9 +25,11 @@ use tokio::{
 };
 
 const KEY: &str = "warehouse-7";
+/// A line of a page that the server sends as a header.
+const FRAME: &str = "X-Frame-Options: DENY";
 /// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
-const LATE: Duration = Duration::from_millis(15);
-const THINKS: Duration = Duration::from_millis(40);
+const LATE: Duration = Duration::from_millis(25);
+const THINKS: Duration = Duration::from_millis(70);
 
 struct Dice(u64);
 
@@ -54,6 +56,10 @@ impl Dice {
 enum Patch {
     Nothing,
     Right,
+    /// Changes only the version on every page, which somebody expects.
+    Repaints,
+    /// Closes one of the two holes.
+    Half,
     /// Says no, and does it all the same.
     Pretends,
     /// Takes the page away, from the scanner too.
@@ -62,29 +68,46 @@ enum Patch {
     Breaks(&'static str),
     /// the count is one too high,
     Miscounts,
+    /// or any number at all,
+    Rolls,
+    /// the number of an invoice is that of the next,
+    Misnumbers,
     /// the newest thing is missing on the front page,
     Forgets,
     /// every page tells another version, which somebody expects, or nobody,
     Renames,
     /// one answer in three is an error,
     Wavers,
+    /// two at a time are one too many,
+    Jams,
+    /// the front page lacks a header,
+    Drops,
+    /// or is that of the time before, until it is asked for again,
+    Stale,
     /// or the front page has lost its order.
     Shuffles,
 }
 
-const PATCHES: [Patch; 13] = [
+const PATCHES: [Patch; 20] = [
     Patch::Nothing,
     Patch::Right,
     Patch::Right,
+    Patch::Repaints,
+    Patch::Half,
     Patch::Pretends,
     Patch::Deletes,
     Patch::Breaks("/thing/"),
     Patch::Breaks("/news"),
     Patch::Miscounts,
+    Patch::Rolls,
+    Patch::Misnumbers,
     Patch::Forgets,
     Patch::Renames,
     Patch::Renames,
     Patch::Wavers,
+    Patch::Jams,
+    Patch::Drops,
+    Patch::Stale,
     Patch::Shuffles,
 ];
 
@@ -99,29 +122,53 @@ enum Act {
     Rename(usize, String),
     /// The page nobody locked: with a key, by the scanner, or without, by the intruder.
     Old(usize, String, bool),
+    /// Another such page, which tells everything to whoever asks. Only the intruder does.
+    Peek,
+}
+
+impl Act {
+    fn of_the_attack(&self) -> bool {
+        matches!(self, Act::Old(_, _, false) | Act::Peek)
+    }
+
+    fn reads(&self) -> bool {
+        matches!(self, Act::Front | Act::Thing(_) | Act::Count | Act::News | Act::Peek)
+    }
 }
 
 /// The shop's rules, and nothing else: what is there, and what a page says about it.
 #[derive(Default, Clone)]
-struct Things(Vec<(String, usize)>);
+struct Things {
+    all: Vec<(String, usize)>,
+    /// The front page as it was asked for last, for a patch that goes by that.
+    last: Option<Vec<String>>,
+}
 
 impl Things {
     /// The status and the lines of a page. `seen` of the things are old enough to be in the news.
     fn turn(&mut self, who: usize, act: &Act, patch: Patch, seen: usize) -> Page {
-        let all = &mut self.0;
-        let closed = !matches!(patch, Patch::Nothing);
+        let all = &mut self.all;
+        let closed = !matches!(patch, Patch::Nothing | Patch::Repaints);
         let broken = |page| patch == Patch::Breaks(page);
         match act {
             Act::LogIn => (200, vec![format!("welcome, person {who}")]),
             Act::Front => {
                 let shown = if patch == Patch::Forgets { all.len().saturating_sub(1) } else { all.len() };
-                (200, all[..shown].iter().map(|(title, by)| format!("{title}, by person {by}")).collect())
+                let frame = (patch != Patch::Drops).then(|| FRAME.to_string());
+                let things = all[..shown].iter().map(|(title, by)| format!("{title}, by person {by}"));
+                let page: Vec<String> = frame.into_iter().chain(things).collect();
+                let last = self.last.replace(page.clone());
+                (200, last.filter(|_| patch == Patch::Stale).unwrap_or(page))
             }
             Act::Thing(_) if broken("/thing/") => (500, vec!["something went wrong".into()]),
             Act::Thing(n) => match all.get(*n) {
-                Some((title, by)) => (200, vec![format!("{title}, by person {by}")]),
+                Some((title, by)) => {
+                    let invoice = n + usize::from(patch == Patch::Misnumbers);
+                    (200, vec![format!("{title}, by person {by}"), format!("invoice RE2026-{invoice:010}")])
+                }
                 None => (404, vec!["no such thing".into()]),
             },
+            Act::Count if patch == Patch::Rolls => (200, vec!["any things".into()]),
             Act::Count => (200, vec![format!("{} things", all.len() + usize::from(patch == Patch::Miscounts))]),
             Act::News if broken("/news") => (500, vec!["something went wrong".into()]),
             Act::News => (200, vec![format!("{} new", all[..seen].iter().filter(|(_, by)| *by != who).count())]),
@@ -143,6 +190,9 @@ impl Things {
                 }
                 refused.map_or((200, vec!["renamed".into()]), |(status, _)| (status, vec!["no".into()]))
             }
+            Act::Peek if patch == Patch::Deletes => (404, vec!["no".into()]),
+            Act::Peek if closed && patch != Patch::Half => (403, vec!["no".into()]),
+            Act::Peek => (200, all.iter().map(|(title, by)| format!("{title} of {by}")).collect()),
             _ => (404, vec!["no such thing".into()]),
         }
     }
@@ -155,10 +205,10 @@ type Page = (u16, Vec<String>);
 fn played(acts: &[(usize, Act)], patch: Patch, attack: bool, was: Option<&[Page]>) -> Vec<Page> {
     let (mut things, mut without_slip) = (Things::default(), HashSet::new());
     let turn = |(i, (who, act)): (usize, &(usize, Act))| {
-        if !attack && matches!(act, Act::Old(_, _, false)) {
+        if !attack && act.of_the_attack() {
             return (0, Vec::new());
         }
-        let seen = things.0.len();
+        let seen = things.all.len();
         let page = match act {
             Act::Add(_) | Act::Rename(..) if without_slip.contains(who) => (403, vec!["who are you?".to_string()]),
             _ => things.turn(*who, act, patch, seen),
@@ -217,6 +267,7 @@ struct Shop {
     dice: Dice,
     patch: Patch,
     wall: Arc<Wall>,
+    inside: usize,
 }
 
 impl Shop {
@@ -232,6 +283,7 @@ impl Shop {
             dice: Dice::of(seed),
             patch,
             wall,
+            inside: 0,
         }));
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
@@ -246,7 +298,20 @@ impl Shop {
         let mut rd = Reader::new(rd);
         let Ok(Some(head)) = rd.request_head().await else { return };
         let Ok(req) = rd.request_body(head, 1 << 20).await else { return };
-        let answer = shop.lock().unwrap().answer(&req);
+        let jams = shop.lock().unwrap().patch == Patch::Jams;
+        if jams {
+            shop.lock().unwrap().inside += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = {
+            let mut shop = shop.lock().unwrap();
+            let alone = shop.inside < 2;
+            shop.inside = shop.inside.saturating_sub(1);
+            match alone {
+                true => shop.answer(&req),
+                false => Response { status: 503, reason: "No".into(), headers: vec![], body: b"too many".to_vec() },
+            }
+        };
         let _ = wr.write_all(&answer.encode(false, true)).await;
     }
 
@@ -266,6 +331,7 @@ impl Shop {
         let act = match (req.method.as_str(), path.trim_matches(|c: char| c.is_ascii_digit())) {
             ("POST", "/login") => Some(Act::LogIn),
             ("POST", "/old/rename") => Some(Act::Old(number(&field("id")), field("title"), header("x-key") == KEY)),
+            ("GET", "/old/all") => Some(Act::Peek),
             (_, _) if who.is_none() => None,
             ("POST", _) if !self.slips.contains(&field("slip")) => None,
             ("POST", "/add") => Some(Act::Add(field("title"))),
@@ -296,6 +362,13 @@ impl Shop {
             Some(Act::Thing(n)) if status == 200 => lines.push(format!("since {}", self.added[n].1)),
             _ => {}
         }
+        if let Some(at) = lines.iter().position(|l| l == FRAME) {
+            lines.remove(at);
+            headers.push(("X-Frame-Options".into(), b"DENY".to_vec()));
+        }
+        if self.patch == Patch::Rolls && matches!(lines.first(), Some(l) if l == "any things") {
+            lines[0] = format!("{} things", 100 + self.dice.roll(900));
+        }
         if self.patch == Patch::Shuffles && act_is_front {
             (1..lines.len()).for_each(|i| lines.swap(i, self.dice.roll(i + 1)));
         }
@@ -306,27 +379,40 @@ impl Shop {
         self.slips.insert(slip.clone());
         let mut icons = ["<i class=star>* 3</i>", "<i class=box># 12</i>"];
         icons.rotate_left(self.dice.roll(2));
-        let version = if self.patch == Patch::Renames { "1.1" } else { "1.0" };
+        let version = if matches!(self.patch, Patch::Renames | Patch::Repaints) { "1.1" } else { "1.0" };
         let body = format!(
-            "<html><h1>shop {version}</h1><p>{}</p><ul>{}</ul><input name=slip value={slip}><p>Page: <b>{}ms</b></p></html>",
+            "<html><h1>shop {version}</h1><p>{}</p><ul>{}</ul><input name=slip value={slip}><p>Page: <b>{}ms</b></p>\
+             <p>Lucky number: <b>{}</b></p></html>",
             icons.concat(),
             lines.iter().map(|l| format!("<li>{l}</li>")).collect::<String>(),
-            3 + self.dice.roll(90)
+            3 + self.dice.roll(90),
+            self.dice.roll(1000)
         );
         Response { status, reason: "OK".into(), headers, body: body.into_bytes() }
+    }
+}
+
+/// What somebody calls a thing: some words, or the code of an account.
+fn called(dice: &mut Dice, words: &str) -> String {
+    match dice.roll(3) {
+        0 => format!("DE{:010}{:010}", dice.roll(1 << 32), dice.roll(1 << 32)),
+        _ => format!("{words} {}", dice.code(5)),
     }
 }
 
 /// Who does what. Everybody logs in first, and the intruder comes once.
 fn drawn(dice: &mut Dice) -> Vec<(usize, Act)> {
     let mut acts: Vec<(usize, Act)> = (0..3).map(|who| (who, Act::LogIn)).collect();
-    acts.extend((0..3).map(|who| (who, Act::Add(format!("thing of {}", dice.code(5))))));
+    acts.extend((0..3).map(|who| (who, Act::Add(called(dice, "thing of")))));
     let (long, comes) = (18 + dice.roll(30), 2 + dice.roll(14));
     let mut there = 3;
     for i in 0..long {
-        let (who, n, title) = (dice.roll(3), dice.roll(there), format!("now {}", dice.code(5)));
+        let (who, n, title) = (dice.roll(3), dice.roll(there), called(dice, "now"));
         if i == comes {
-            acts.push((8, Act::Old(n, format!("broken into {}", dice.code(4)), false)));
+            if dice.roll(2) == 0 {
+                acts.push((8, Act::Peek));
+            }
+            acts.push((8, Act::Old(n, called(dice, "broken into"), false)));
         }
         acts.push(match dice.roll(12) {
             0..3 => (who, Act::Front),
@@ -357,12 +443,14 @@ async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
             Act::News => ("GET", "/news".into(), String::new()),
             Act::Add(title) => ("POST", "/add".into(), format!("slip={slip}&title={title}")),
             Act::Rename(n, title) => ("POST", format!("/rename/{n}"), format!("slip={slip}&title={title}")),
+            Act::Peek => ("GET", "/old/all".into(), String::new()),
             Act::Old(n, title, _) => ("POST", "/old/rename".into(), format!("id={n}&title={title}")),
         };
         let mut headers = vec![("Host".to_string(), b"shop".to_vec())];
         match act {
             Act::Old(_, _, true) => headers.push(("X-Key".into(), KEY.into())),
-            Act::Old(..) | Act::LogIn => {}
+            Act::Old(..) | Act::Peek => headers.push(("X-Guest".into(), b"1".to_vec())),
+            Act::LogIn => {}
             _ => headers.push(("Cookie".into(), format!("sid={sid}").into_bytes())),
         }
         if matches!(act, Act::News) {
@@ -382,6 +470,8 @@ async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
 struct Outcome {
     patch: Patch,
     fine: bool,
+    /// Whether another unpatched twin had to be heard.
+    heard: bool,
     /// Where uchron and the key disagree, in words.
     wrong: Vec<String>,
 }
@@ -389,29 +479,37 @@ struct Outcome {
 async fn history(seed: u64) -> Outcome {
     let mut dice = Dice::of(seed);
     let patch = PATCHES[dice.roll(PATCHES.len())];
-    let expected = patch == Patch::Renames && dice.roll(2) == 0;
+    let expected = patch == Patch::Repaints || patch == Patch::Renames && dice.roll(2) == 0;
     let acts = drawn(&mut dice);
-    let attack = acts.iter().position(|(_, a)| matches!(a, Act::Old(_, _, false))).unwrap();
+    let attack: Vec<usize> = (0..acts.len()).filter(|i| acts[*i].1.of_the_attack()).collect();
 
     // The key.
     let (was, without) = (played(&acts, Patch::Nothing, true, None), played(&acts, Patch::Nothing, false, None));
     let now = played(&acts, patch, true, Some(&was));
     let renamed = patch == Patch::Renames && !expected;
-    // Which answers of these two are wrong is a matter of luck, but some are.
-    let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles);
-    let wrong: BTreeSet<u64> =
-        (0..acts.len()).filter(|i| *i != attack && (renamed || now[*i] != without[*i])).map(|i| i as u64).collect();
-    let several = without.iter().zip(&acts).any(|((_, lines), (_, act))| matches!(act, Act::Front) && lines.len() > 1);
-    let spoilt = patch == Patch::Wavers || patch == Patch::Shuffles && several;
-    let fine = wrong.is_empty() && !spoilt && now[attack] != was[attack];
+    let wrong: BTreeSet<u64> = (0..acts.len())
+        .filter(|i| !attack.contains(i) && (renamed || now[*i] != without[*i]))
+        .map(|i| i as u64)
+        .collect();
+    // Which answers of these are wrong is a matter of luck, but some are.
+    let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Rolls | Patch::Jams | Patch::Stale);
+    let several = without.iter().zip(&acts).any(|((_, lines), (_, act))| matches!(act, Act::Front) && lines.len() > 2);
+    let crowded = acts.windows(2).any(|two| two[0].0 != two[1].0 && two.iter().all(|(_, act)| act.reads()));
+    let spoilt = match patch {
+        Patch::Wavers => true,
+        Patch::Shuffles => several,
+        Patch::Jams => crowded,
+        _ => !wrong.is_empty(),
+    };
+    let fine = !spoilt && attack.iter().all(|i| now[*i] != was[*i]);
 
     // And uchron.
     let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing).await;
-    let up = Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
-    let (journal, _) = Journal::open(&dir, "shop", &up.is(), &addr.to_string()).unwrap();
-    let gate = Gate::new(up, journal, 0, 1 << 20);
+    let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
+    let (journal, _) = Journal::open(&dir, "shop", &up().is(), &addr.to_string()).unwrap();
+    let gate = Gate::new(up(), journal, 0, 1 << 20);
     visited(&gate, &acts).await;
     let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
     tail.lock().await.poll().unwrap();
@@ -420,7 +518,7 @@ async fn history(seed: u64) -> Outcome {
         from: Start::Now,
         swap: false,
         accept: Rule::parse(if expected { "change:1.0=>1.1" } else { "none" }).unwrap(),
-        attack: Rule::attack(&attack.to_string()).unwrap(),
+        attack: Rule::attack("header:x-guest").unwrap(),
         accepting: String::new(),
         attacking: String::new(),
         command: String::new(),
@@ -428,38 +526,49 @@ async fn history(seed: u64) -> Outcome {
         at_once: 4,
         anew: false,
     };
-    let late = Arc::default();
-    let twin = async |n: u64, patch| {
+    let (late, shown) = (Arc::default(), Shown::from(0));
+    let twin = async |role, n: u64, patch| {
         let (addr, clock) = Shop::open(seed ^ n, patch).await;
-        Twin::new("twin", n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).sharing(&late)
+        Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
     };
-    let mut unpatched = Unpatched {
-        control: twin(0xb2, Patch::Nothing).await.strict(),
-        without: Some(twin(0xc3, Patch::Nothing).await.sparing(ask.spared())),
-        window: tail.lock().await.window.clone(),
-    };
-    let mut candidate = twin(0xd4, patch).await;
+    let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, false);
+    let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, false).sparing(ask.spared());
+    let window = tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
+    let mut candidate = twin("candidate", 0xd4, patch).await.sharing(&late, false).expecting(&ask.accept);
     tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
     unpatched.teach(&mut candidate);
-    unpatched.steady(&mut candidate).await;
+    unpatched.know_itself().await;
+    let sways = unpatched.swayed();
+    let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
+    assert!(agreed.is_empty(), "every visitor gave the shop its time");
+    unpatched.know(&ask, &mut candidate).await;
+    let doubt = unpatched.doubt(&ask, &mut candidate).await.unwrap();
+    if let Some(doubt) = &doubt {
+        let second = twin("second", 0xe5, Patch::Nothing).await;
+        let mut second = unpatched.listening(&ask, &candidate, doubt, second);
+        second.catch_up(&tail, doubt.until).await.unwrap();
+        unpatched.agree(&ask, &mut candidate, doubt, &second.heard());
+    }
     let judged = verdict(&ask, &unpatched, &candidate);
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, wrong: Vec::new() };
+    let mut out = Outcome { patch, fine, heard: doubt.is_some(), wrong: Vec::new() };
     if !unpatched.control.changed.is_empty() {
         out.wrong.push(format!("the witness differs: {}", unpatched.control.summary()["changes"]));
     }
-    if judged.against.is_empty() != fine {
+    // One that jams stands out only where two came at once, and that is a matter of luck as well.
+    if judged.against.is_empty() != fine && !(patch == Patch::Jams && fine) {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
-    if blamed != wrong && !lucky {
-        let extra: Vec<String> = blamed
-            .difference(&wrong)
-            .map(|no| format!("{no} {:?} {:?}", acts[*no as usize], candidate.changed.get(no).map(|c| &c.diffs)))
-            .collect();
-        let missed: Vec<String> =
-            wrong.difference(&blamed).map(|no| format!("{no} {:?}", acts[*no as usize])).collect();
+    let told = |no: &u64| format!("{no} {:?} {:?}", acts[*no as usize], candidate.changed.get(no).map(|c| &c.diffs));
+    // News that came too early are looked into only when they alone speak against the patch.
+    let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
+    let extra: Vec<String> = blamed.difference(&wrong).filter(|no| !moot(no)).map(told).collect();
+    let missed: Vec<String> = wrong.difference(&blamed).map(told).collect();
+    let by_luck = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Jams | Patch::Stale);
+    if !extra.is_empty() && !by_luck || !missed.is_empty() && !lucky {
         out.wrong.push(format!("blamed for nothing: {extra:?}; missed: {missed:?}"));
     }
     out
@@ -481,12 +590,14 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
             (seed, history(seed).await)
         })
     });
-    let (mut kinds, mut wrong) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new());
+    let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), 0);
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
+        heard += usize::from(o.heard);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
-    println!("{} histories in {:.0} s; patch: [refused, fine]: {kinds:?}", seeds.len(), began.elapsed().as_secs_f64());
+    let took = began.elapsed().as_secs_f64();
+    println!("{} histories in {took:.0} s, {heard} with a second witness; [refused, fine]: {kinds:?}", seeds.len());
     assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
 }

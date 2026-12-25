@@ -206,6 +206,7 @@ impl Journal {
 mod tests {
     use super::*;
     use crate::record::Fate;
+    use std::{thread::sleep, time::Duration};
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("uchron-journal-test-{}-{name}", std::process::id()));
@@ -240,7 +241,10 @@ mod tests {
         drop(journal); // it broke off: request 1 has no answer, and a line is half written
         let mut file = OpenOptions::new().append(true).open(dir.join("journal.jsonl")).unwrap();
         file.write_all(br#"{"k":"q","no":3,"t0"#).unwrap();
-        let (journal, mut tail) = Journal::open(&dir, "shop", "mch_1", "ip").unwrap();
+        // A program that another test starts holds every open file for a moment, and so the lock.
+        let again = || Journal::open(&dir, "shop", "mch_1", "ip");
+        let (journal, mut tail) =
+            (0..100).find_map(|_| again().map_err(|_| sleep(Duration::from_millis(10))).ok()).unwrap();
         assert_eq!((tail.next, tail.complete), (3, 3), "no number is given twice");
         whole(&journal, 3);
         tail.poll().unwrap();

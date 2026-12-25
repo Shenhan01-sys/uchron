@@ -1,6 +1,9 @@
 //! What an agent is not told. A value that went through the gate as somebody's password, key, cookie or token, and what
 //! looks like one in a file, becomes `«secret 3»` wherever it stands. The same value always has the same number, so an
 //! agent can still see that the key a scanner sends is the token of a settings file, without learning it.
+//!
+//! This keeps secrets out of prompts and logs. It holds nobody back who wants them: whoever may run commands on a copy
+//! of the machine can have them printed in a way that nothing here knows.
 
 use crate::{http1::Headers, record::Record};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -42,6 +45,61 @@ fn private(name: &str) -> bool {
     PARTS.iter().any(|part| name.contains(part)) || whole("key") || whole("pin") || whole("cvv") || whole("sid")
 }
 
+/// Fields whose value is somebody's own, although no word in it says so. In code such names are everyday ones.
+fn personal(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["cardnumber", "iban", "ssn"].iter().any(|n| name.contains(n)) || name.split(['_', '-']).any(|w| w == "card")
+}
+
+/// Whether a value of this name is a secret although it is as short as a word of everyday life. It is hidden where the
+/// name stands, and nowhere else.
+fn short_code(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.split(['_', '-']).any(|w| ["cvv", "cvv2", "cvc", "csc", "pin", "otp"].contains(&w))
+}
+
+/// The fields of a form that is sent in parts, by name.
+fn parts(kind: &str, body: &[u8]) -> Vec<(String, String)> {
+    let after = |text: &str, what: &str| {
+        let rest = text.split_once(what)?.1;
+        let value = rest.strip_prefix('"').unwrap_or(rest);
+        Some(value.split(['"', ';', '\r', '\n']).next().unwrap_or_default().to_string())
+    };
+    let Some(boundary) = after(kind, "boundary=").filter(|b| !b.is_empty()) else { return Vec::new() };
+    let body = String::from_utf8_lossy(body);
+    let field = |part: &str| {
+        let (head, value) = part.split_once("\r\n\r\n")?;
+        (!head.contains("filename=")).then_some(())?;
+        Some((after(head, " name=")?, value.strip_suffix("\r\n").unwrap_or(value).to_string()))
+    };
+    body.split(&format!("--{boundary}")).filter_map(field).collect()
+}
+
+/// Codes too short to be hidden everywhere, hidden behind their names.
+fn without_short_codes(text: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(at) = rest.find(word) {
+        let name = rest[at..].split(|c| !word(c)).next().unwrap_or_default();
+        let end = at + name.len();
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        if !short_code(name) {
+            continue;
+        }
+        let gap = rest.len() - rest.trim_start_matches(|c: char| "\"'=:>, \r\n".contains(c)).len();
+        let digits = rest[gap..].bytes().take_while(u8::is_ascii_digit).count();
+        if rest[..gap].contains(['=', ':', '"', '\n'])
+            && (3..9).contains(&digits)
+            && !rest[gap + digits..].starts_with(word)
+        {
+            out.push_str(&rest[..gap]);
+            out.push_str("«secret»");
+            rest = &rest[gap + digits..];
+        }
+    }
+    out + rest
+}
+
 fn unescaped(text: &str) -> String {
     let (mut out, bytes, mut i) = (Vec::with_capacity(text.len()), text.as_bytes(), 0);
     while i < bytes.len() {
@@ -76,7 +134,7 @@ impl Secrets {
 
     fn fields(&mut self, form: &str) {
         for (name, value) in form.split('&').filter_map(|f| f.split_once('=')) {
-            if private(&unescaped(name)) {
+            if private(&unescaped(name)) || personal(&unescaped(name)) {
                 self.add(value);
                 self.add(&unescaped(value));
             }
@@ -85,7 +143,7 @@ impl Secrets {
 
     fn json(&mut self, v: &Value, named: bool) {
         match v {
-            Value::Object(all) => all.iter().for_each(|(k, v)| self.json(v, named || private(k))),
+            Value::Object(all) => all.iter().for_each(|(k, v)| self.json(v, named || private(k) || personal(k))),
             Value::Array(all) => all.iter().for_each(|v| self.json(v, named)),
             Value::String(s) if named => self.add(s),
             Value::Number(n) if named => self.add(&n.to_string()),
@@ -126,9 +184,18 @@ impl Secrets {
         if let Some((_, query)) = r.request.target.split_once('?') {
             self.fields(query);
         }
+        let kind = r.request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+        let sent = if kind.starts_with("multipart/") { parts(&kind, &r.request.body) } else { Vec::new() };
+        for (name, value) in &sent {
+            if private(name) || personal(name) {
+                self.add(value);
+            }
+        }
         match serde_json::from_slice(&r.request.body) {
             Ok(v) => self.json(&v, false),
-            Err(_) => self.fields(&String::from_utf8_lossy(&r.request.body)),
+            Err(_) if sent.is_empty() => self.fields(&String::from_utf8_lossy(&r.request.body)),
+            Err(_) => {}
         }
         if let Ok(v) = serde_json::from_slice(&r.response.plain()) {
             self.json(&v, false);
@@ -190,7 +257,7 @@ impl Secrets {
     /// The text as an agent may read it.
     pub fn clean(&mut self, text: &str) -> String {
         self.spot(text);
-        let mut out = text.to_string();
+        let mut out = without_short_codes(text);
         for value in &self.longest {
             if out.contains(value.as_str()) {
                 out = out.replace(value.as_str(), &format!("«secret {}»", self.numbers[value]));
@@ -258,6 +325,25 @@ mod tests {
             assert!(!told.contains(secret), "{secret} in {told}");
         }
         assert!(told.starts_with("ana ") && told.ends_with(" and the board"), "{told}");
+    }
+
+    #[test]
+    fn a_form_sent_in_parts_and_the_code_on_the_back_of_a_card_are_hidden_too() {
+        let mut s = Secrets::default();
+        let kind = [("Content-Type", "multipart/form-data; boundary=\"b0und\"")];
+        let field = |name: &str, value: &str| {
+            format!("--b0und\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+        };
+        let body = [field("title", "a crate"), field("new_password", "two words"), field("cvv", "123")].concat();
+        s.learn(&record("/pay", &kind, &format!("{body}--b0und--\r\n"), ""));
+        s.learn(&record("/pay", &[], "card=4111111111111111&card_cvv=987&amount=123", ""));
+        let told =
+            s.clean(&format!("{body} two words, card=4111111111111111&card_cvv=987&amount=123 {{\"pin\": 4321}}"));
+        for secret in ["two words", "\r\n123", "4111", "987", "4321"] {
+            assert!(!told.contains(secret), "{secret} in {told}");
+        }
+        assert!(told.contains("a crate") && told.contains("amount=123"), "{told}");
+        assert_eq!(s.clean("function pin(a) { return 123; }"), "function pin(a) { return 123; }");
     }
 
     #[test]

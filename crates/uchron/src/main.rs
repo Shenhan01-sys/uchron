@@ -50,7 +50,7 @@ usage:
                          [--with FILE]... [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--tries 5] [--looks 20] [--json]
-  uchron undo <machine>
+  uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
   uchron hold <machine> --for MS
@@ -71,13 +71,15 @@ patch runs COMMAND inside a twin born from the point, then replays every request
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
 exactly as the machine did, and every answer the patch changed is one --accept names. The machine it replaced keeps
-running until undo puts it back or keep clears it away. --at-once is how many reads are replayed at once. A point from
+running until undo puts it back or keep clears it away. undo passes on to it every request it missed, and stops at a
+write it does not take; with --anyway it passes over those, and keeps the patched machine, which holds them. --at-once is how many reads are replayed at once. A point from
 before an earlier swap holds none of the patches that went in since: --swap refuses it, unless --anew says that
 COMMAND puts in all of them.
 
 --attack names the requests of a break-in, which uchron requests helps to find. A third twin, unpatched, then lives
 through the same history without them, and the patched one, which gets them, must answer as that one does: the hole is
-closed, nothing the attack did still shows, and the patch broke nothing. What follows from the attack never having
+closed, nothing the attack did still shows, and the patch broke nothing. Every request --attack names must be answered
+otherwise than it was, so leave out those that did no harm. What follows from the attack never having
 happened then needs no --accept.
 
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
@@ -87,10 +89,12 @@ with the command by which a person puts it in.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, blanks, changes of nothing but blanks, and number:UNIT, such as
-number:KiB for sizes that come out a little different on every machine, patched or not.
+number:KiB for sizes, if those come out a little different on every machine, patched or not.
 
 patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it, as mend does when a patch
 passed; with 3 when uchron refused it; and with 1 when something went wrong.
+
+Every twin gets a network to itself, called as --twins-net says and the twin behind it.
 
 The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY.";
 
@@ -101,7 +105,7 @@ const REFUSED: i32 = 3;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 3] = ["swap", "json", "anew"];
+const SWITCHES: [&str; 4] = ["swap", "json", "anew", "anyway"];
 
 struct Args {
     words: Vec<String>,
@@ -197,7 +201,7 @@ async fn watch(raw: &[String]) -> Res<()> {
         daily: points::span(a.flag("keep-daily").unwrap_or("14d"))?,
     };
     // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
-    let virt = virt::Virt::connect().await;
+    let virt = virt::Virt::connect(&twins_net).await;
     let (dir, given) = (a.data(&machine), a.flag("address").is_some());
     let serving = serving::Serving::at(&dir);
     let mut last = if given { None } else { serving.last()? };
@@ -265,9 +269,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     }
     let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body));
     let flow = match (virt, &found) {
-        (Ok(v), Ok(_)) => {
-            Some(Arc::new(flow::Flow::new(machine.clone(), gate.clone(), v, tail, twins_net.clone(), &dir, kept)))
-        }
+        (Ok(v), Ok(_)) => Some(Arc::new(flow::Flow::new(machine.clone(), gate.clone(), v, tail, &dir, kept))),
         (_, Err(e)) => {
             eprintln!("uchron: {e}; this gate can hold and tell its status, but cannot patch");
             None
@@ -280,13 +282,13 @@ async fn watch(raw: &[String]) -> Res<()> {
         "uchron {}: watching {name} at {addr}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
         env!("CARGO_PKG_VERSION"),
         gate.journal_path().display(),
-        if flow.is_some() { format!(", twins on {twins_net}") } else { String::new() }
+        if flow.is_some() { format!(", each twin on a network of its own, {twins_net}-…") } else { String::new() }
     );
     if let Some(flow) = flow {
         tokio::spawn(async move { flow.keep_points(plan).await });
     }
     tokio::select! {
-        served = gate.clone().serve(listener) => served?,
+        () = gate.clone().serve(listener) => {}
         () = stop_signal() => {
             // A machine that is gone answers nobody, and must not keep the gate from stopping: the journal can do
             // without those answers.
@@ -326,7 +328,8 @@ async fn talk(dir: &Path, command: &str) -> Res<()> {
 
 async fn simple(command: &str, raw: &[String]) -> Res<()> {
     let a = Args::parse(raw)?;
-    talk(&a.data(a.word(0, "machine")?), command).await
+    let anyway = if command == "undo" && a.flag("anyway").is_some() { " anyway" } else { "" };
+    talk(&a.data(a.word(0, "machine")?), &format!("{command}{anyway}")).await
 }
 
 /// The newest report, for a person to read: as text, as a page of its own with --html, or as it is with --json.

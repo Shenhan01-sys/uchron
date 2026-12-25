@@ -1,6 +1,6 @@
 //! The rules an operator writes: which changes the patch is expected to make, and which requests were the attack.
 
-use crate::{Res, compare::Diff, twin::Change};
+use crate::{Res, compare::Diff};
 
 #[derive(Clone)]
 pub enum Rule {
@@ -49,7 +49,7 @@ impl Rule {
     pub fn attack(list: &str) -> Res<Vec<(String, Rule)>> {
         let words = list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none").map(String::from);
         let rules: Vec<(String, Rule)> = words.zip(Rule::parse(list)?).collect();
-        match rules.iter().find(|(_, r)| matches!(r, Rule::All | Rule::Change(..) | Rule::Number(_) | Rule::Blanks)) {
+        match rules.iter().find(|(_, r)| matches!(r, Rule::All) || r.about_content()) {
             Some((word, _)) => Err(format!("--attack names requests, and {word} does not").into()),
             None => Ok(rules),
         }
@@ -66,6 +66,11 @@ impl Rule {
         }
     }
 
+    /// Whether it is about what a page tells, whichever page that is.
+    pub fn about_content(&self) -> bool {
+        matches!(self, Rule::Change(..) | Rule::Number(_) | Rule::Blanks)
+    }
+
     /// Whose numbers may be any, if this rule is about that.
     pub fn unit(&self) -> Option<String> {
         match self {
@@ -74,12 +79,12 @@ impl Rule {
         }
     }
 
-    pub fn covers(&self, no: u64, c: &Change, d: &Diff) -> bool {
+    pub fn covers(&self, no: u64, target: &str, marks: &[String], d: &Diff) -> bool {
         match self {
             Rule::Change(was, now) => d.was == *was && d.now == *now,
             Rule::Number(unit) => d.unit.as_ref() == Some(unit),
             Rule::Blanks => blank(d),
-            _ => self.names(no, &c.target, &c.marks),
+            _ => self.names(no, target, marks),
         }
     }
 }
@@ -100,7 +105,9 @@ mod tests {
         let door = change("/assets/door.php", &["host", "x-guest"], (200, 404), &[("a", "b")]);
         let covers = |rules: &str| {
             let rules = Rule::parse(rules).unwrap();
-            [(4, &shell), (5, &door)].iter().all(|(no, c)| rules.iter().any(|r| r.covers(*no, c, &c.diffs[0])))
+            [(4, &shell), (5, &door)]
+                .iter()
+                .all(|(no, c)| rules.iter().any(|r| r.covers(*no, &c.target, &c.marks, &c.diffs[0])))
         };
         assert!(!covers("none") && !covers(""));
         assert!(covers("header:X-Guest") && !covers("header:cookie"));
@@ -126,7 +133,7 @@ mod tests {
         let left: Vec<&str> = page
             .diffs
             .iter()
-            .filter(|d| !rules.iter().any(|r| r.covers(1, &page, d)))
+            .filter(|d| !rules.iter().any(|r| r.covers(1, &page.target, &page.marks, d)))
             .map(|d| d.now.as_str())
             .collect();
         assert_eq!(left, ["4 open"]);

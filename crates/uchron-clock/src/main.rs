@@ -33,6 +33,10 @@ fn set(secs: f64) -> io::Result<()> {
 }
 
 fn serve(s: TcpStream, held: Arc<Mutex<Option<f64>>>) -> io::Result<()> {
+    // The gate asks from outside. Something inside the machine, such as an intruder's shell, has no business here.
+    if s.peer_addr()?.ip() == s.local_addr()?.ip() {
+        return Ok(());
+    }
     s.set_nodelay(true)?;
     let mut out = s.try_clone()?;
     for line in BufReader::new(s).lines() {

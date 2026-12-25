@@ -90,6 +90,11 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
+    /// How long the body will be. Not known of one that comes in chunks.
+    pub fn length(&self) -> Option<usize> {
+        if chunked(&self.headers) { None } else { Some(content_length(&self.headers).ok().flatten().unwrap_or(0)) }
+    }
+
     /// Whether the visitor waits for a 100 Continue before it sends the body it announced.
     pub fn expects_continue(&self) -> bool {
         let body = chunked(&self.headers) || content_length(&self.headers).ok().flatten().unwrap_or(0) > 0;
@@ -134,12 +139,6 @@ impl Request {
         if gzip {
             self.headers.push(("Accept-Encoding".into(), b"gzip".to_vec()));
         }
-    }
-
-    /// Whether this asks for a stream of events, which lasts for as long as somebody looks at the page.
-    pub fn streams(&self) -> bool {
-        self.method == "GET"
-            && named(&self.headers, "accept").flat_map(tokens).any(|t| t.starts_with("text/event-stream"))
     }
 
     /// The headers the server behind the gate gets, as the journal keeps them: all but those of the connection.
@@ -199,6 +198,23 @@ impl Response {
             true if out.len() <= LARGEST => Cow::Owned(out),
             _ => Cow::Borrowed(&self.body),
         }
+    }
+
+    /// Whether this is a stream of events, which lasts for as long as somebody looks at the page. The answer tells, not
+    /// what the visitor asked for: nobody can keep a request out of the journal by asking for a stream.
+    pub fn streams(&self) -> bool {
+        named(&self.headers, "content-type").flat_map(tokens).any(|t| t.starts_with("text/event-stream"))
+    }
+
+    /// The head of a stream as the visitor gets it. What follows it is passed on as it comes, so its framing stays.
+    pub fn encode_stream(&self) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason).into_bytes();
+        let kept = |k: &str| {
+            k.eq_ignore_ascii_case("transfer-encoding") || !HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(k))
+        };
+        self.headers.iter().filter(|(k, _)| kept(k)).for_each(|(k, v)| line(&mut out, k, v));
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+        out
     }
 
     fn bodiless(&self, head: bool) -> bool {
@@ -323,7 +339,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 while !self.line(MAX_HEAD).await?.is_empty() {} // trailers end at an empty line
                 return Ok(body);
             }
-            if body.len() + n > max {
+            if n > max - body.len() {
                 return Err(bad("body too large"));
             }
             body.extend_from_slice(&self.exact(n).await?);
@@ -373,7 +389,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Ok(Request { method, target, version, headers, body, framed })
     }
 
-    /// The server's final answer; interim 1xx answers are skipped.
+    /// What came early for the next message, and the connection.
+    pub fn into_parts(self) -> (Vec<u8>, R) {
+        (self.pending().to_vec(), self.inner)
+    }
+
+    /// The server's final answer; interim 1xx answers are skipped. Of a stream of events only the head is read.
     pub async fn response(&mut self, head: bool, max: usize) -> io::Result<Response> {
         loop {
             let ResponseHead { status, reason, headers } =
@@ -385,7 +406,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 continue;
             }
             let mut res = Response { status, reason, headers, body: Vec::new() };
-            if !res.bodiless(head) {
+            if !res.bodiless(head) && !res.streams() {
                 res.body = if chunked(&res.headers) {
                     self.chunks(max).await?
                 } else if let Some(n) = content_length(&res.headers)? {
@@ -484,6 +505,14 @@ mod tests {
         .await;
         assert_eq!(req.body, b"abcde");
         assert!(req.encode().ends_with(b"Content-Length: 5\r\nConnection: close\r\n\r\nabcde"));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_says_it_is_as_long_as_memory_is_refused() {
+        let raw = format!("PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\nb", usize::MAX);
+        let mut r = Reader::new(raw.as_bytes());
+        let head = r.request_head().await.unwrap().unwrap();
+        assert!(head.length().is_none() && r.request_body(head, 1 << 20).await.is_err());
     }
 
     #[tokio::test]

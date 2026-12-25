@@ -10,13 +10,17 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream},
     net::TcpStream,
     sync::Mutex,
     time::timeout,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
+/// The year 2200. No clock that can be believed tells a later time.
+const LAST: f64 = 7_258_118_400.0;
+/// No answer is longer.
+const LINE: u64 = 200;
 
 /// A few open lines to the helper, used in turn, so that requests side by side do not queue for the time.
 pub struct Clock {
@@ -33,10 +37,8 @@ impl Clock {
     /// Seconds since the epoch, by the machine's wall clock.
     pub async fn read(&self) -> io::Result<f64> {
         let answer = self.ask("B 0").await?;
-        answer
-            .trim()
-            .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}")))
+        let secs = answer.trim().parse().ok().filter(|secs: &f64| (0.0..LAST).contains(secs));
+        secs.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}")))
     }
 
     pub fn port(&self) -> u16 {
@@ -80,8 +82,9 @@ async fn exchange(s: &mut BufStream<TcpStream>, line: &str) -> io::Result<String
     s.write_all(line.as_bytes()).await?;
     s.write_all(b"\n").await?;
     s.flush().await?;
+    // Whoever broke into the machine may answer in the helper's place, and go on for ever.
     let mut answer = String::new();
-    if s.read_line(&mut answer).await? == 0 {
+    if s.take(LINE).read_line(&mut answer).await? == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(answer)

@@ -4,13 +4,13 @@
 //!
 //! Everything it tells has been through [`Secrets`].
 
-use super::{BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, broken, refused, say};
+use super::{AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, broken, refused, say};
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::sync::OwnedMutexGuard;
@@ -32,7 +32,7 @@ pub struct Exam {
     until: u64,
     unpatched: Unpatched,
     workbench: Twin,
-    secrets: Secrets,
+    secrets: std::sync::Mutex<Secrets>,
     /// The first run of the exam: every one since is its own, for nothing else can run.
     first: u64,
     _one: OwnedMutexGuard<()>,
@@ -50,10 +50,12 @@ fn told(text: &str) -> String {
     format!("{first}\n[… {} characters left out …]\n{last}", all - head - tail)
 }
 
-/// The part of a body around what somebody is to look at, or its beginning.
-fn shown(body: &[u8], near: Option<&str>) -> String {
-    let text = String::from_utf8_lossy(body);
-    let at = near.filter(|n| n.trim().len() >= 3).and_then(|n| text.find(n)).unwrap_or(0);
+/// The part of a body around what somebody is to look at, or its beginning. Secrets go first: of one that is cut in two
+/// nobody would see that it is one.
+fn shown(body: &[u8], near: Option<&str>, secrets: &mut Secrets) -> String {
+    let text = secrets.clean(&String::from_utf8_lossy(body));
+    let near = near.map(|n| secrets.clean(n));
+    let at = near.as_deref().filter(|n| n.trim().len() >= 3).and_then(|n| text.find(n)).unwrap_or(0);
     let before = text[..at].chars().count();
     let from = if before + SHOWN / 2 < SHOWN { 0 } else { before - SHOWN / 2 };
     let part: String = text.chars().skip(from).take(SHOWN).collect();
@@ -63,12 +65,12 @@ fn shown(body: &[u8], near: Option<&str>) -> String {
 }
 
 /// A request and its answer, as the machine got and gave them.
-fn exhibit(r: &Record, near: Option<&str>) -> Value {
+fn exhibit(r: &Record, near: Option<&str>, secrets: &mut Secrets) -> Value {
     let headers: Vec<String> =
         r.request.headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect();
     json!({"no": r.no, "request": format!("{} {}", r.request.method, r.request.target), "headers": headers,
-           "body": shown(&r.request.body, None), "status": r.response.status,
-           "answer": shown(&r.response.plain(), near)})
+           "body": shown(&r.request.body, None, secrets), "status": r.response.status,
+           "answer": shown(&r.response.plain(), near, secrets)})
 }
 
 /// The right to hold an exam: no other flow runs, and the exam's runs begin with this one.
@@ -78,40 +80,50 @@ pub struct Turn {
 }
 
 impl Flow {
-    pub fn turn_for(&self, ask: &PatchAsk) -> Res<Turn> {
+    pub async fn turn_for(&self, ask: &PatchAsk) -> Res<Turn> {
         if ask.attack.is_empty() {
             return Err("an exam needs --attack: with no attack to fend off, an empty patch is as good as any".into());
         }
         let one = self.one.clone().try_lock_owned().map_err(|_| BUSY)?;
+        self.count_on().await?;
         Ok(Turn { one, run: self.next_run() })
     }
 
     /// Opens an exam: the unpatched twins and the workbench are born, and the unpatched ones live through the journal.
     /// It clears nothing away when it fails: that is for [`Flow::clear`].
-    pub async fn sit(self: &Arc<Self>, ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
-        let Turn { one, run } = turn;
-        let (birth, mut twins) = {
-            let _points = self.points.lock().await;
-            let birth = self.prepare(&ask, to).await?;
-            *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
-            say(to, format!("three twins are born from {} on {}, with no way out", birth.point, self.twins_net));
-            let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
-            (birth, twins.into_iter())
-        };
-        let (Some(control), Some(without), Some(workbench)) = (twins.next(), twins.next(), twins.next()) else {
-            return Err("a twin was not born".into());
-        };
-        let unpatched = Unpatched {
-            control: control.strict(),
-            without: Some(without.sparing(ask.spared())),
-            window: self.tail.lock().await.window.clone(),
-        };
-        let until = self.complete().await?;
-        let secrets = Secrets::default();
-        let mut exam =
-            Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first: run, _one: one };
-        let brief = exam.begin(to).await?;
-        Ok((exam, brief))
+    pub async fn sit(self: &Arc<Self>, mut ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
+        let Turn { mut one, run: first } = turn;
+        let (mut run, mut slowly) = (first, false);
+        loop {
+            let (birth, mut twins) = {
+                let _points = self.points.lock().await;
+                let birth = self.prepare(&ask, slowly, to).await?;
+                *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
+                say(to, format!("three twins are born from {}, each shut in by itself", birth.point));
+                let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
+                (birth, twins.into_iter())
+            };
+            let (Some(control), Some(without), Some(workbench)) = (twins.next(), twins.next(), twins.next()) else {
+                return Err("a twin was not born".into());
+            };
+            let window = self.tail.lock().await.window.clone();
+            let unpatched = Unpatched::new(control, Some(without.sparing(ask.spared())), window);
+            let until = self.complete().await?;
+            let secrets = Default::default();
+            let mut exam =
+                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
+            match exam.begin(to).await {
+                Ok(brief) => return Ok((exam, brief)),
+                Err(e) if !slowly && self.late.load(Relaxed) && e.to_string().starts_with(UNTRUSTED) => {
+                    say(to, AGAIN_SLOWLY.to_string());
+                    let without = exam.unpatched.without.as_ref().map(|w| &w.id);
+                    let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
+                    join_all(gone.map(|id| self.remove(id))).await;
+                    (ask, one, run, slowly) = (exam.ask, exam._one, self.next_run(), true);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -154,17 +166,17 @@ impl Exam {
                        "parts": parts})
             })
             .collect();
+        // What came before the point as well: the copy holds it.
+        for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
+            self.secrets().learn(&r?);
+        }
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
             "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
             "affected": without.changed.len(),
         });
-        // What came before the point as well: the copy holds it.
-        for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
-            self.secrets.learn(&r?);
-        }
         for part in ["attack", "effects"] {
-            self.secrets.clean_all(&mut brief[part]);
+            self.secrets().clean_all(&mut brief[part]);
         }
         Ok(brief)
     }
@@ -172,7 +184,11 @@ impl Exam {
     async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
         let tail = self.flow.tail.lock().await;
         let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
-        records.map(|r| exhibit(&r, near)).collect()
+        records.map(|r| exhibit(&r, near, &mut self.secrets())).collect()
+    }
+
+    fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.
@@ -183,7 +199,7 @@ impl Exam {
             Ok(Err(e)) => (Value::Null, format!("it could not be run: {e}")),
             Err(_) => (Value::Null, format!("it did not end within {} seconds", LOOK.as_secs())),
         };
-        json!({"exit": exit, "said": self.secrets.clean(&told(&said))})
+        json!({"exit": exit, "said": told(&self.secrets().clean(&said))})
     }
 
     /// Runs each patch in a new twin of its own, all side by side, and holds them against the unpatched ones. The
@@ -198,7 +214,7 @@ impl Exam {
             // Uchron's own names stay as they are: the point is a code too, and the command that puts the patch in must
             // name it. The report is for the operator.
             for part in ["against", "why", "patch", "examples"] {
-                self.secrets.clean_all(&mut answer[part]);
+                self.secrets().clean_all(&mut answer[part]);
             }
         }
         Ok(answers)
@@ -225,7 +241,7 @@ impl Exam {
             flow.weigh(ask, birth, &self.unpatched, &mut candidate, patch, to).await
         }
         .await;
-        flow.virt.remove(&candidate.id).await;
+        flow.remove(&candidate.id).await;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
         let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
@@ -267,6 +283,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_shown_around_what_changed_in_it() {
+        let shown = |body: &[u8], near| shown(body, near, &mut Secrets::default());
         assert_eq!(shown(b"short", Some("ort")), "short");
         let page = format!("{}<b>crate, seen 7</b>{}", "ä".repeat(4_000), "z".repeat(4_000));
         let around = shown(page.as_bytes(), Some("crate, seen 7"));
@@ -274,5 +291,12 @@ mod tests {
         for near in [None, Some("7"), Some("not in it")] {
             assert!(shown(page.as_bytes(), near).starts_with("ää"), "the beginning, when nothing tells where to look");
         }
+    }
+
+    #[test]
+    fn a_secret_that_would_be_cut_in_two_is_told_neither_half() {
+        let page = format!("{} password=correcthorse {}", "z".repeat(SHOWN - 20), "z".repeat(4_000));
+        let told = shown(page.as_bytes(), None, &mut Secrets::default());
+        assert!(told.contains("password=«secr") && !told.contains("corr"), "{told}");
     }
 }

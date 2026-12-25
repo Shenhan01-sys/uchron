@@ -51,6 +51,11 @@ impl Names {
         }
     }
 
+    /// Whether the original's name was known from the start.
+    pub fn knew(&self, x: &[u8]) -> bool {
+        self.since.get(x) == Some(&BEFORE)
+    }
+
     /// In the answer to request `no` the original told `x` where this twin told `y`. Gives what the original calls that,
     /// when the two are not the same thing. A twin that is asked the same again may give the same thing a new name; one
     /// that stood in two of the original's answers it has to keep.
