@@ -365,7 +365,7 @@ async fn pass_by(head: &Response, mut stream: Stream, wr: &mut OwnedWriteHalf) -
 }
 
 /// How many files this process may have open, after asking for as many as the system lets it.
-fn open_files() -> usize {
+pub fn open_files() -> usize {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let now = getrlimit(Resource::Nofile);
     let _ = setrlimit(Resource::Nofile, Rlimit { current: now.maximum, maximum: now.maximum });

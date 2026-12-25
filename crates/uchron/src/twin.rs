@@ -1023,7 +1023,7 @@ impl Twin {
             }
             self.wavering.extend(wavered.iter().map(pair));
             let change = self.change(rec, first.1.clone(), first.2.clone());
-            self.wavered.insert(rec.no, (change, steps));
+            self.wavered.insert(rec.no, (change, steps.clone()));
         }
         if self.settled(rec, &best) || self.in_vain >= TIRED {
             return Ok(best.told);
@@ -1050,6 +1050,14 @@ impl Twin {
             }
         }
         // It had its time. What still differs from one answer to the next now is made anew for each.
+        let mut often: HashMap<Habit, usize> = HashMap::new();
+        for step in steps {
+            Unrest::of(step)
+                .changed
+                .into_iter()
+                .filter_map(|d| d.habit)
+                .for_each(|h| *often.entry(h).or_default() += 1);
+        }
         self.try_again(rec, window, &mut best).await;
         for _ in 1..IN_A_ROW {
             if best.told.out.diffs.is_empty() {
@@ -1057,7 +1065,9 @@ impl Twin {
             }
             let own = self.try_again(rec, window, &mut best).await;
             let mut own = Unrest::of(own.diffs).changed;
-            if own.iter().all(|d| d.habit.is_some()) {
+            own.iter().filter_map(|d| d.habit.clone()).for_each(|h| *often.entry(h).or_default() += 1);
+            // One that changed only once was the last of the work it still had to do.
+            if own.iter().all(|d| d.habit.as_ref().is_some_and(|h| often[h] > 1)) {
                 own.retain(|d| !self.makes_anew(Some(&page), d));
                 if !own.is_empty() {
                     // The patched twin has to show that an unpatched one does the same. It goes on doing so.

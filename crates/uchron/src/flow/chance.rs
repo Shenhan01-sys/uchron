@@ -34,10 +34,10 @@ const LEADS: &str = "leads to ";
 /// How long a patched shop takes to start again, behind a web server that is there already.
 const STARTS: Duration = Duration::from_millis(150);
 /// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
-const LATE: Duration = Duration::from_millis(25);
-const THINKS: Duration = Duration::from_millis(70);
+const LATE: Duration = Duration::from_millis(40);
+const THINKS: Duration = Duration::from_millis(110);
 /// How long one of the patches takes to count a new thing.
-const LAG: Duration = Duration::from_millis(100);
+const LAG: Duration = Duration::from_millis(120);
 
 struct Dice(u64);
 
@@ -642,6 +642,7 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         None => (1..=given("UCHRON_HISTORIES").unwrap_or(24)).collect(),
     };
     let began = Instant::now();
+    assert!(gate::open_files() > 4096, "every history takes a hundred");
     // Each is six servers and the people at them, and a processor that has too many of them is late everywhere.
     let room = std::thread::available_parallelism().map_or(4, usize::from) * 8;
     let room = Arc::new(tokio::sync::Semaphore::new(room));

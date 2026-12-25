@@ -647,8 +647,8 @@ mod tests {
             (1, 0, Some(&b"laravel_session="[..]))
         );
         for (x, y) in [
-            ("%2BJpdiI6IkFhZz09IiwidmFsdWUi%3D", "eyJpdiI6Ikaa9Zz09IiwidFFsdWUi%3D"),
-            ("/BI0VniavN7+BI0VnZZ=", "+q83vEjRWeJCrzeASNF="),
+            ("%2BJpdiI6IkFhZz09IiwidmFsdWUi%3D", "eyJpdiI6Ikaa9Zz09IiwidFFsdW%3D"),
+            ("/BI0VniavN7+BI0VniaZZxQ=", "+q83vEjRWeJCrzeASNFzQxA="),
         ] {
             assert_eq!(told(x, y).codes.len(), 1, "{x} {y}");
         }

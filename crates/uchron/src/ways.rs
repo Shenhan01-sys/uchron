@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 /// How often one twin's own answers must differ in a value before that is not taken for work it had to finish.
 pub const OFTEN: usize = 3;
+/// Among more differences than that, nobody looks for the one that changed.
+const MANY: usize = 200;
 
 pub type Pair = (String, String);
 
@@ -31,27 +33,56 @@ fn words(d: &Diff) -> impl Iterator<Item = &[u8]> {
     [&d.was, &d.now].into_iter().flat_map(|part| compare::words(part.as_bytes()))
 }
 
+fn words_of(diffs: &[Diff]) -> HashSet<Vec<u8>> {
+    diffs.iter().flat_map(words).filter(|w| !blank(w)).map(<[u8]>::to_vec).collect()
+}
+
 fn blank(word: &[u8]) -> bool {
     word.iter().all(u8::is_ascii_whitespace)
 }
 
-/// Whether nothing of this was gained or lost, going by the words that were.
-fn only_moved(d: &Diff, count: &HashSet<Vec<u8>>) -> bool {
-    words(d).any(|w| !blank(w)) && !words(d).any(|w| count.contains(w))
-}
+/// How many words each of these pages has that the other lacks.
+type Balance<'a> = HashMap<&'a [u8], i64>;
 
-/// How many more of each word one page has than the other.
-fn balance(diffs: &[Diff]) -> HashMap<&[u8], i64> {
-    let mut count: HashMap<&[u8], i64> = HashMap::new();
-    for d in diffs {
-        for (part, n) in [(&d.was, 1), (&d.now, -1)] {
-            for word in compare::words(part.as_bytes()) {
-                *count.entry(word).or_default() += n;
-            }
+fn weigh<'a>(balance: &mut Balance<'a>, d: &'a Diff, times: i64) {
+    for (part, n) in [(&d.was, times), (&d.now, -times)] {
+        for word in compare::words(part.as_bytes()).into_iter().filter(|w| !blank(w)) {
+            *balance.entry(word).or_default() += n;
         }
     }
-    count.retain(|word, n| *n != 0 && !blank(word));
-    count
+}
+
+/// How far apart two pages would be, in words, if this were the same in both.
+fn without(balance: &Balance, d: &Diff) -> i64 {
+    let mut own = Balance::new();
+    weigh(&mut own, d, 1);
+    own.iter().map(|(w, n)| balance.get(w).map_or(n.abs(), |all| (all - n).abs() - all.abs())).sum()
+}
+
+/// Tells the parts that changed from those that only changed places. A part changed when the pages have the same words
+/// but for it: with it gone, fewer are gained or lost.
+fn apart(diffs: Vec<Diff>) -> (Vec<Diff>, Vec<Diff>) {
+    let mut balance = Balance::new();
+    diffs.iter().for_each(|d| weigh(&mut balance, d, 1));
+    let mut changed: HashSet<usize> = (0..diffs.len()).filter(|i| words(&diffs[*i]).all(blank)).collect();
+    let several = diffs.len() <= MANY;
+    while balance.values().any(|n| *n != 0) {
+        let rest = (0..diffs.len()).filter(|i| !changed.contains(i));
+        let gain = rest.map(|i| (without(&balance, &diffs[i]), i)).min().filter(|(gain, _)| *gain < 0 && several);
+        let Some((_, i)) = gain else {
+            // Nothing alone explains it, so whatever has a word that is gained or lost counts as changed.
+            let odd = |d: &Diff| words(d).any(|w| balance.get(w).is_some_and(|n| *n != 0));
+            changed.extend((0..diffs.len()).filter(|i| odd(&diffs[*i])));
+            break;
+        };
+        weigh(&mut balance, &diffs[i], -1);
+        changed.insert(i);
+    }
+    let (mut parts, mut moved) = (Vec::new(), Vec::new());
+    for (i, d) in diffs.iter().enumerate() {
+        if changed.contains(&i) { parts.push(d.clone()) } else { moved.push(d.clone()) }
+    }
+    (parts, moved)
 }
 
 /// Everything two answers differ in, the codes too.
@@ -69,30 +100,19 @@ pub struct Unrest {
 impl Unrest {
     /// Between two whole pages.
     pub fn of(diffs: Vec<Diff>) -> Self {
-        let mut out = Unrest::default();
-        let count: HashSet<Vec<u8>> = balance(&diffs).into_keys().map(<[u8]>::to_vec).collect();
-        for d in diffs {
-            if only_moved(&d, &count) {
-                out.moved.extend(words(&d).filter(|w| !blank(w)).map(<[u8]>::to_vec));
-            } else {
-                out.changed.push(d);
-            }
-        }
-        out
+        let (changed, places) = apart(diffs);
+        Unrest { changed, moved: words_of(&places) }
     }
 
     /// What the first of two answers to one question told otherwise than the original, and the later one does not.
     fn gone(first: &[Diff], later: &[Diff]) -> Self {
-        let (one, two) = (balance(first), balance(later));
-        let mut out = Unrest::default();
-        for d in first.iter().filter(|d| !later.contains(d)) {
-            if words(d).any(|w| !blank(w)) && words(d).all(|w| one.get(w) == two.get(w)) {
-                out.moved.extend(words(d).filter(|w| !blank(w)).map(<[u8]>::to_vec));
-            } else {
-                out.changed.push(d.clone());
-            }
-        }
-        out
+        // From the later answer to the first: what only the later one tells otherwise goes the other way round.
+        let back = |d: &Diff| Diff { was: d.now.clone(), now: d.was.clone(), ..d.clone() };
+        let only_first: Vec<Diff> = first.iter().filter(|d| !later.contains(d)).cloned().collect();
+        let only_later = later.iter().filter(|d| !first.contains(d)).map(back);
+        let mut unrest = Unrest::of(only_first.iter().cloned().chain(only_later).collect());
+        unrest.changed.retain(|d| only_first.contains(d));
+        unrest
     }
 
     /// Within the answers one twin gave to one question, from each to the next. What changed once and for good was work
@@ -192,9 +212,11 @@ impl Sway {
 
 /// The differences between two whole pages without those words that only changed places and are known to do so.
 pub fn but_for_order(diffs: Vec<Diff>, known: impl Fn(&[u8]) -> bool) -> Vec<Diff> {
-    let count: HashSet<Vec<u8>> = balance(&diffs).into_keys().map(<[u8]>::to_vec).collect();
-    let its_way = |d: &Diff| only_moved(d, &count) && words(d).all(|w| blank(w) || known(w));
-    diffs.into_iter().filter(|d| !its_way(d)).collect()
+    let (mut changed, places) = apart(diffs);
+    if !words_of(&places).iter().all(|w| known(w)) {
+        changed.extend(places);
+    }
+    changed
 }
 
 /// The same for each kind of page.
@@ -266,6 +288,15 @@ mod tests {
             2,
             "another kind of page"
         );
+    }
+
+    #[test]
+    fn what_changed_is_found_although_its_word_changes_places_elsewhere() {
+        let page =
+            |icons: [&str; 2], new: u8| format!("<p><i>{} </i><i>{} </i></p><p>{new} new</p>", icons[0], icons[1]);
+        let unrest = Unrest::of(between(&page(["star 3", "box 12"], 2), &page(["box 12", "star 3"], 3)).diffs);
+        assert_eq!(unrest.changed.iter().map(|d| (&*d.was, &*d.now)).collect::<Vec<_>>(), [("2", "3")]);
+        assert_eq!(unrest.moved.len(), 4);
     }
 
     #[test]
