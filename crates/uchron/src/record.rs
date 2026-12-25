@@ -11,13 +11,14 @@ use crate::{
     names::Tokens,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
+use rustix::fs::FallocateFlags;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
-    os::unix::fs::FileExt,
-    path::Path,
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::{Path, PathBuf},
 };
 
 /// What is known of how the server answered a request.
@@ -43,7 +44,7 @@ pub struct Record {
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Point {
     pub id: String,
     pub next: u64,
@@ -53,6 +54,24 @@ pub struct Point {
     pub own: bool,
     /// The machine it was taken of.
     pub of: Option<String>,
+    /// Where its line stands in the journal, and the first request that machine got when a swap had put it in.
+    pub line: u64,
+    pub swapped: Option<u64>,
+}
+
+/// What somebody must know who reads the journal from a point on, because the lines before it are gone.
+fn base(p: &Point, tokens: Option<&Tokens>) -> Value {
+    let pairs = tokens.into_iter().flatten().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)]));
+    json!({"line": p.line, "next": p.next, "at": p.at, "is": p.of, "swapped": p.swapped, "tokens": pairs.collect::<Vec<_>>()})
+}
+
+fn pairs(v: &Value) -> io::Result<Tokens> {
+    v.as_array().into_iter().flatten().map(|p| Ok((body(&p[0])?, body(&p[1])?))).collect()
+}
+
+/// The file that says where a journal begins, when its beginning is gone.
+pub fn beginning(journal: &Path) -> PathBuf {
+    journal.with_extension("begins.json")
 }
 
 /// Where a line stands in the journal.
@@ -90,7 +109,8 @@ pub struct Tail {
     file: File,
     partial: Vec<u8>,
     halves: HashMap<u64, (Option<Half>, Option<Half>)>,
-    /// Every request up to `complete`, and those after it that are whole already.
+    /// Every request from `first` up to `complete`, and those after it that are whole already.
+    first: u64,
     entries: Vec<Entry>,
     early: BTreeMap<u64, Entry>,
     /// How many requests have both halves written, counted from 0 without a gap.
@@ -105,7 +125,8 @@ pub struct Tail {
     /// The first request the machine that answers now got, when a swap put it in.
     pub swapped: Option<u64>,
     pub window: Window,
-    /// Where the last whole line ends.
+    /// Where the first line stands that is not gone, and where the last whole line ends.
+    begun: u64,
     whole: u64,
     /// The latest time any machine told, for a request whose own time is not known.
     latest: f64,
@@ -143,11 +164,12 @@ fn whole(q: Half, a: Half, latest: f64) -> Entry {
 
 impl Tail {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Ok(Tail {
+        let mut tail = Tail {
             reader: BufReader::new(File::open(path)?),
             file: File::open(path)?,
             partial: Vec::new(),
             halves: HashMap::new(),
+            first: 0,
             entries: Vec::new(),
             early: BTreeMap::new(),
             complete: 0,
@@ -157,9 +179,50 @@ impl Tail {
             tokens: HashMap::new(),
             swapped: None,
             window: Window::default(),
+            begun: 0,
             whole: 0,
             latest: 0.0,
-        })
+        };
+        match std::fs::read(beginning(path)) {
+            Ok(base) => {
+                let base: Value = serde_json::from_slice(&base).map_err(|e| bad(format!("where it begins: {e}")))?;
+                let number = |k: &str| base[k].as_u64().ok_or_else(|| bad(format!("where it begins: no {k}")));
+                (tail.whole, tail.first) = (number("line")?, number("next")?);
+                (tail.complete, tail.next) = (tail.first, tail.first);
+                (tail.swapped, tail.latest) = (base["swapped"].as_u64(), base["at"].as_f64().unwrap_or(0.0));
+                tail.machine = base["is"].as_str().map(String::from);
+                tail.tokens.insert(tail.machine.clone().unwrap_or_default(), pairs(&base["tokens"])?);
+                tail.begun = tail.whole;
+                tail.reader.seek(SeekFrom::Start(tail.whole))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(tail)
+    }
+
+    /// Lets go of everything before the oldest point, in memory and on the disk, when that is worth `least` bytes and the
+    /// requests from `needed` on stay. What the lines before it said is written down first, so that a journal that is
+    /// read again from its new beginning says the same.
+    pub fn forget(&mut self, path: &Path, needed: u64, least: u64) -> io::Result<u64> {
+        // Every point that is left needs what came after it, so the oldest one decides.
+        let Some(p) = self.points.iter().min_by_key(|p| p.line).filter(|p| p.next <= needed) else { return Ok(0) };
+        let gone = p.line - self.begun;
+        if gone < least.max(1) {
+            return Ok(0);
+        }
+        let tokens = p.of.as_ref().and_then(|of| self.tokens.get(of));
+        let (to, new) = (beginning(path), beginning(path).with_extension("new"));
+        let mut file = File::options().create(true).write(true).truncate(true).mode(0o600).open(&new)?;
+        file.write_all(base(p, tokens).to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&new, &to)?;
+        self.begun = p.line;
+        self.entries.drain(..(p.next - self.first) as usize);
+        self.first = p.next;
+        let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+        rustix::fs::fallocate(&File::options().write(true).open(path)?, hole, 0, p.line)?;
+        Ok(gone)
     }
 
     /// Goes back to the end of the last whole line, and tells where that is: what comes after it was never finished.
@@ -221,15 +284,15 @@ impl Tail {
                     at: v["at"].as_f64().unwrap_or(self.latest),
                     own: v["own"] == true,
                     of: self.machine.clone(),
+                    line: place.at,
+                    swapped: self.swapped,
                 }),
                 Some("gone") => self.points.retain(|p| Some(p.id.as_str()) != v["id"].as_str()),
                 Some(k @ ("start" | "swap")) => {
                     self.machine = v["is"].as_str().map(String::from);
                     if k == "swap" {
                         self.swapped = v["next"].as_u64();
-                        let pairs = v["tokens"].as_array().into_iter().flatten();
-                        let tokens = pairs.map(|p| Ok((body(&p[0])?, body(&p[1])?))).collect::<io::Result<Tokens>>()?;
-                        self.tokens.insert(self.machine.clone().unwrap_or_default(), tokens);
+                        self.tokens.insert(self.machine.clone().unwrap_or_default(), pairs(&v["tokens"])?);
                     }
                     self.latest = self.latest.max(v["at"].as_f64().unwrap_or(0.0));
                 }
@@ -249,9 +312,13 @@ impl Tail {
         serde_json::from_slice(&line).map_err(|e| bad(format!("a journal line: {e}")))
     }
 
+    fn entry(&self, no: u64) -> Option<&Entry> {
+        self.entries.get(no.checked_sub(self.first)? as usize)
+    }
+
     /// Request `no` as it stands in the journal, when it is whole.
     pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
-        let Some(e) = self.entries.get(no as usize) else { return Ok(None) };
+        let Some(e) = self.entry(no) else { return Ok(None) };
         let (q, a) = (self.line(e.question)?, self.line(e.answer)?);
         let request = Request {
             method: q["m"].as_str().unwrap_or_default().to_string(),
@@ -272,7 +339,7 @@ impl Tail {
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.
     pub fn since(&self, no: u64, at: f64) -> impl Iterator<Item = io::Result<Record>> {
-        let later = (no..self.complete).filter(move |no| self.entries[*no as usize].t0 >= at);
+        let later = (no.max(self.first)..self.complete).filter(move |no| self.entry(*no).is_some_and(|e| e.t0 >= at));
         later.filter_map(|no| self.record(no).transpose())
     }
 
@@ -280,11 +347,10 @@ impl Tail {
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.
     pub fn turn(&self, no: u64, until: u64, longest: usize) -> io::Result<Vec<Record>> {
-        let entry = |no: u64| self.entries.get(no as usize);
-        let Some(first) = entry(no).filter(|_| no < until) else { return Ok(Vec::new()) };
+        let Some(first) = self.entry(no).filter(|_| no < until) else { return Ok(Vec::new()) };
         let alone = |e: &Entry| e.writes || e.fate != Fate::Answered;
         let second = first.t0.floor();
-        let company = |no: &u64| entry(*no).is_some_and(|e| !alone(e) && e.t0.floor() == second);
+        let company = |no: &u64| self.entry(*no).is_some_and(|e| !alone(e) && e.t0.floor() == second);
         let more = if alone(first) { 0 } else { longest.saturating_sub(1) };
         let numbers = std::iter::once(no).chain((no + 1..until).take_while(company).take(more));
         numbers.filter_map(|no| self.record(no).transpose()).collect()
@@ -334,5 +400,57 @@ mod tests {
         f.write_all((json!({"k": "gone", "id": "pnt_1"}).to_string() + "\n").as_bytes()).unwrap();
         tail.poll().unwrap();
         assert!(tail.point("pnt_1").is_none(), "nobody can go back to a point that was let go of");
+    }
+
+    #[test]
+    fn a_journal_forgets_what_no_point_needs_and_says_the_same_as_before() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("uchron-forget-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        let mut f = File::create(&path).unwrap();
+        let mut say = |v: Value| f.write_all((v.to_string() + "\n").as_bytes()).unwrap();
+        let page = STANDARD.encode(vec![b'x'; 60_000]);
+        say(json!({"k": "start", "is": "mch_1", "at": 5.0}));
+        for no in 0..40 {
+            if no == 10 {
+                say(json!({"k": "swap", "next": 10, "to": "b", "is": "mch_2", "tokens": [["YQ==", "Yg=="]]}));
+            }
+            if no % 10 == 5 {
+                say(json!({"k": "point", "id": format!("pnt_{no}"), "next": no, "at": 5.0 + no as f64, "own": true}));
+            }
+            say(
+                json!({"k": "q", "no": no, "t0": 5.0 + no as f64, "m": "GET", "u": format!("/{no}"), "h": [], "b": ""}),
+            );
+            say(json!({"k": "a", "no": no, "t1": 5.5 + no as f64, "s": 200, "h": [], "b": page}));
+        }
+        let mut tail = Tail::open(&path).unwrap();
+        tail.poll().unwrap();
+        assert_eq!(tail.forget(&path, 40, 1).unwrap(), tail.points[0].line, "all before the oldest point");
+        say(json!({"k": "gone", "id": "pnt_5"}));
+        say(json!({"k": "gone", "id": "pnt_15"}));
+        tail.poll().unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(tail.forget(&path, 20, 1).unwrap(), 0, "somebody needs a request before the oldest point");
+        assert_eq!(tail.forget(&path, 40, u64::MAX).unwrap(), 0, "not worth it");
+        assert!(tail.forget(&path, 40, 1).unwrap() > 1_000_000);
+        let after = std::fs::metadata(&path).unwrap();
+        assert!(after.len() == before.len() && after.blocks() * 512 < after.len() / 2, "the disk has its room back");
+        let mut again = Tail::open(&path).unwrap();
+        again.poll().unwrap();
+        for t in [&tail, &again] {
+            assert_eq!((t.complete, t.next, t.machine.as_deref(), t.swapped), (40, 40, Some("mch_2"), Some(10)));
+            assert_eq!(
+                t.points.iter().map(|p| (p.id.as_str(), p.next)).collect::<Vec<_>>(),
+                [("pnt_25", 25), ("pnt_35", 35)]
+            );
+            assert_eq!(t.tokens["mch_2"][&b"a"[..]], b"b");
+            assert!(t.record(24).unwrap().is_none());
+            assert_eq!(t.record(25).unwrap().unwrap().request.target, "/25");
+            assert_eq!(t.since(0, 0.0).count(), 15);
+            assert_eq!(t.turn(39, 40, 9).unwrap()[0].response.body.len(), 60_000);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

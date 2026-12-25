@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     fn point(id: u64, at: f64, own: bool) -> Point {
-        Point { id: format!("pnt_{id}"), next: id, at, own, of: Some("mch_1".into()) }
+        Point { id: format!("pnt_{id}"), next: id, at, own, of: Some("mch_1".into()), ..Default::default() }
     }
 
     #[test]

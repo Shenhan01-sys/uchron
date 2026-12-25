@@ -1375,6 +1375,7 @@ dependencies = [
  "httparse",
  "jiff",
  "parse_datetime",
+ "rustix",
  "serde_json",
  "similar",
  "tokio",

@@ -55,6 +55,8 @@ const ROLES: [&str; 5] = ["control", "without", "workbench", "candidate", "secon
 const BUSY: &str = "another flow is running";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
+/// How much of the journal must have become useless before it is let go of.
+const WORTH: u64 = 64 << 20;
 /// How many requests `uchron requests` lists at most, the newest of them.
 const LISTED: usize = 1000;
 /// How many reads a twin replays at once unless told otherwise.
@@ -307,7 +309,7 @@ impl Flow {
             let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
             return Err(format!("the point could not be written down: {e}").into());
         }
-        Ok(Point { id, next, at, own, of: Some(up.is()) })
+        Ok(Point { id, next, at, own, of: Some(up.is()), ..Default::default() })
     }
 
     /// Why nothing new should go into virtax's pool, when it is nearly full.
@@ -445,6 +447,9 @@ impl Flow {
             }
             self.gate.journal().gone(id)?;
         }
+        if let Err(e) = self.forget().await {
+            stays = Some(format!("the journal cannot give back the room of what no point needs any more: {e}"));
+        }
         let here = Some(self.gate.upstream().is());
         // A point of the machine that a swap replaced still has the hole, so the new machine gets one at once.
         let newest = points.iter().rev().find(|p| p.of == here);
@@ -471,6 +476,18 @@ impl Flow {
         let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
         eprintln!("uchron: point {} of {}; visitors waited {held_ms:.0} ms", p.id, points::shown(p.at));
         Ok(stays)
+    }
+
+    /// Lets the journal go of what neither a point nor undo needs any more.
+    async fn forget(&self) -> Res<()> {
+        let undo = self.kept.lock().await.as_ref().and_then(|k| k.from);
+        let mut t = self.tail.lock().await;
+        t.poll()?;
+        let gone = t.forget(self.gate.journal_path(), undo.unwrap_or(u64::MAX), WORTH)?;
+        if gone > 0 {
+            eprintln!("uchron: the journal let go of {} MiB that no point needs any more", gone >> 20);
+        }
+        Ok(())
     }
 
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the

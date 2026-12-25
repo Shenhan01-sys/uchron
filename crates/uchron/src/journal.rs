@@ -12,7 +12,7 @@
 use crate::{
     http1::{Request, Response},
     names::Tokens,
-    record::Tail,
+    record::{Tail, beginning},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -80,6 +80,7 @@ impl Journal {
             if let Some(why) = why {
                 let aside = dir.join(format!("journal-{:.6}.jsonl", crate::gate::now()));
                 fs::rename(&path, &aside)?;
+                let _ = fs::rename(beginning(&path), beginning(&aside));
                 eprintln!(
                     "uchron: {} is set aside, because {why}: no patch can go in from its points",
                     aside.display()
