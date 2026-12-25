@@ -96,7 +96,8 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
 
 One thing of ours is in the machine: a small clock helper. A twin of last Tuesday has to live through last Tuesday
 again, so its clock is held at the moment each request came in, and sessions, dates and numbers drawn from the time come
-out as they did. That moment is read from the machine, not from the gate, because a capture moves a machine's clock, by
+out as they did. It is never held in the last tenth of a second: a commit's hash is made of the second it was written
+in, and two twins must not write two. The moment is read from the machine, not from the gate, because a capture moves a machine's clock, by
 as much as 73 ms in our lab.
 
 ## Points
