@@ -13,10 +13,12 @@ mod gate;
 mod http1;
 mod journal;
 mod judge;
+mod mend;
 mod points;
 mod record;
 mod report;
 mod rules;
+mod secrets;
 mod serving;
 mod twin;
 mod virt;
@@ -26,6 +28,7 @@ use std::{
     collections::HashMap,
     error::Error,
     net::{IpAddr, SocketAddr},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -43,6 +46,8 @@ usage:
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
                          [--with FILE]... [--at-once 4] [--anew] [--json] -- COMMAND...
+  uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
+                        [--with FILE]... [--tries 5] [--looks 20] [--json]
   uchron undo <machine>
   uchron keep <machine>
   uchron report <machine> [--json]
@@ -73,11 +78,16 @@ through the same history without them, and the patched one, which gets them, mus
 closed, nothing the attack did still shows, and the patch broke nothing. What follows from the attack never having
 happened then needs no --accept.
 
+mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
+attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
+touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
+with the command by which a person puts it in.
+
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks.
 
-patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it; with 3 when
-uchron refused it; and with 1 when something went wrong.
+patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it, as mend does when a patch
+passed; with 3 when uchron refused it; and with 1 when something went wrong.
 
 The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY.";
 
@@ -146,6 +156,7 @@ async fn main() {
     let done = match raw.first().map(String::as_str) {
         Some("watch") => watch(rest).await,
         Some("patch") => patch(rest).await,
+        Some("mend") => mend(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest).await,
         Some("points") => list(rest).await,
@@ -365,14 +376,9 @@ async fn hold(raw: &[String]) -> Res<()> {
     talk(&a.data(a.word(0, "machine")?), &format!("hold {ms}")).await
 }
 
-async fn patch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
-    let machine = a.word(0, "machine")?;
-    if a.rest.is_empty() {
-        return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
-    }
-    let accept = a.flag("accept").unwrap_or("none");
-    let attack = a.flag("attack").unwrap_or("none");
+/// What `patch` and `mend` ask of the running watch: from where, by which rules, and with what.
+fn asking(a: &Args) -> Res<Value> {
+    let (accept, attack) = (a.flag("accept").unwrap_or("none"), a.flag("attack").unwrap_or("none"));
     rules::Rule::parse(accept)?;
     rules::Rule::attack(attack)?;
     let with: Vec<PathBuf> =
@@ -384,16 +390,21 @@ async fn patch(raw: &[String]) -> Res<()> {
         id if id.starts_with("pnt_") => None,
         time => Some(points::moment(time, gate::now())?),
     };
-    let ask = json!({
-        "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept,
-        "attack": attack, "anew": a.flag("anew").is_some(),
-        "command": a.rest.join(" "), "with": with,
+    Ok(json!({
+        "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
+        "anew": a.flag("anew").is_some(), "command": a.rest.join(" "), "with": with,
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
-    });
-    let r = control::ask(&a.data(machine).join("control.sock"), &format!("patch {ask}"), |said| {
-        eprintln!("uchron: {said}")
-    })
-    .await?;
+    }))
+}
+
+async fn patch(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let machine = a.word(0, "machine")?;
+    if a.rest.is_empty() {
+        return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
+    }
+    let command = format!("patch {}", asking(&a)?);
+    let r = control::ask(&a.data(machine).join("control.sock"), &command, |said| eprintln!("uchron: {said}")).await?;
     if a.flag("json").is_some() {
         println!("{r}");
     }
@@ -405,6 +416,60 @@ async fn patch(raw: &[String]) -> Res<()> {
     }
     if r["fine"] != true {
         std::process::exit(REFUSED);
+    }
+    Ok(())
+}
+
+/// Lets an agent write the patch. What comes out is a file and the command that puts it in, for a person.
+async fn mend(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw)?;
+    let machine = a.word(0, "machine")?;
+    if a.flag("swap").is_some() {
+        return Err("mend never swaps: read the patch it ends with, and put it in with uchron patch --swap".into());
+    }
+    let agent = a.flag("agent").ok_or("mend needs --agent COMMAND, which reads a text and writes its answer")?;
+    let mut ask = asking(&a)?;
+    ask["command"] = json!("true");
+    let number = |flag: &str, usual: usize| a.flag(flag).map_or(Ok(usual), str::parse::<usize>);
+    let data = a.data(machine);
+    let dir = data.join("mends").join(format!("{:.0}", gate::now()));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let plan = mend::Plan {
+        ask,
+        agent: agent.to_string(),
+        tries: number("tries", 5)?.max(1),
+        looks: number("looks", 20)?,
+        dir: std::fs::canonicalize(&dir)?,
+    };
+    let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await?;
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let told = plan.dir.display().to_string();
+    let Some(script) = r["script"].as_str() else {
+        if a.flag("json").is_some() {
+            println!("{}", json!({"fine": false, "told": told}));
+        } else {
+            println!("no patch passed. What the agent was told and said is in {told}");
+        }
+        std::process::exit(REFUSED);
+    };
+    let name = Path::new(script).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut put_in = format!("uchron patch {machine} --from {}", r["point"].as_str().unwrap_or("?"));
+    for flag in ["data", "attack", "accept", "at-once"] {
+        if let Some(v) = a.flag(flag) {
+            put_in.push_str(&format!(" --{flag} {}", quoted(v)));
+        }
+    }
+    for file in a.flag("with").into_iter().flat_map(str::lines).chain([script]) {
+        put_in.push_str(&format!(" --with {}", quoted(file)));
+    }
+    put_in.push_str(&format!(" --swap -- 'sh {name}'"));
+    if a.flag("json").is_some() {
+        println!("{}", json!({"fine": true, "script": script, "told": told, "put_in": put_in, "run": r["run"]}));
+    } else {
+        println!("\n{}\n", r["report"].as_str().unwrap_or_default());
+        println!(
+            "Read the patch, {script}, and what the agent was told and said, in {told}. It goes in with:\n\n  {put_in}"
+        );
     }
     Ok(())
 }

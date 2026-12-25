@@ -32,6 +32,14 @@ const LONGEST_TURN: usize = 64;
 /// part of their work after they answered, and the visitor who asked back then left them more time than a replay does.
 const SETTLING: [Duration; 4] =
     [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(200), Duration::from_millis(500)];
+/// The same at the end, while visitors wait: the machine may be at work on what the last of them asked for.
+const AT_LAST: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
 /// How often one question is asked in a row to see what the application makes anew for every answer.
 const IN_A_ROW: usize = 4;
 /// After so many answers that stayed different however long they were given, no other is given any time.
@@ -52,6 +60,8 @@ pub struct Change {
     pub question: Option<Request>,
     /// This machine's answer, as long as there is room for it.
     pub response: Option<Arc<Response>>,
+    /// What still differed when it was asked again at the end.
+    pub still: Vec<Diff>,
 }
 
 /// The names of a request's headers, in lower case: they tell whose request it was.
@@ -320,7 +330,7 @@ impl Twin {
         accept: &[Rule],
     ) -> io::Result<Vec<u64>> {
         let (mut open, mut same): (Vec<&(u64, Request)>, Vec<u64>) = (questions.iter().collect(), Vec::new());
-        for pause in SETTLING {
+        for pause in AT_LAST {
             tokio::time::sleep(pause).await;
             self.set_clock(other.clock.read().await?).await?;
             let mut still = Vec::new();
@@ -334,7 +344,14 @@ impl Twin {
                 let rec = Record { no: *no, t0, t1, request: request.clone(), response, fate: Fate::Answered };
                 let mut diffs = self.ask(&rec, window).await.out.diffs;
                 diffs.retain(|d| !self.accepted(*no, d, accept));
-                if diffs.is_empty() { same.push(*no) } else { still.push(question) }
+                if diffs.is_empty() {
+                    same.push(*no);
+                } else {
+                    still.push(question);
+                    if let Some(c) = self.changed.get_mut(no) {
+                        c.still = diffs;
+                    }
+                }
             }
             open = still;
             if open.is_empty() {
@@ -489,6 +506,7 @@ impl Twin {
                 diffs: told.out.diffs,
                 question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
                 response,
+                still: Vec::new(),
             };
             self.changed.insert(rec.no, change);
         }
@@ -631,6 +649,7 @@ impl Twin {
                 json!({"no": no, "method": c.method, "target": c.target.chars().take(120).collect::<String>(),
                        "status": [c.status.0, c.status.1], "first": c.diffs.first().map(|d| json!([d.was, d.now])),
                        "differences": c.diffs.len(),
+                       "still": c.still.iter().take(8).map(|d| json!([d.was, d.now])).collect::<Vec<_>>(),
                        "told": c.diffs.iter().take(8).map(|d| json!([d.was, d.now])).collect::<Vec<_>>()})
             })
             .collect();

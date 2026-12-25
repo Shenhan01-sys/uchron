@@ -14,6 +14,8 @@ const CLEAR: Duration = Duration::from_secs(60);
 /// The one net a twin has.
 pub const TWIN_NET: &str = "eth0";
 
+/// How much of the beginning and of the end of what a command says is kept, when it says a lot.
+const SAID: usize = 256 << 10;
 /// How much of a file goes to a machine at a time.
 const CHUNK: usize = 256 << 10;
 
@@ -75,6 +77,12 @@ impl Virt {
             (0, _) => Err(format!("{name} does not run").into()),
             (n, _) => Err(format!("{n} running machines are named {name}").into()),
         }
+    }
+
+    /// The ids of all machines whose name is one of these.
+    pub async fn named(&self, wanted: impl Fn(&str) -> bool) -> Res<Vec<String>> {
+        let all = within(CLEAR, "the list of machines", self.client.machines().list()).await?;
+        Ok(all.into_iter().filter(|m| wanted(&m.name)).map(|m| m.id.to_string()).collect())
     }
 
     /// The machine with this id, when it runs.
@@ -208,7 +216,12 @@ impl Virt {
         let (mut said, mut code) = (Vec::new(), None);
         while let Some(written) = out.next().await {
             match written? {
-                Written::Output(b) | Written::Errors(b) => said.extend(b),
+                Written::Output(b) | Written::Errors(b) => {
+                    said.extend(b);
+                    if said.len() > 4 * SAID {
+                        said.drain(SAID..said.len() - SAID); // a command that never stops talking must not fill us up
+                    }
+                }
                 Written::Exited(Ended::Code(c)) => code = Some(c),
                 Written::Exited(Ended::Signal(s)) => said.extend(format!("\nended by signal {s}").into_bytes()),
                 _ => {} // taken by another reader, or news a newer cluster sends

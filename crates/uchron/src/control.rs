@@ -4,7 +4,7 @@
 
 use crate::{
     Res,
-    flow::{AT_ONCE, Flow, PatchAsk, Say, Start},
+    flow::{AT_ONCE, Exam, Flow, PatchAsk, Say, Start},
     gate::Gate,
     rules::Rule,
 };
@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use std::{fs, io, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream, unix::OwnedWriteHalf},
+    net::{
+        UnixListener, UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
     sync::mpsc,
 };
 
@@ -52,11 +55,15 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "undo" | "keep" | "report", None) => json!({"error":
+            ("point" | "points" | "requests" | "patch" | "exam" | "undo" | "keep" | "report", None) => json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("report", Some(flow)) => flow.last_report().unwrap_or_else(|e| json!({"error": e.to_string()})),
+            ("exam", Some(flow)) => match exam(flow, rest, &mut lines, &mut wr).await {
+                Ok(()) => return Ok(()),
+                Err(e) => json!({"error": e.to_string()}),
+            },
             ("point" | "patch" | "undo" | "keep", Some(flow)) => long(flow.clone(), word, rest, &mut wr).await,
             _ => json!({"error": format!("unknown command {line:?}")}),
         };
@@ -102,6 +109,65 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
     })
 }
 
+type Lines = tokio::io::Lines<BufReader<OwnedReadHalf>>;
+
+/// Does something that takes a while for a client that stays: what is said on the way is passed on, and when the client
+/// goes away, or has more to say than its turn, it is left undone.
+async fn attended<T>(lines: &mut Lines, wr: &mut OwnedWriteHalf, work: impl AsyncFnOnce(&Say) -> T) -> Res<T> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let to = Say::new(tx);
+    let work = work(&to);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => {
+                while let Ok(said) = rx.try_recv() {
+                    send(wr, &json!({ "say": said })).await?;
+                }
+                return Ok(done);
+            }
+            Some(said) = rx.recv() => send(wr, &json!({ "say": said })).await?,
+            gone = lines.next_line() => return Err(format!("the client went away ({gone:?})").into()),
+        }
+    }
+}
+
+/// An exam lasts for as long as its client stays. After the brief, each line is a `look` with a command or an `attempt`
+/// with a patch, both as JSON texts, and each gets an answer.
+async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
+    let ask = patch_ask(rest)?;
+    let turn = flow.turn_for(&ask)?;
+    let run = turn.run;
+    let opened = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await;
+    let (mut exam, brief) = match opened.and_then(|opened| opened) {
+        Ok(opened) => opened,
+        Err(e) => {
+            flow.clear(run, true).await;
+            return Err(e);
+        }
+    };
+    let sat = questions(&mut exam, brief, lines, wr).await;
+    exam.end(sat.is_err()).await;
+    sat
+}
+
+async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
+    send(wr, &brief).await?;
+    while let Some(line) = lines.next_line().await? {
+        let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
+        let text: String = serde_json::from_str(text).unwrap_or_default();
+        let answer = match word {
+            "look" => attended(lines, wr, async |_| exam.look(&text).await).await?,
+            "attempt" => attended(lines, wr, async |to| exam.attempt(&text, to).await)
+                .await?
+                .unwrap_or_else(|e| json!({"error": e.to_string()})),
+            _ => json!({"error": format!("an exam knows look and attempt, not {word:?}")}),
+        };
+        send(wr, &answer).await?;
+    }
+    Ok(())
+}
+
 /// A command that takes a while. It runs on its own, so a client that goes away does not stop it halfway, and what it
 /// says on the way is passed on as it comes.
 async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) -> Value {
@@ -133,20 +199,36 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
     }
 }
 
-/// Sends one command to a running gate. What it says on the way goes to `heard`; the last line is its answer.
-pub async fn ask(path: &Path, command: &str, mut heard: impl FnMut(&str)) -> io::Result<Value> {
-    let s = UnixStream::connect(path)
-        .await
-        .map_err(|e| io::Error::new(e.kind(), format!("no gate answers at {}: {e}", path.display())))?;
-    let (rd, mut wr) = s.into_split();
-    wr.write_all(format!("{command}\n").as_bytes()).await?;
-    let mut lines = BufReader::new(rd).lines();
-    while let Some(line) = lines.next_line().await? {
-        let v: Value = serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        match v.get("say").and_then(Value::as_str) {
-            Some(said) => heard(said),
-            None => return Ok(v),
-        }
+/// A line to a running gate.
+pub struct Line {
+    lines: Lines,
+    wr: OwnedWriteHalf,
+}
+
+impl Line {
+    pub async fn open(path: &Path) -> io::Result<Self> {
+        let s = UnixStream::connect(path)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("no gate answers at {}: {e}", path.display())))?;
+        let (rd, wr) = s.into_split();
+        Ok(Line { lines: BufReader::new(rd).lines(), wr })
     }
-    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the gate went away before it answered"))
+
+    /// Sends one command. What the gate says on the way goes to `heard`; the last line is its answer.
+    pub async fn ask(&mut self, command: &str, mut heard: impl FnMut(&str)) -> io::Result<Value> {
+        self.wr.write_all(format!("{command}\n").as_bytes()).await?;
+        while let Some(line) = self.lines.next_line().await? {
+            let v: Value = serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            match v.get("say").and_then(Value::as_str) {
+                Some(said) => heard(said),
+                None => return Ok(v),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the gate went away before it answered"))
+    }
+}
+
+/// Sends one command to a running gate, on a line of its own.
+pub async fn ask(path: &Path, command: &str, heard: impl FnMut(&str)) -> io::Result<Value> {
+    Line::open(path).await?.ask(command, heard).await
 }

@@ -393,6 +393,7 @@ mod tests {
             diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), habit: None }],
             question: None,
             response: None,
+            still: vec![],
         }
     }
 

@@ -50,7 +50,8 @@ pub struct Judged {
     pub shows: Vec<u64>,
 }
 
-fn numbers<'a>(all: impl IntoIterator<Item = &'a u64>) -> String {
+/// Requests, by their numbers, as somebody says them.
+pub fn numbers<'a>(all: impl IntoIterator<Item = &'a u64>) -> String {
     let all: Vec<String> = all.into_iter().map(u64::to_string).collect();
     match all.len() {
         0 => "no request".into(),
@@ -159,6 +160,7 @@ pub mod tests {
                 .collect(),
             question: None,
             response: None,
+            still: vec![],
         }
     }
 

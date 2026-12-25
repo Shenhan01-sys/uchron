@@ -1,0 +1,230 @@
+//! An exam for whoever writes patches without ever being let near the machine, such as an agent. The twins nobody
+//! patches live through the journal once, and every patch is then held against them in a new twin of its own. One more
+//! twin is a workbench, to look around in. Nothing in here can swap, and for as long as it lasts nothing else can.
+//!
+//! Everything it tells has been through [`Secrets`].
+
+use super::{BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, refused, say};
+use crate::{Res, judge::numbers, record::Record, report, secrets::Secrets, twin::Twin};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::OwnedMutexGuard;
+
+/// How long a look may take, and how much of what it says is told: the beginning and the end.
+const LOOK: Duration = Duration::from_secs(60);
+const TOLD: usize = 12_000;
+/// How much of a request's or an answer's body is shown, and how many requests at most.
+const SHOWN: usize = 1_500;
+const SHOWN_AT_ONCE: usize = 6;
+
+pub struct Exam {
+    flow: Arc<Flow>,
+    ask: PatchAsk,
+    birth: Birth,
+    /// The first request the exam does not ask for.
+    until: u64,
+    unpatched: Unpatched,
+    workbench: Twin,
+    secrets: Secrets,
+    /// The first run of the exam: every one since is its own, for nothing else can run.
+    first: u64,
+    /// The files whoever opened the exam gives to every patch.
+    with: Vec<PathBuf>,
+    _one: OwnedMutexGuard<()>,
+}
+
+/// The beginning and the end of a text that is too long to be told.
+fn told(text: &str) -> String {
+    let all = text.chars().count();
+    if all <= TOLD {
+        return text.to_string();
+    }
+    let (head, tail) = (TOLD * 2 / 3, TOLD / 3);
+    let first: String = text.chars().take(head).collect();
+    let last: String = text.chars().skip(all - tail).collect();
+    format!("{first}\n[… {} characters left out …]\n{last}", all - head - tail)
+}
+
+fn shown(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&body[..body.len().min(SHOWN * 4)]);
+    let cut: String = text.chars().take(SHOWN).collect();
+    if cut.len() < body.len() { format!("{cut}\n[… of {} bytes]", body.len()) } else { cut }
+}
+
+/// A request and its answer, as the machine got and gave them.
+fn exhibit(r: &Record) -> Value {
+    let headers: Vec<String> =
+        r.request.headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect();
+    json!({"no": r.no, "request": format!("{} {}", r.request.method, r.request.target), "headers": headers,
+           "body": shown(&r.request.body), "status": r.response.status, "answer": shown(&r.response.plain())})
+}
+
+/// The right to hold an exam: no other flow runs, and the exam's runs begin with this one.
+pub struct Turn {
+    one: OwnedMutexGuard<()>,
+    pub run: u64,
+}
+
+impl Flow {
+    pub fn turn_for(&self, ask: &PatchAsk) -> Res<Turn> {
+        if ask.attack.is_empty() {
+            return Err("an exam needs --attack: with no attack to fend off, an empty patch is as good as any".into());
+        }
+        let one = self.one.clone().try_lock_owned().map_err(|_| BUSY)?;
+        Ok(Turn { one, run: self.next_run() })
+    }
+
+    /// Opens an exam: the unpatched twins and the workbench are born, and the unpatched ones live through the journal.
+    /// It clears nothing away when it fails: that is for [`Flow::clear`].
+    pub async fn sit(self: &Arc<Self>, ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
+        let Turn { one, run } = turn;
+        let (birth, mut twins) = {
+            let _points = self.points.lock().await;
+            let birth = self.prepare(&ask, to).await?;
+            *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
+            say(to, format!("three twins are born from {} on {}, with no way out", birth.point, self.twins_net));
+            let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
+            (birth, twins.into_iter())
+        };
+        let (Some(control), Some(without), Some(workbench)) = (twins.next(), twins.next(), twins.next()) else {
+            return Err("a twin was not born".into());
+        };
+        let unpatched = Unpatched {
+            control: control.strict(),
+            without: Some(without.sparing(ask.spared())),
+            window: self.tail.lock().await.window.clone(),
+        };
+        let until = self.complete().await?;
+        let (secrets, with) = (Secrets::default(), ask.with.clone());
+        let mut exam =
+            Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first: run, with, _one: one };
+        let brief = exam.begin(to).await?;
+        Ok((exam, brief))
+    }
+}
+
+impl Exam {
+    async fn begin(&mut self, to: &Say) -> Res<Value> {
+        let flow = self.flow.clone();
+        tokio::try_join!(self.unpatched.ready(), self.workbench.ready())?;
+        if let Err(e) = self.unpatched.catch_up(&flow.tail, self.until).await {
+            return Err(if self.unpatched.control.lost() { format!("{UNTRUSTED} ({e})").into() } else { e.into() });
+        }
+        self.unpatched.teach_each_other();
+        if let (Some(why), _) = flow.trust(&self.birth.up, &mut self.unpatched, None).await? {
+            return Err(why.into());
+        }
+        self.until = self.unpatched.control.next;
+        let without = self.unpatched.without.as_ref().ok_or("a twin is missing")?;
+        let blows: Vec<u64> = without.spared.keys().copied().collect();
+        say(
+            to,
+            format!(
+                "the exam is ready: {} requests, {} of them the attack, whose work showed in {} answers",
+                self.until - self.birth.next,
+                blows.len(),
+                without.changed.len()
+            ),
+        );
+        let effects: Vec<Value> = without
+            .changed
+            .iter()
+            .take(SHOWN_AT_ONCE)
+            .map(|(no, c)| {
+                let parts: Vec<Value> =
+                    c.diffs.iter().take(4).map(|d| json!({"told": d.was, "without_the_attack": d.now})).collect();
+                json!({"no": no, "request": format!("{} {}", c.method, c.target), "status": [c.status.0, c.status.1],
+                       "parts": parts})
+            })
+            .collect();
+        let mut brief = json!({
+            "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
+            "attack": self.exhibits(&blows).await, "attacks": blows.len(), "effects": effects,
+            "affected": without.changed.len(),
+        });
+        // Everything that ever came through the gate, not only since the point: the copy holds that as well.
+        for r in flow.tail.lock().await.since(0) {
+            self.secrets.learn(r);
+        }
+        self.secrets.clean_all(&mut brief);
+        Ok(brief)
+    }
+
+    async fn exhibits(&self, numbers: &[u64]) -> Vec<Value> {
+        let tail = self.flow.tail.lock().await;
+        numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no)).map(exhibit).collect()
+    }
+
+    /// Runs a command on the workbench, a copy of the machine from before the attack.
+    pub async fn look(&mut self, command: &str) -> Value {
+        let ran = tokio::time::timeout(LOOK, self.flow.virt.exec(&self.workbench.id, command, None)).await;
+        let (exit, said) = match ran {
+            Ok(Ok((code, said))) => (json!(code), said),
+            Ok(Err(e)) => (Value::Null, format!("it could not be run: {e}")),
+            Err(_) => (Value::Null, format!("it did not end within {} seconds", LOOK.as_secs())),
+        };
+        json!({"exit": exit, "said": self.secrets.clean(&told(&said))})
+    }
+
+    /// Runs a patch in a new twin and holds it against the unpatched ones. The report is kept like any other; what
+    /// this gives is what may be told to whoever wrote the patch.
+    pub async fn attempt(&mut self, script: &str, to: &Say) -> Res<Value> {
+        let flow = self.flow.clone();
+        let run = flow.next_run();
+        // Beside its report, so that the same file can be put in for good afterwards.
+        std::fs::create_dir_all(&flow.reports)?;
+        let file = flow.reports.join(format!("run-{run}.sh"));
+        std::fs::write(&file, script)?;
+        self.ask.command = format!("sh run-{run}.sh");
+        self.ask.with = self.with.iter().cloned().chain([file.clone()]).collect();
+        let mut candidate = {
+            let _points = flow.points.lock().await;
+            flow.bear(&self.birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?
+        };
+        // What a second witness explains is true for this patch only.
+        let explained = self.unpatched.without.as_ref().map(|w| w.changed.clone());
+        let ran = async {
+            candidate.ready().await?;
+            let until = Some(self.until);
+            flow.examine(&self.ask, &self.birth, until, &mut self.unpatched, &mut candidate, to).await
+        }
+        .await;
+        flow.virt.remove(&candidate.id).await;
+        let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
+        let mut report = flow.write_up(&self.ask, &self.birth, &self.unpatched, &candidate, &ran, to);
+        report["run"] = json!(run);
+        flow.file(&mut report)?;
+        if let (Some(w), Some(changed)) = (&mut self.unpatched.without, explained) {
+            w.changed = changed;
+        }
+        let of = |v: &Value| -> Vec<u64> { v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect() };
+        let mut examples: Vec<Value> = Vec::new();
+        let groups = report["candidate"]["groups"].as_array().cloned().unwrap_or_default();
+        for g in groups.iter().filter(|g| g["expected"] != true).take(SHOWN_AT_ONCE) {
+            let all = of(&g["requests"]);
+            for mut e in self.exhibits(&all[..all.len().min(1)]).await {
+                e["like_this"] = json!(numbers(&all));
+                e["became"] = json!({"status": g["status"][1], "example": g["example"]});
+                examples.push(e);
+            }
+        }
+        let shows = of(&report["attack"]["shows"]);
+        for mut e in self.exhibits(&shows[..shows.len().min(2)]).await {
+            e["still_shows_the_attack"] = json!(true);
+            examples.push(e);
+        }
+        let mut answer = json!({
+            "fine": report["fine"], "run": run, "point": self.birth.point, "against": report["against"], "why": report["why"],
+            "patch": {"exit": report["patch"]["exit"], "said": report["patch"]["said"]}, "examples": examples,
+        });
+        self.secrets.clean_all(&mut answer);
+        answer["report"] = json!(report::text(&report));
+        answer["script"] = json!(file.display().to_string());
+        Ok(answer)
+    }
+
+    /// Clears every twin of the exam away. `broken_off` tells that one may just be being born.
+    pub async fn end(self, broken_off: bool) {
+        self.flow.clear(self.first, broken_off).await;
+    }
+}

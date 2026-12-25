@@ -215,6 +215,10 @@ impl Tail {
         }
     }
 
+    pub fn record(&self, no: u64) -> Option<&Record> {
+        self.records.get(&no)
+    }
+
     /// Every whole request from `no` on.
     pub fn since(&self, no: u64) -> impl Iterator<Item = &Record> {
         self.records.range(no..self.complete.max(no)).map(|(_, r)| r)
