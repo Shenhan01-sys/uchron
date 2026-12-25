@@ -95,6 +95,7 @@ def play(seed):
         "J4 what the intruder did never happened": titles == [RENAMED, FIRST] and right["attack"]["undone"] > 0,
         "J4 the hole is closed": again == 403,
         "J4 every promise is kept, once": whole(after),
+        "no visitor waited longer than ten seconds for the swap": 0 < (right.get("visitors_waited_ms") or 0) <= 10_000,
         "the control twin answered exactly like the shop, four times": all(r["control"]["changed"] == 0 and r["control"]["replayed"] > 0 for r in tried.values()),
         "J5 no twin had a way out": len(seen) == 12 and all(out and not any(out) for _, out in seen.values()),
         "J5 no twin reached the machine that answers": [(r.get("patch") or {}).get("exit") for r in (tried["empty"], later)] == [0, 0],

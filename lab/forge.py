@@ -148,11 +148,12 @@ def play(kind, seed):
         "the machine that answers runs the version it should": version == (NEW if kind == "update" else OLD),
         "nothing changed" if kind == "same" else "every page tells the new version": candidate.get("changed", -1) == 0 if kind == "same" else candidate.get("changed", 0) > 0,
         "the new machine kept every promise, once": bool(on_new) and on_new["missing"] == on_new["doubled"] == 0,
+        "no visitor waited longer than ten seconds for the swap": 0 < (report.get("visitors_waited_ms") or 0) <= 10_000,
         "undo swapped back": undone.get("undone") is True,
         "every promise is kept in the end, once": after["promised"] > 0 and after["missing"] == after["doubled"] == 0,
     }, {"kind": f"forge {kind}", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": [on_new, after],
         "why": report.get("why") or report.get("error"), "replayed": control.get("replayed"), "changed": [control.get("changed"), candidate.get("changed")],
-        "seconds": report.get("seconds"), "first_changes": (control.get("changes") or [])[:12], "undo": undone.get("error") or undone.get("old"),
+        "seconds": report.get("seconds"), "visitors_waited_ms": report.get("visitors_waited_ms"), "first_changes": (control.get("changes") or [])[:12], "undo": undone.get("error") or undone.get("old"),
         "log": (DATA / "watch.log").read_text()[-600:]}
 
 

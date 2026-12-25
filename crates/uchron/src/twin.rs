@@ -24,7 +24,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex as Slot,
+        Arc, Mutex as Slot, Weak,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{Relaxed, SeqCst},
@@ -53,8 +53,8 @@ const USUAL: usize = 4;
 /// waited for: a patch that changes every page would be a long wait.
 const SOON: usize = 2;
 const RARELY: usize = 10;
-/// Such an application is also given time after each write: half of what the original had until the next request, and
-/// no more than this. Without it, somebody reads a message before it is written, and it stays unread for ever.
+/// Such an application is also given time after each write: as much as the original had until the next request, and no
+/// more than this. Without it, somebody reads a message before it is written, and it stays unread for ever.
 const BREATH: Duration = Duration::from_millis(100);
 /// And no more than this when that was not enough.
 const DEEP_BREATH: Duration = Duration::from_millis(500);
@@ -77,6 +77,9 @@ const CROWDS: usize = 5;
 const CROWD: usize = 4;
 /// How often an unpatched twin is asked in a row whether it tells now one thing and then another, as the patched did.
 const SWAYS: usize = 12;
+/// And how often when nothing is left to explain but an order. A program in Go that goes through a map of two things
+/// tells the second one first only once in eight times, so twelve answers show one order only in one case of six.
+const ORDERS: usize = 64;
 /// How many answers of one kind of page that came right only later are looked into.
 const EARLY: usize = 6;
 /// How many words of one kind of page are remembered at most that were seen to change places.
@@ -227,6 +230,9 @@ struct Told {
     compare: Duration,
 }
 
+/// Two answers that were held against each other, without keeping them.
+type Two = (Weak<Response>, Weak<Response>);
+
 /// The closest of several answers to one question, and what all of them differed in.
 struct Best {
     told: Told,
@@ -314,6 +320,11 @@ pub struct Twin {
     moves: HashMap<String, HashSet<Vec<u8>>>,
     /// What stayed different although it was given time.
     stubborn: HashSet<(String, String)>,
+    /// The same, with the kind of page it was found on.
+    stubborn_on: HashSet<(String, Pair)>,
+    /// Answers in which this twin was found to tell what the one spared the attack told, so that large pages are held
+    /// against each other once and not at every look.
+    pub as_spared: Slot<HashMap<u64, Two>>,
     in_vain: usize,
     /// Whether the application was seen to work on after it answered, by any of the twins that share this.
     late: Arc<Late>,
@@ -409,6 +420,8 @@ impl Twin {
             restless: HashMap::new(),
             moves: HashMap::new(),
             stubborn: HashSet::new(),
+            stubborn_on: HashSet::new(),
+            as_spared: Slot::default(),
             in_vain: 0,
             late: Arc::default(),
             breath: BREATH,
@@ -788,12 +801,12 @@ impl Twin {
         mine: &Response,
         window: &Window,
     ) -> Vec<Diff> {
-        let out = compare::answers(&renamed(theirs, names), &renamed(mine, &self.theirs()), window);
+        let own = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
         // Both are in the original's names. Two names that the original gave are two different things. What has no such
         // name was drawn since, and stands where such codes do.
-        let own = self.names.lock().unwrap_or_else(|e| e.into_inner()).mine().clone();
-        let other_thing = |c: &Code| own.contains_key(&c.was) && own.contains_key(&c.now);
+        let other_thing = |c: &Code| own.mine().contains_key(&c.was) && own.mine().contains_key(&c.now);
         let drawn = |c: &Code| {
             self.shown.as_ref().is_none_or(|s| c.label.as_ref().is_some_and(|label| Shown::has(&s.labels, label)))
         };
@@ -1184,7 +1197,10 @@ impl Twin {
         }
         if !best.told.out.diffs.is_empty() {
             self.in_vain += 1;
-            self.stubborn.extend(best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)));
+            let stubborn: Vec<Pair> =
+                best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)).collect();
+            self.stubborn_on.extend(stubborn.iter().map(|p| (page.clone(), p.clone())));
+            self.stubborn.extend(stubborn);
         }
         Ok(best.told)
     }
@@ -1244,10 +1260,10 @@ impl Twin {
         still: impl Fn(&Sways) -> Unrest,
     ) -> Unrest {
         let (page, mut last) = (report::kind(&question.target), None);
-        for ask in 0..=SWAYS {
+        for ask in 0..=ORDERS {
             let mut left = still(&sways.lock().unwrap_or_else(|e| e.into_inner()));
             left.changed.retain(|d| !self.makes_anew(Some(&page), d));
-            if left.is_empty() || ask == SWAYS {
+            if left.is_empty() || ask == ORDERS || ask >= SWAYS && !left.changed.is_empty() {
                 return left;
             }
             let answer = self.send(question).await;
@@ -1272,8 +1288,8 @@ impl Twin {
     }
 
     /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A
-    /// read whose answer differs in company, in more than somebody expects, is asked once more alone, and only that
-    /// answer counts.
+    /// read whose answer differs in company is asked once more alone, and only that answer counts, unless nothing differs
+    /// but what somebody expects, or what such a page went on telling however often it was asked for.
     async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
         let began = Instant::now();
         if self.strict
@@ -1287,7 +1303,7 @@ impl Twin {
         if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
             && self.late.breathes()
         {
-            let gap = Duration::try_from_secs_f64((first.t0 - theirs) / 2.0).unwrap_or_default();
+            let gap = Duration::try_from_secs_f64(first.t0 - theirs).unwrap_or_default();
             tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
         }
         if let [only] = turn {
@@ -1309,8 +1325,11 @@ impl Twin {
                 if self.hearing.told.contains_key(&rec.no) {
                     self.heed(rec, &told.res);
                 }
-                let known = rec.fate != Fate::Unknown && self.as_expected(rec, &told.out.diffs);
-                if known || told.out.diffs.is_empty() {
+                let known = |d: &Diff| {
+                    self.stubborn_on.contains(&(report::kind(&rec.request.target), pair(d)))
+                        || self.as_expected(rec, std::slice::from_ref(d))
+                };
+                if told.out.diffs.is_empty() || rec.fate != Fate::Unknown && told.out.diffs.iter().all(known) {
                     self.times += told.out.times;
                     self.side_by_side += 1;
                     if !told.out.diffs.is_empty() {

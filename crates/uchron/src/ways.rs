@@ -212,11 +212,16 @@ impl Sway {
 
 /// The differences between two whole pages without those words that only changed places and are known to do so.
 pub fn but_for_order(diffs: Vec<Diff>, known: impl Fn(&[u8]) -> bool) -> Vec<Diff> {
-    let (mut changed, places) = apart(diffs);
-    if !words_of(&places).iter().all(|w| known(w)) {
-        changed.extend(places);
-    }
+    let (mut changed, places) = in_two(diffs, known);
+    changed.extend(places);
     changed
+}
+
+/// The same in two: what changed, and what is there still but in an order that is not known.
+fn in_two(diffs: Vec<Diff>, known: impl Fn(&[u8]) -> bool) -> (Vec<Diff>, Vec<Diff>) {
+    let (changed, places) = apart(diffs);
+    let new = !words_of(&places).iter().all(|w| known(w));
+    (changed, if new { places } else { Vec::new() })
 }
 
 /// The same for each kind of page.
@@ -234,6 +239,16 @@ impl Sways {
         let mut left = but_for_order(sway.to_count(&diffs), |w| sway.moved.contains(w));
         left.retain(|d| !sway.knows(d));
         left
+    }
+
+    /// The same, with what only changed places told apart.
+    pub fn left_apart(&self, target: &str, diffs: &[Diff]) -> Unrest {
+        let nothing = Sway::default();
+        let sway = self.0.get(&report::kind(target)).unwrap_or(&nothing);
+        let (mut changed, mut places) = in_two(sway.to_count(diffs), |w| sway.moved.contains(w));
+        changed.retain(|d| !sway.knows(d));
+        places.retain(|d| !sway.knows(d));
+        Unrest { changed, moved: words_of(&places) }
     }
 
     /// What of an answer that was gone later is none of its ways.

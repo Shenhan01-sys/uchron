@@ -450,7 +450,7 @@ impl Shop {
         let slip = self.dice.code(20);
         self.slips.insert(slip.clone());
         let mut icons = ["<i class=star>* 3</i>", "<i class=box># 12</i>"];
-        icons.rotate_left(self.dice.roll(2));
+        icons.rotate_left(usize::from(self.dice.roll(8) == 0)); // as rarely as Go does it
         let version = if matches!(self.patch, Patch::Renames | Patch::Repaints) { "1.1" } else { "1.0" };
         // A form's code in a link, behind the time, as real applications have it.
         let way_out =

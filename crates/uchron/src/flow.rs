@@ -61,9 +61,9 @@ const BUSY: &str = "another flow is running";
 const LAST_MOMENTS: usize = 4;
 const AGAIN_SLOWLY: &str = "this application works on after it answered, and a twin was asked too early: once more, with \
      more time after each write";
-/// How long the last requests may take to replay while every visitor waits.
+/// How long every visitor may wait at the last moment, while the last requests are replayed and judged.
 const LAST_LOOK: Duration = Duration::from_secs(20);
-const TOO_LONG: &str = "the last requests took too long to replay while visitors waited: nothing swapped";
+const TOO_LONG: &str = "the last requests took too long while visitors waited: nothing swapped";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
 /// How much of what a patch says is kept: the end of it.
@@ -155,11 +155,13 @@ struct Unpatched {
     window: Window,
     /// What the witness tells now one way and then another when it is asked the same again and again.
     sways: std::sync::Mutex<Sways>,
+    /// The one that was heard last. When the last requests raise the next doubt, it goes on from where it is.
+    second: Mutex<Option<Twin>>,
 }
 
 impl Unpatched {
     fn new(control: Twin, without: Option<Twin>, window: Window) -> Self {
-        Unpatched { control: control.strict(), without, window, sways: Default::default() }
+        Unpatched { control: control.strict(), without, window, sways: Default::default(), second: Mutex::new(None) }
     }
 
     fn swayed(&self) -> Sways {
@@ -265,8 +267,8 @@ impl Unpatched {
 
     /// What is left of these differences between two whole pages.
     async fn left(&self, question: &Request, diffs: &[Diff]) -> Vec<Diff> {
-        let still = |s: &Sways| Unrest { changed: s.left(&question.target, diffs.to_vec()), ..Unrest::default() };
-        self.unlike(question, still).await.changed
+        self.unlike(question, |s| s.left_apart(&question.target, diffs)).await;
+        self.swayed().left(&question.target, diffs.to_vec())
     }
 
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine.
@@ -454,14 +456,24 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
         }
     }
     let (mut apart, names) = (BTreeMap::new(), w.theirs());
+    let mut found = candidate.as_spared.lock().unwrap_or_else(|e| e.into_inner());
     for (no, c) in &changed {
         if candidate.explained.contains_key(no) {
             apart.insert(*no, Vec::new());
         } else if let Some(theirs) = clean.get(no).and_then(|w| w.response.as_ref())
             && let Some(mine) = &c.response
         {
+            let two = (Arc::downgrade(theirs), Arc::downgrade(mine));
+            if found.get(no).is_some_and(|(a, b)| a.ptr_eq(&two.0) && b.ptr_eq(&two.1)) {
+                apart.insert(*no, Vec::new());
+                continue;
+            }
             let diffs = candidate.apart(c.page().as_deref(), theirs, &names, mine, &unpatched.window);
-            apart.insert(*no, sways.left(&c.target, diffs));
+            let left = sways.left(&c.target, diffs);
+            if left.is_empty() {
+                found.insert(*no, two);
+            }
+            apart.insert(*no, left);
         }
     }
     unsteady(&mut changed, &mut apart);
@@ -826,15 +838,17 @@ impl Flow {
             if !slowly && early {
                 say(to, AGAIN_SLOWLY.to_string());
                 (slowly, ask.from) = (true, Start::Id(birth.point));
-                let twins = [&unpatched.control.id, &candidate.id];
-                let gone = twins.into_iter().chain(unpatched.without.as_ref().map(|w| &w.id)).map(|id| self.remove(id));
+                let second = unpatched.second.get_mut().take();
+                let twins = [&unpatched.control, &candidate].into_iter().chain(&unpatched.without).chain(&second);
+                let gone = twins.map(|twin| self.remove(&twin.id));
                 left_behind.extend(join_all(gone).await.into_iter().flatten());
                 continue;
             }
             break (birth, unpatched, candidate, ran, run);
         };
+        let second = unpatched.second.lock().await.take();
         let mut gone = vec![&unpatched.control.id];
-        gone.extend(unpatched.without.as_ref().map(|w| &w.id));
+        gone.extend(unpatched.without.iter().chain(&second).map(|w| &w.id));
         if !matches!(&ran, Ok(v) if v.swapped) {
             gone.push(&candidate.id);
         }
@@ -1179,6 +1193,7 @@ impl Flow {
         ways: WaysOut,
         finally: bool,
     ) -> Res<Last> {
+        let began = Instant::now();
         let until = match self.last_look(up, unpatched, Some(&mut *candidate)).await? {
             Ok(until) => until,
             Err(why) => return Ok(Last::No(why)),
@@ -1201,6 +1216,9 @@ impl Flow {
                 return Ok(Last::No(format!("while the gate was held at last: {why}: nothing swapped")));
             }
             false => return Ok(Last::Doubt),
+        }
+        if began.elapsed() > LAST_LOOK {
+            return Ok(Last::No(TOO_LONG.to_string()));
         }
         candidate.clock.set(up.clock.read().await?, false).await?;
         let same_way = ways.first().map(|(_, egress)| (TWIN_NET.to_string(), egress.clone()));
@@ -1251,9 +1269,19 @@ impl Flow {
         let Some(doubt) = unpatched.doubt(ask, candidate, &AT_LAST).await? else { return Ok(false) };
         let n = doubt.told.len();
         say(to, format!("the patched twin answers {n} requests otherwise no more: another unpatched one is heard"));
-        let second = match self.full().await? {
-            Some(full) => return Err(full.into()),
-            None => self.bear(birth, self.next_run(), &["second"]).await?.pop().ok_or("a twin was not born")?,
+        let first = doubt.told.keys().next().copied().unwrap_or_default();
+        let there = unpatched.second.lock().await.take();
+        let second = match there {
+            Some(second) if second.next <= first => second,
+            passed => {
+                if let Some(passed) = passed {
+                    self.remove(&passed.id).await;
+                }
+                if let Some(full) = self.full().await? {
+                    return Err(full.into());
+                }
+                self.bear(birth, self.next_run(), &["second"]).await?.pop().ok_or("a twin was not born")?
+            }
         };
         let mut second = unpatched.listening(ask, candidate, &doubt, second);
         let lived = async {
@@ -1261,9 +1289,13 @@ impl Flow {
             second.catch_up(&self.tail, doubt.until).await
         }
         .await;
-        self.remove(&second.id).await;
-        lived?;
         let heard = second.heard();
+        // Only a swap comes to another last moment.
+        match ask.swap && lived.is_ok() {
+            true => *unpatched.second.lock().await = Some(second),
+            false => drop(self.remove(&second.id).await),
+        }
+        lived?;
         say(to, format!("it answered {} of them just as the patched one did", heard.len()));
         unpatched.agree(ask, candidate, &doubt.told, &heard);
         // What it told at one request may explain what the patched one told at another.

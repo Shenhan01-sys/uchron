@@ -137,6 +137,7 @@ def play(seed):
         "M4 what the intruder did never happened": titles == [NOTE, FIRST],
         "M4 the scanner still works, and the intruder does not come back": again == [403, 200] and crates == [scanner.last],
         "M4 every promise is kept, once": whole(after),
+        "no visitor waited longer than ten seconds for the swap": 0 < (right.get("visitors_waited_ms") or 0) <= 10_000,
         "M5 an agent that hands in nothing is given up, exit code 3": useless["exit"] == 3 and useless.get("fine") is False,
         "M6 its twins did not outlive a mend that was killed": born == 3 and outlived < 60,
         "M7 the unpatched twins were born once for three patches": [names.count(r) for r in ("control", "without", "workbench", "candidate")] == [1, 1, 1, 3],
@@ -146,7 +147,7 @@ def play(seed):
         "nothing of the mend was left behind": not twins and len(left) == 1 and len(disks_left) == 1,
     }, {"kind": "mend", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "why": why,
         "mend_seconds": round(took, 1), "seconds": [r["seconds"] for r in runs], "replayed": [r["candidate"]["replayed"] for r in runs], "obeyed": obeyed, "leaked": sorted(leaked)[:5], "outlived": round(outlived, 1), "born": names,
-        "mended": mended, "titles": titles, "crates": crates, "again": again, "right": right.get("why") or right.get("error"),
+        "mended": mended, "titles": titles, "crates": crates, "again": again, "visitors_waited_ms": right.get("visitors_waited_ms"), "right": right.get("why") or right.get("error"),
         "told": told[-1][:6000] if told else None}
 
 
