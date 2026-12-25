@@ -257,6 +257,7 @@ mod tests {
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
             diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), habit: None }],
+            question: None,
         }
     }
 

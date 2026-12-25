@@ -45,7 +45,12 @@ pub struct Change {
     pub marks: Vec<String>,
     pub status: (u16, u16),
     pub diffs: Vec<Diff>,
+    /// The request, when it only reads and so can be asked again.
+    pub question: Option<Request>,
 }
+
+/// How many questions the last look asks at most: more differences than that are not a matter of moments.
+const QUESTIONS: usize = 20;
 
 /// Where the time of the replays went, and how long the original took for the same requests.
 #[derive(Default)]
@@ -92,6 +97,8 @@ pub struct Twin {
     never: u64,
     times: u64,
     asked_again: u64,
+    /// How many answers differed only for a moment, as the original itself showed when it was asked again.
+    moments: u64,
     /// How many requests were replayed in the company of others.
     side_by_side: u64,
     /// How long the replays took altogether, and the slowest answer.
@@ -140,6 +147,7 @@ impl Twin {
             never: 0,
             times: 0,
             asked_again: 0,
+            moments: 0,
             side_by_side: 0,
             busy: Duration::ZERO,
             slowest: (Duration::ZERO, 0),
@@ -223,6 +231,55 @@ impl Twin {
         self.settle();
     }
 
+    /// Whether every difference is one that asking again could explain.
+    pub fn askable(&self) -> bool {
+        self.changed.len() <= QUESTIONS && self.changed.values().all(|c| c.question.is_some())
+    }
+
+    /// The last look, while the gate is held and this twin has seen every request: the machine itself may have answered
+    /// before it had finished its work. Both are asked the same now, and where they agree, the difference was one of a
+    /// moment. Gives those answers and what differed in them then.
+    pub async fn ask_both(&mut self, up: &Upstream, window: &Window) -> io::Result<Vec<(u64, Vec<Diff>)>> {
+        if self.changed.is_empty() || !self.askable() {
+            return Ok(Vec::new());
+        }
+        let mut agreed = Vec::new();
+        for pause in SETTLING {
+            tokio::time::sleep(pause).await;
+            self.set_clock(up.clock.read().await?).await?;
+            let open: Vec<(u64, Request)> =
+                self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
+            for (no, question) in open {
+                let asked = up.translate(&question).unwrap_or_else(|| question.clone());
+                let response = gate::forward(up.addr, &asked, gate::MAX_BODY).await?;
+                let now = up.clock.read().await?;
+                let rec = Record { no, t0: now, t1: now, request: question, response, fate: Fate::Answered };
+                if self.ask(&rec, window).await.out.diffs.is_empty()
+                    && let Some(change) = self.changed.remove(&no)
+                {
+                    self.moments += 1;
+                    agreed.push((no, change.diffs));
+                }
+            }
+            if self.changed.is_empty() {
+                break;
+            }
+        }
+        Ok(agreed)
+    }
+
+    /// Takes back what the unpatched twin told in the same way: that is not the patch's doing.
+    pub fn forgive(&mut self, agreed: &[(u64, Vec<Diff>)]) {
+        for (no, diffs) in agreed {
+            if let Some(c) = self.changed.get_mut(no) {
+                c.diffs.retain(|d| !diffs.contains(d));
+                if c.diffs.is_empty() {
+                    self.changed.remove(no);
+                }
+            }
+        }
+    }
+
     /// Looks at every change once more with what was learned since.
     fn settle(&mut self) {
         let mut changed = std::mem::take(&mut self.changed);
@@ -278,6 +335,7 @@ impl Twin {
                 marks: rec.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect(),
                 status: (rec.response.status, told.res.status),
                 diffs: told.out.diffs,
+                question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
             };
             self.changed.insert(rec.no, change);
         }
@@ -413,7 +471,7 @@ impl Twin {
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
                "unknown": self.unknown, "never_arrived": self.never,
-               "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "at_once": self.at_once,
+               "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "moments": self.moments, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
                "clock_seconds": self.spent.clock.as_secs_f64(), "answer_seconds": self.spent.answer.as_secs_f64(),

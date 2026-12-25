@@ -734,6 +734,7 @@ mod tests {
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status: (200, 404),
             diffs: vec![crate::compare::Diff { was: "a".into(), now: "b".into(), habit: None }],
+            question: None,
         }
     }
 

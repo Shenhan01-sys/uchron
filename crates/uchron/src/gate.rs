@@ -54,7 +54,7 @@ impl Upstream {
     }
 
     /// The request as this machine must get it: a visitor's token from an earlier machine becomes this one's.
-    fn translate(&self, req: &Request) -> Option<Request> {
+    pub fn translate(&self, req: &Request) -> Option<Request> {
         let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         if tokens.is_empty() {
             return None;
