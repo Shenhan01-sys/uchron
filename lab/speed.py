@@ -17,8 +17,8 @@ WAYS = {"one at a time": ["--at-once", "1"], "side by side": []}
 
 def catching_up(report):
     """Seconds from the patch being in to both twins having caught up."""
-    at = {word: next((t for t, said in report.get("steps") or [] if word in said), None) for word in ("is patched", "caught up")}
-    return None if None in at.values() else round(at["caught up"] - at["is patched"], 2)
+    at = {word: next((t for t, said in report.get("steps") or [] if word in said), None) for word in ("is patched", "requests replayed")}
+    return None if None in at.values() else round(at["requests replayed"] - at["is patched"], 2)
 
 
 def told(twin):
