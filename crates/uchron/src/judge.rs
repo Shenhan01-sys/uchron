@@ -44,8 +44,8 @@ pub struct Judged {
     /// The attack's requests, and those of them the patched twin answered otherwise.
     pub attack: Vec<u64>,
     pub fended: Vec<u64>,
-    /// How many answers differ only because the attack never happened.
-    pub undone: u64,
+    /// The answers that differ because the attack never happened.
+    pub undone: Vec<u64>,
     /// Where the attack's work still shows.
     pub shows: Vec<u64>,
 }
@@ -113,7 +113,7 @@ pub fn judge(
                 true if named(no, c) => {}
                 true => j.shows.push(*no),
                 false => {
-                    j.undone += 1;
+                    j.undone.push(*no);
                     // Somebody honest got an answer then and an error now: their work may have stood on the intruder's.
                     if c.status.0 < 400 && c.status.1 >= 400 && own.is_empty() && !named(no, c) {
                         lost.push(*no);
@@ -205,7 +205,7 @@ pub mod tests {
     fn a_patch_after_which_the_attack_never_happened_needs_nobody_to_accept_anything() {
         let j = verdict(vec![fended(), (5, page("contested")), (8, page("contested"))], "none");
         assert!(j.against.is_empty() && j.unexpected.is_empty() && j.expected.is_empty(), "{:?}", j.against);
-        assert_eq!(j.undone, 2);
+        assert_eq!(j.undone, [5, 8]);
     }
 
     #[test]
@@ -239,9 +239,13 @@ pub mod tests {
             )
         };
         let j = told(part("28.4.0", "28.5.0"));
-        assert_eq!((j.undone, j.unexpected.keys().copied().collect::<Vec<_>>(), j.shows.len()), (2, vec![8], 0));
+        assert_eq!((j.undone.len(), j.unexpected.keys().copied().collect::<Vec<_>>(), j.shows.len()), (2, vec![8], 0));
         let j = told(part("contested", "intruder"));
-        assert_eq!((j.undone, j.unexpected.len(), j.shows.as_slice()), (1, 0, &[8][..]), "the attack's own words");
+        assert_eq!(
+            (j.undone.len(), j.unexpected.len(), j.shows.as_slice()),
+            (1, 0, &[8][..]),
+            "the attack's own words"
+        );
     }
 
     #[test]
@@ -268,7 +272,7 @@ pub mod tests {
     fn with_no_attack_named_every_change_is_the_patchs_own() {
         let candidate = BTreeMap::from([(5, page("contested"))]);
         let j = judge(&candidate, None, &[], &[]);
-        assert_eq!((j.unexpected.len(), j.undone, j.against.len()), (1, 0, 1));
+        assert_eq!((j.unexpected.len(), j.undone.len(), j.against.len()), (1, 0, 1));
         assert!(judge(&BTreeMap::new(), None, &[], &[]).against.is_empty(), "nothing changed needs nothing accepted");
     }
 }

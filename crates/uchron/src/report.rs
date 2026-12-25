@@ -6,6 +6,7 @@
 //! so are changes of nothing but blanks. What else changed on such a page is told apart from them.
 
 use crate::{
+    Res,
     compare::{Diff, SHOWN},
     judge::Judged,
     points::shown,
@@ -13,7 +14,27 @@ use crate::{
     twin::Change,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
+
+/// The number of the newest report in a folder, or 0. A gate that starts again goes on after it.
+pub fn last_run(reports: &Path) -> u64 {
+    let names = std::fs::read_dir(reports).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok());
+    names.filter_map(|n| n.strip_prefix("run-")?.strip_suffix(".json")?.parse().ok()).max().unwrap_or(0)
+}
+
+/// The report of one run, or of the newest. It needs no gate: reports are files beside the journal.
+pub fn read(reports: &Path, run: Option<u64>) -> Res<Value> {
+    let run = match run.unwrap_or_else(|| last_run(reports)) {
+        0 => return Err(format!("no report yet in {}", reports.display()).into()),
+        run => run,
+    };
+    let file = reports.join(format!("run-{run}.json"));
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
 
 /// How many request numbers the text names before it only counts the rest.
 const NAMED: usize = 5;
@@ -506,5 +527,19 @@ mod tests {
         );
         r["control"]["changed"] = json!(1);
         assert!(text(&r).contains("DO NOT TRUST"));
+    }
+
+    #[test]
+    fn a_new_gate_goes_on_after_the_newest_report() {
+        let dir = std::env::temp_dir().join(format!("uchron-reports-{}", std::process::id()));
+        assert_eq!(last_run(&dir), 0);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["run-2.json", "run-10.json", "run-x.json", "notes"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        assert_eq!(last_run(&dir), 10);
+        assert_eq!((read(&dir, None).unwrap(), read(&dir, Some(2)).unwrap()), (json!({}), json!({})));
+        assert!(read(&dir, Some(3)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,6 +10,7 @@ mod compare;
 mod control;
 mod flow;
 mod gate;
+mod html;
 mod http1;
 mod journal;
 mod judge;
@@ -51,13 +52,13 @@ usage:
                         [--with FILE]... [--tries 5] [--looks 20] [--json]
   uchron undo <machine>
   uchron keep <machine>
-  uchron report <machine> [--json]
+  uchron report <machine> [--run N] [--json|--html FILE]
   uchron hold <machine> --for MS
   uchron status <machine>
   uchron version
 
 Every command takes --data DIR: the machine's journal, control socket and reports, ~/.uchron/<machine>
-unless given. Every command but watch asks the running watch.
+unless given. Every command but watch and report asks the running watch.
 
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
 It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
@@ -159,7 +160,7 @@ async fn main() {
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
         Some("hold") => hold(rest).await,
-        Some("report") => report(rest).await,
+        Some("report") => report(rest),
         Some("points") => list(rest).await,
         Some("requests") => requests(rest).await,
         Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
@@ -327,15 +328,15 @@ async fn simple(command: &str, raw: &[String]) -> Res<()> {
     talk(&a.data(a.word(0, "machine")?), command).await
 }
 
-/// The newest report, for a person to read, or as it is with --json.
-async fn report(raw: &[String]) -> Res<()> {
+/// The newest report, for a person to read: as text, as a page of its own with --html, or as it is with --json.
+fn report(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw)?;
-    let dir = a.data(a.word(0, "machine")?);
-    let r = control::ask(&dir.join("control.sock"), "report", |_| ()).await?;
-    match r.get("error").and_then(Value::as_str) {
-        Some(e) if r.get("run").is_none() => return Err(e.into()),
+    let run = a.flag("run").map(str::parse::<u64>).transpose()?;
+    let r = report::read(&a.data(a.word(0, "machine")?).join("reports"), run)?;
+    match a.flag("html").map(Path::new) {
         _ if a.flag("json").is_some() => println!("{r}"),
-        _ => println!("{}", report::text(&r)),
+        Some(file) => std::fs::write(file, html::page(&r)).map_err(|e| format!("{}: {e}", file.display()))?,
+        None => println!("{}", report::text(&r)),
     }
     Ok(())
 }

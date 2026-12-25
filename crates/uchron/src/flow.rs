@@ -245,12 +245,6 @@ pub struct Flow {
     trouble: std::sync::Mutex<Option<String>>,
 }
 
-/// The number of the newest report in a folder, so that a gate that starts again never writes over an earlier one.
-fn last_run(reports: &Path) -> u64 {
-    let names = std::fs::read_dir(reports).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok());
-    names.filter_map(|n| n.strip_prefix("run-")?.strip_suffix(".json")?.parse().ok()).max().unwrap_or(0)
-}
-
 impl Flow {
     /// `kept` is the machine that a swap of an earlier gate replaced, when it still waits.
     pub fn new(
@@ -275,7 +269,7 @@ impl Flow {
             trouble: std::sync::Mutex::new(None),
             in_use: std::sync::Mutex::new(None),
             kept: Mutex::new(kept),
-            runs: AtomicU64::new(last_run(&reports)),
+            runs: AtomicU64::new(report::last_run(&reports)),
             reports,
         }
     }
@@ -597,7 +591,7 @@ impl Flow {
         report["candidate"]["groups"] = json!(report::judged(&judged));
         if unpatched.without.is_some() {
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack, "fended": judged.fended,
-                "undone": judged.undone, "shows": judged.shows});
+                "undone": judged.undone.len(), "healed": judged.undone, "shows": judged.shows});
         }
         match ran {
             Ok(v) => {
@@ -1044,33 +1038,11 @@ impl Flow {
         say(to, format!("{} is cleared away; the swap is final", kept.old.name));
         Ok(json!({"kept": self.gate.upstream().name, "removed": kept.old.name, "left_behind": left}))
     }
-
-    /// The newest report.
-    pub fn last_report(&self) -> Res<Value> {
-        let newest = std::fs::read_dir(&self.reports)
-            .map_err(|_| "no report yet")?
-            .filter_map(Result::ok)
-            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-            .ok_or("no report yet")?;
-        Ok(serde_json::from_slice(&std::fs::read(newest.path())?)?)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_new_gate_goes_on_after_the_newest_report() {
-        let dir = std::env::temp_dir().join(format!("uchron-reports-{}", std::process::id()));
-        assert_eq!(last_run(&dir), 0);
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["run-2.json", "run-10.json", "run-x.json", "notes"] {
-            std::fs::write(dir.join(name), "{}").unwrap();
-        }
-        assert_eq!(last_run(&dir), 10);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn a_replay_of_nothing_proves_nothing() {

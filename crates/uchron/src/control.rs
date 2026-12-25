@@ -55,11 +55,10 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "exam" | "undo" | "keep" | "report", None) => json!({"error":
+            ("point" | "points" | "requests" | "patch" | "exam" | "undo" | "keep", None) => json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
-            ("report", Some(flow)) => flow.last_report().unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("exam", Some(flow)) => match exam(flow, rest, &mut lines, &mut wr).await {
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
