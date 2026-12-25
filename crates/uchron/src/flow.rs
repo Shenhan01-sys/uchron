@@ -535,6 +535,7 @@ impl Flow {
                 return Err("the twins did not catch up with live traffic within 15 minutes".into());
             }
         }
+        candidate.learn_from(control);
         let (changed_c, changed_k) = (control.changed.len(), candidate.changed.len());
         say(
             to,
@@ -571,6 +572,7 @@ impl Flow {
                 // The gate is closed: every request there will be until it opens is in the journal now.
                 let until = self.complete().await?;
                 tokio::try_join!(c.catch_up(&self.tail, until), k.catch_up(&self.tail, until))?;
+                k.learn_from(c);
                 if until != self.gate.next_number() {
                     return Res::Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
                 }
@@ -731,7 +733,7 @@ mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status: (200, 404),
-            diffs: vec![("a".into(), "b".into())],
+            diffs: vec![crate::compare::Diff { was: "a".into(), now: "b".into(), habit: None }],
         }
     }
 

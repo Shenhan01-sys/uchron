@@ -6,7 +6,7 @@
 
 use crate::{
     clock::Clock,
-    compare::{self, Outcome, Window},
+    compare::{self, Diff, Habit, Outcome, Window},
     gate::{self, Upstream},
     http1::{Request, Response},
     record::{Fate, Record, Tail},
@@ -15,7 +15,7 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::SocketAddr,
     pin::Pin,
@@ -26,6 +26,14 @@ use tokio::sync::Mutex;
 
 /// How many requests go into one turn at most, so that a turn's answers fit in memory.
 const LONGEST_TURN: usize = 64;
+/// How long a twin is given, in steps, to finish what earlier requests set off, when an answer differs. Applications do
+/// part of their work after they answered, and the visitor who asked back then left them more time than a replay does.
+const SETTLING: [Duration; 4] =
+    [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(200), Duration::from_millis(500)];
+/// How often one question is asked in a row to see what the application makes anew for every answer.
+const IN_A_ROW: usize = 4;
+/// After so many answers that stayed different however long they were given, no other is given any time.
+const IN_VAIN: usize = 50;
 
 pub type Tokens = HashMap<Vec<u8>, Vec<u8>>;
 
@@ -36,7 +44,7 @@ pub struct Change {
     /// The request's header names in lower case, so that `--accept header:NAME` can tell whose request it was.
     pub marks: Vec<String>,
     pub status: (u16, u16),
-    pub diffs: Vec<(String, String)>,
+    pub diffs: Vec<Diff>,
 }
 
 /// Where the time of the replays went, and how long the original took for the same requests.
@@ -51,7 +59,7 @@ struct Spent {
 /// One answer of this machine, compared with the original's.
 struct Told {
     out: Outcome,
-    status: u16,
+    res: Response,
     answer: Duration,
     compare: Duration,
 }
@@ -67,6 +75,11 @@ pub struct Twin {
     pub clock: Clock,
     /// The original's random tokens and this machine's in their place.
     tokens: Slot<Tokens>,
+    /// What this machine makes anew for every answer, so that it tells nothing.
+    restless: HashSet<Habit>,
+    /// What stayed different although it was given time.
+    stubborn: HashSet<(String, String)>,
+    in_vain: usize,
     /// How many reads are replayed at once.
     at_once: usize,
     /// The next request to replay.
@@ -116,6 +129,9 @@ impl Twin {
             addr,
             clock,
             tokens: Slot::new(Tokens::new()),
+            restless: HashSet::new(),
+            stubborn: HashSet::new(),
+            in_vain: 0,
             at_once: 1,
             next,
             changed: BTreeMap::new(),
@@ -185,8 +201,36 @@ impl Twin {
         };
         let (answer, read) = (sent.elapsed(), Instant::now());
         let mut out = compare::answers(&rec.response, &res, window);
-        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).extend(out.tokens.drain(..));
-        Told { out, status: res.status, answer, compare: read.elapsed() }
+        {
+            let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            for (x, y) in out.tokens.drain(..) {
+                tokens.extend(compare::beginnings(&x, &y));
+                tokens.insert(x, y);
+            }
+            out.diffs.retain(|d| !compare::shortened(d.was.as_bytes(), d.now.as_bytes(), &tokens));
+        }
+        out.diffs.retain(|d| !self.makes_anew(d));
+        Told { out, res, answer, compare: read.elapsed() }
+    }
+
+    fn makes_anew(&self, d: &Diff) -> bool {
+        d.habit.as_ref().is_some_and(|h| self.restless.contains(h))
+    }
+
+    /// What the unpatched twin makes anew, the patched one may as well.
+    pub fn learn_from(&mut self, other: &Twin) {
+        self.restless.extend(other.restless.iter().cloned());
+        self.settle();
+    }
+
+    /// Looks at every change once more with what was learned since.
+    fn settle(&mut self) {
+        let mut changed = std::mem::take(&mut self.changed);
+        changed.retain(|_, c| {
+            c.diffs.retain(|d| !self.makes_anew(d));
+            !c.diffs.is_empty()
+        });
+        self.changed = changed;
     }
 
     /// One visitor's reads, in their order.
@@ -223,18 +267,8 @@ impl Twin {
             return Ok(());
         }
         if !told.out.diffs.is_empty() && !gate::writes(&rec.request.method) {
-            // The page may have been made right as a second or a minute turned: ask again at each later second of
-            // the span the original took.
-            for second in (rec.t0.floor() as i64 + 1)..=(rec.t1.floor() as i64) {
-                self.set_clock(second as f64 + 0.001).await?;
-                let again = self.ask(rec, window).await;
-                self.count(rec.no, &again);
-                if again.out.diffs.is_empty() {
-                    told = again;
-                    self.asked_again += 1;
-                    break;
-                }
-            }
+            told = self.once_more(rec, window, told).await?;
+            self.asked_again += u64::from(told.out.diffs.is_empty());
         }
         self.times += told.out.times;
         if !told.out.diffs.is_empty() {
@@ -242,12 +276,54 @@ impl Twin {
                 method: rec.request.method.clone(),
                 target: rec.request.target.clone(),
                 marks: rec.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect(),
-                status: (rec.response.status, told.status),
+                status: (rec.response.status, told.res.status),
                 diffs: told.out.diffs,
             };
             self.changed.insert(rec.no, change);
         }
         Ok(())
+    }
+
+    /// Asks a read whose answer differs again, for it may have differed only because the page was made right as a second
+    /// or a minute turned, because the application was still at work on what an earlier request set off, or because it
+    /// makes a part of the page anew every time. Gives the last answer.
+    async fn once_more(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Told> {
+        for second in (rec.t0.floor() as i64 + 1)..=(rec.t1.floor() as i64) {
+            self.set_clock(second as f64 + 0.001).await?;
+            let again = self.ask(rec, window).await;
+            self.count(rec.no, &again);
+            if again.out.diffs.is_empty() {
+                return Ok(again);
+            }
+        }
+        self.set_clock(rec.t0).await?;
+        let pair = |d: &Diff| (d.was.clone(), d.now.clone());
+        for pause in SETTLING {
+            if self.in_vain >= IN_VAIN || told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d))) {
+                return Ok(told);
+            }
+            tokio::time::sleep(pause).await;
+            told = self.ask(rec, window).await;
+            self.count(rec.no, &told);
+            if told.out.diffs.is_empty() {
+                return Ok(told);
+            }
+        }
+        // It had its time. What still differs from one answer to the next now is made anew for each.
+        for _ in 0..IN_A_ROW {
+            let again = self.ask(rec, window).await;
+            self.count(rec.no, &again);
+            let own = compare::answers(&told.res, &again.res, window);
+            self.restless.extend(own.diffs.into_iter().filter_map(|d| d.habit));
+            told = again;
+            told.out.diffs.retain(|d| !self.makes_anew(d));
+            if told.out.diffs.is_empty() {
+                return Ok(told);
+            }
+        }
+        self.in_vain += 1;
+        self.stubborn.extend(told.out.diffs.iter().map(pair));
+        Ok(told)
     }
 
     /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A
@@ -308,6 +384,7 @@ impl Twin {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+        self.settle();
         Ok(())
     }
 
@@ -326,13 +403,17 @@ impl Twin {
             .take(50)
             .map(|(no, c)| {
                 json!({"no": no, "method": c.method, "target": c.target.chars().take(120).collect::<String>(),
-                       "status": [c.status.0, c.status.1], "first": c.diffs.first().map(|(a, b)| json!([a, b])),
+                       "status": [c.status.0, c.status.1], "first": c.diffs.first().map(|d| json!([d.was, d.now])),
                        "differences": c.diffs.len()})
             })
             .collect();
+        let text = String::from_utf8_lossy;
+        let mut anew: Vec<String> =
+            self.restless.iter().map(|(label, shape)| format!("{} {}", text(label), text(shape))).collect();
+        anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
                "unknown": self.unknown, "never_arrived": self.never,
-               "timestamps_explained": self.times, "asked_again": self.asked_again, "at_once": self.at_once,
+               "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
                "clock_seconds": self.spent.clock.as_secs_f64(), "answer_seconds": self.spent.answer.as_secs_f64(),
@@ -473,7 +554,7 @@ mod tests {
             t.poll().unwrap();
             t.complete
         };
-        assert_eq!(until, 5, "every request is whole in the journal");
+        assert_eq!(until, gate.requests(), "every request is whole in the journal");
         let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0);
         twin.catch_up(&tail, until).await.unwrap();
         twin
@@ -581,6 +662,59 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A page tells how long it took, other at every answer, and how many were sold, some of it only a while later:
+    /// `GET /page/LATE` counts what was sold more than LATE ms ago. A patched one counts one too many.
+    async fn slow_books(seed: u64, patched: bool) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut rng, mut sold) = (seed, Vec::new());
+            while let Ok((s, _)) = listener.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let mut rd = Reader::new(rd);
+                let Ok(Some(head)) = rd.request_head().await else { continue };
+                let Ok(req) = rd.request_body(head, 1 << 20).await else { continue };
+                ticket(&mut rng);
+                let body = match req.target.strip_prefix("/page/") {
+                    None => {
+                        sold.push(Instant::now());
+                        "sold".to_string()
+                    }
+                    Some(late) => {
+                        let late = Duration::from_millis(late.parse().unwrap());
+                        let n = sold.iter().filter(|at| at.elapsed() >= late).count() + usize::from(patched);
+                        format!("<p>Sold: <b>{n}</b></p><p>Page: <b>{}ms</b></p>", 10 + rng % 90)
+                    }
+                };
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = wr.write_all(answer.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn what_is_made_anew_or_comes_late_is_no_change_but_the_value_beside_it_is() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-anew", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = slow_books(1, false).await;
+        let up = Upstream::new("anew".into(), String::new(), original, Clock::new(clock, 2));
+        let (journal, _) = Journal::open(&dir, "anew", &up.is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
+        gate.pass(&ask("POST", "/sell")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // the visitor thinks, and the shop finishes its books
+        gate.pass(&ask("GET", "/page/150")).await;
+        gate.pass(&ask("GET", "/page/0")).await;
+        let same = replayed(&gate, slow_books(2, false).await, clock).await;
+        assert_eq!((same.replayed, same.changed.len()), (3, 0), "{:?}", same.summary());
+        assert_eq!(same.summary()["made_anew"], json!(["Page: #ms"]));
+        let patched = replayed(&gate, slow_books(3, true).await, clock).await;
+        assert_eq!(patched.changed.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        let diffs = &patched.changed[&2].diffs;
+        assert_eq!((diffs.len(), diffs[0].was.as_str(), diffs[0].now.as_str()), (1, "1", "2"));
     }
 
     #[tokio::test]

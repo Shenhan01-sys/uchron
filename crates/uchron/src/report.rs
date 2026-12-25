@@ -40,7 +40,7 @@ fn kind(target: &str) -> String {
 }
 
 /// What was one way in the machine's answer and another way in the twin's.
-type Differences<'a> = Vec<&'a (String, String)>;
+type Differences<'a> = Vec<(&'a str, &'a str)>;
 
 #[derive(PartialEq, Eq, Hash, Clone)]
 enum Key<'a> {
@@ -55,7 +55,7 @@ fn client(c: &Change) -> Vec<&str> {
 }
 
 fn differences(c: &Change) -> Differences<'_> {
-    c.diffs.iter().collect::<BTreeSet<_>>().into_iter().collect()
+    c.diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// The longest beginning all of them share.
@@ -117,7 +117,7 @@ pub fn groups(changed: &BTreeMap<u64, Change>) -> Vec<Value> {
             let mine: Vec<&str> = client(example).into_iter().filter(|h| !shared.contains(h)).collect();
             let value = json!({
                 "what": what, "count": numbers.len(), "status": [example.status.0, example.status.1],
-                "only_these_carry": mine, "first": first, "example": example.diffs.first().map(|(a, b)| json!([a, b])),
+                "only_these_carry": mine, "first": first, "example": example.diffs.first().map(|d| json!([d.was, d.now])),
                 "accept": accept, "requests": numbers,
             });
             (members.len(), first, value)
@@ -202,6 +202,13 @@ pub fn text(r: &Value) -> String {
             ),
         );
     }
+    let anew: Vec<&str> = candidate["made_anew"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !anew.is_empty() {
+        out.push(format!(
+            "  left out what the application makes anew for every answer: {}",
+            short(&anew.join(", "), WIDE)
+        ));
+    }
     let groups = candidate["groups"].as_array().cloned().unwrap_or_default();
     if changed(candidate) == 0 {
         out.push("  patched  the patched twin answered exactly as the machine did".into());
@@ -241,6 +248,7 @@ pub fn text(r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compare::Diff;
 
     fn change(method: &str, target: &str, status: (u16, u16), marks: &[&str], diff: (&str, &str)) -> Change {
         Change {
@@ -248,7 +256,7 @@ mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
-            diffs: vec![(diff.0.into(), diff.1.into())],
+            diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), habit: None }],
         }
     }
 

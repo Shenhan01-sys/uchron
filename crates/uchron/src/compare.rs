@@ -1,10 +1,13 @@
 //! Tells apart a twin that answered differently from one whose answer differs only because the moment differs: a
-//! fresh random token, or a timestamp that falls inside the time the original request took.
+//! fresh random token, or a timestamp that falls inside the time the original request took. What an application makes
+//! anew for every answer, such as how long it worked on the page, is told apart by its label and its shape: a
+//! [`Habit`], which a twin has when its own two answers to one question differ there.
 //!
 //! Only the status, the Location, Content-Type and Set-Cookie headers, and the body are compared. Other headers,
 //! such as Date, differ between any two answers.
 
 use crate::http1::Response;
+use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -41,6 +44,39 @@ impl Window {
         let (u, v) = (u.min(v), u.max(v));
         v <= *self.reach.read().unwrap_or_else(|e| e.into_inner()).get(&u).unwrap_or(&u)
     }
+
+    fn explains(&self, x: Moment, y: Moment) -> bool {
+        match (x, y) {
+            (Moment::Exact(u), Moment::Exact(v)) => self.same(u, v),
+            // Whichever zone the application tells its time in, that is a quarter of an hour's multiple off.
+            (Moment::Local(u), Moment::Local(v)) => {
+                (u - v).abs() < QUARTER && (-56..=56).any(|q| self.same(u + q * QUARTER, v + q * QUARTER))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A time as an application writes it.
+#[derive(Clone, Copy)]
+enum Moment {
+    /// Seconds since the epoch.
+    Exact(i64),
+    /// The same, but by a clock on some wall.
+    Local(i64),
+}
+
+const QUARTER: i64 = 900;
+
+/// The label a value stands behind, and the value's shape: `Page` and `#ms` for `Page: <strong>13ms</strong>`.
+pub type Habit = (Vec<u8>, Vec<u8>);
+
+/// One difference nothing explains: the original's part and the twin's, cut short when they are long.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Diff {
+    pub was: String,
+    pub now: String,
+    pub habit: Option<Habit>,
 }
 
 /// What one comparison found.
@@ -48,8 +84,7 @@ impl Window {
 pub struct Outcome {
     /// Random tokens of the original and the twin's matching ones, to be swapped in later requests.
     pub tokens: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Differences nothing explains: the original's part and the twin's.
-    pub diffs: Vec<(String, String)>,
+    pub diffs: Vec<Diff>,
     /// Timestamps that differ only inside a request's span.
     pub times: u64,
 }
@@ -66,14 +101,43 @@ fn word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Runs of letters, digits, `_` and `-`, and every other byte on its own.
+/// How long the date with a time of day at the start of `b` is, if there is one, fraction and zone included.
+fn date_length(b: &[u8]) -> Option<usize> {
+    const FORM: &[u8] = b"0000-00-00T00:00:00";
+    let fits = |(have, form): (&u8, &u8)| match form {
+        b'0' => have.is_ascii_digit(),
+        b'T' => *have == b'T' || *have == b' ',
+        _ => have == form,
+    };
+    if b.len() < FORM.len() || !b.iter().zip(FORM).all(fits) {
+        return None;
+    }
+    let digits = |from: usize| b[from..].iter().take_while(|d| d.is_ascii_digit()).count();
+    let mut end = FORM.len();
+    if b.get(end) == Some(&b'.') && digits(end + 1) > 0 {
+        end += 1 + digits(end + 1);
+    }
+    match b.get(end) {
+        Some(b'Z') => end += 1,
+        Some(b'+' | b'-') if digits(end + 1) == 2 && b.get(end + 3) == Some(&b':') && digits(end + 4) == 2 => end += 6,
+        Some(b'+' | b'-') if digits(end + 1) == 4 => end += 5,
+        _ => {}
+    }
+    Some(end).filter(|end| !b.get(*end).is_some_and(|b| word_byte(*b)))
+}
+
+/// Dates with their time of day, runs of letters, digits, `_` and `-`, with a full stop between two digits, and every
+/// other byte on its own.
 fn words(b: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
         let start = i;
-        if word_byte(b[i]) {
-            while i < b.len() && word_byte(b[i]) {
+        if let Some(n) = b[i].is_ascii_digit().then(|| date_length(&b[i..])).flatten() {
+            i += n;
+        } else if word_byte(b[i]) {
+            let digit = |at: usize| b.get(at).is_some_and(u8::is_ascii_digit);
+            while i < b.len() && (word_byte(b[i]) || (b[i] == b'.' && digit(i - 1) && digit(i + 1))) {
                 i += 1;
             }
         } else {
@@ -84,14 +148,73 @@ fn words(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// What a value looks like when only its numbers change: a number with at most a short unit, or a short code.
+fn shape(value: &[u8]) -> Option<Vec<u8>> {
+    let number = value.iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+    let unit = &value[number..];
+    if number > 0 && unit.len() <= 3 && unit.iter().all(|b| b.is_ascii_alphabetic() || *b >= 0x80) {
+        return Some([b"#", unit].concat());
+    }
+    let mixed = value.iter().any(u8::is_ascii_digit) && value.iter().any(u8::is_ascii_alphabetic);
+    (mixed && value.len() >= 6 && value.iter().all(|b| word_byte(*b))).then(|| format!("~{}", value.len()).into_bytes())
+}
+
+/// The nearest word before `at` that a person would read as a name for what stands there, with the signs between the
+/// two. Tags are looked through, or every cell of a table would have the same label.
+fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
+    let (mut signs, mut in_tag) = (Vec::new(), false);
+    for w in words[..at].iter().rev().take(200) {
+        match *w {
+            b">" => in_tag = true,
+            b"<" => in_tag = false,
+            _ if in_tag || w.iter().all(u8::is_ascii_whitespace) => {}
+            w if w.len() >= 2 && w[0].is_ascii_alphabetic() => {
+                let mut label = w.to_vec();
+                signs.iter().rev().for_each(|sign: &&[u8]| label.extend_from_slice(sign));
+                return Some(label);
+            }
+            w => signs.push(w),
+        }
+    }
+    None
+}
+
 /// Two different words of the same length, at least 16, each mixing letters and digits: random codes, not content.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
     x.len() == y.len() && x.len() >= 16 && mixed(x) && mixed(y)
 }
 
-fn timestamp(s: &[u8]) -> Option<i64> {
-    (s.len() == 10 && s.iter().all(u8::is_ascii_digit)).then(|| std::str::from_utf8(s).ok()?.parse().ok()).flatten()
+/// Seconds since the epoch, with a fraction or in milliseconds, or a date with its time of day.
+fn moment(s: &[u8]) -> Option<Moment> {
+    let digits = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let text = std::str::from_utf8(s).ok()?;
+    match (digits, s.len()) {
+        (10, 10) => text.parse().ok().map(Moment::Exact),
+        (10, 12..) if s[10] == b'.' => text[..10].parse().ok().map(Moment::Exact),
+        (13, 13) => text.parse::<i64>().ok().map(|ms| Moment::Exact(ms / 1000)),
+        (4, 19..) => {
+            const PARSER: DateTimeParser = DateTimeParser::new();
+            if let Ok(t) = PARSER.parse_timestamp(s) {
+                return Some(Moment::Exact(t.as_second()));
+            }
+            let local: DateTime = PARSER.parse_datetime(s).ok()?;
+            Some(Moment::Local(TimeZone::UTC.to_timestamp(local).ok()?.as_second()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether two short codes are the beginnings of a pair of long ones that is known: git tells a commit both ways.
+pub fn shortened(x: &[u8], y: &[u8], tokens: &HashMap<Vec<u8>, Vec<u8>>) -> bool {
+    x.len() == y.len() && tokens.get(x).is_some_and(|t| t == y)
+}
+
+/// The pairs of beginnings of a pair of hashes, as long as they are usually told.
+pub fn beginnings(x: &[u8], y: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+    let hash = |s: &[u8]| matches!(s.len(), 40 | 64) && s.iter().all(u8::is_ascii_hexdigit);
+    let lengths = if hash(x) && hash(y) { 7..13 } else { 0..0 };
+    lengths.map(|n| (x[..n].to_vec(), y[..n].to_vec()))
 }
 
 fn shown(b: &[u8]) -> String {
@@ -105,9 +228,11 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         return out;
     }
     let (a, b) = (words(orig), words(twin));
-    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // Where in the original's answer a word was, and it and the twin's in its place.
+    let mut pairs: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
     if a.len() == b.len() {
-        pairs.extend(a.iter().zip(&b).filter(|(x, y)| x != y).map(|(x, y)| (x.to_vec(), y.to_vec())));
+        let both = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y);
+        pairs.extend(both.map(|(i, (x, y))| (i, x.to_vec(), y.to_vec())));
     } else {
         let deadline = Some(Instant::now() + Duration::from_secs(2));
         for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &a, &b, deadline) {
@@ -116,21 +241,22 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             match op.tag() {
                 similar::DiffTag::Equal => {}
                 similar::DiffTag::Replace if x.len() == y.len() => {
-                    pairs.extend(x.iter().zip(y).filter(|(p, q)| p != q).map(|(p, q)| (p.to_vec(), q.to_vec())))
+                    let both = x.iter().zip(y).enumerate().filter(|(_, (p, q))| p != q);
+                    pairs.extend(both.map(|(i, (p, q))| (old.start + i, p.to_vec(), q.to_vec())))
                 }
-                _ => pairs.push((x.concat(), y.concat())),
+                _ => pairs.push((old.start, x.concat(), y.concat())),
             }
         }
     }
-    for (x, y) in pairs {
-        if random_like(&x, &y) {
-            out.tokens.push((x, y));
-        } else if let (Some(u), Some(v)) = (timestamp(&x), timestamp(&y))
-            && window.same(u, v)
-        {
+    for (at, x, y) in pairs {
+        let times = moment(&x).zip(moment(&y));
+        if times.is_some_and(|(u, v)| window.explains(u, v)) {
             out.times += 1;
+        } else if times.is_none() && random_like(&x, &y) {
+            out.tokens.push((x, y));
         } else {
-            out.diffs.push((shown(&x), shown(&y)));
+            let habit = shape(&x).filter(|s| shape(&y).as_ref() == Some(s)).and_then(|s| Some((label(&a, at)?, s)));
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit });
         }
     }
     out
@@ -151,7 +277,8 @@ fn compared_headers(r: &Response) -> Vec<u8> {
 pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
     let mut out = Outcome::default();
     if orig.status != twin.status {
-        out.diffs.push((format!("status {}", orig.status), format!("status {}", twin.status)));
+        let status = |r: &Response| format!("status {}", r.status);
+        out.diffs.push(Diff { was: status(orig), now: status(twin), habit: None });
         return out;
     }
     out.add(bytes(&compared_headers(orig), &compared_headers(twin), window));
@@ -165,19 +292,8 @@ pub fn substitute(map: &HashMap<Vec<u8>, Vec<u8>>, b: &[u8]) -> Vec<u8> {
         return b.to_vec();
     }
     let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if word_byte(b[i]) {
-            let start = i;
-            while i < b.len() && word_byte(b[i]) {
-                i += 1;
-            }
-            let word = &b[start..i];
-            out.extend_from_slice(map.get(word).map_or(word, Vec::as_slice));
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
+    for word in words(b) {
+        out.extend_from_slice(map.get(word).map_or(word, Vec::as_slice));
     }
     out
 }
@@ -208,6 +324,68 @@ mod tests {
         let w = Window::default();
         w.add(1_767_225_600.1, 1_767_225_600.2);
         assert_eq!(bytes(b"t=1767225600", b"t=1767225609", &w).diffs.len(), 1);
+    }
+
+    #[test]
+    fn dates_are_times_too_in_whatever_zone() {
+        let w = Window::default();
+        w.add(1_767_225_600.9, 1_767_225_601.1); // 2026-01-01 00:00:00 UTC
+        let told = |a: &str, b: &str| bytes(a.as_bytes(), b.as_bytes(), &w);
+        for (a, b) in [
+            ("2026-01-01T07:00:00+07:00", "2026-01-01T07:00:01+07:00"),
+            ("2026-01-01T00:00:01Z", "2026-01-01T00:00:00Z"),
+            ("2025-12-31 19:00:00.25", "2025-12-31 19:00:01.5"),
+            ("1767225600.75", "1767225601.01"),
+            ("1767225600750", "1767225601010"),
+        ] {
+            let out = told(&format!("made=\"{a}\""), &format!("made=\"{b}\""));
+            assert_eq!((out.times, out.diffs.len()), (1, 0), "{a} {b}: {:?}", out.diffs);
+        }
+        for (a, b) in [
+            ("2026-01-01T07:00:00+07:00", "2026-01-01T07:00:03+07:00"),
+            ("2026-01-01T07:00:00+07:00", "2026-01-01T06:00:00+07:00"),
+            ("2026-01-01", "2026-01-02"),
+        ] {
+            assert_eq!(told(a, b).diffs.len(), 1, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_known_by_its_label_and_its_shape() {
+        let habit = |a: &str, b: &str| {
+            let d = bytes(a.as_bytes(), b.as_bytes(), &Window::default()).diffs.remove(0);
+            d.habit.map(|(l, s)| (String::from_utf8(l).unwrap(), String::from_utf8(s).unwrap()))
+        };
+        let of = |l: &str, s: &str| Some((l.to_string(), s.to_string()));
+        assert_eq!(habit("Page: <strong>13ms</strong>", "Page: <strong>9ms</strong>"), of("Page:", "#ms"));
+        assert_eq!(habit("Page: <b>1.5s</b>", "Page: <b>12s</b>"), of("Page:", "#s"));
+        assert_eq!(habit(r#"{"seed":12}"#, r#"{"seed":7}"#), of("seed\":", "#"));
+        assert_eq!(habit("<p data-in=\"3ms\">", "<p data-in=\"4ms\">"), of("data-in=\"", "#ms"));
+        assert_eq!(
+            habit(
+                "<td class=\"n\">Total</td><td class=\"n\">3</td>",
+                "<td class=\"n\">Total</td><td class=\"n\">4</td>"
+            ),
+            of("Total", "#"),
+            "each row of a table has its own label"
+        );
+        assert_eq!(habit("id a8f3k2", "id b9g4l3"), of("id", "~6"));
+        assert_eq!(habit("made by ana", "made by bob"), None, "words are content");
+        assert_eq!(habit("took 3ms", "took 3s"), None);
+    }
+
+    #[test]
+    fn a_version_is_one_word() {
+        let out = bytes(b"js?v=28.4.0 of 1.2.3.4.", b"js?v=28.5.0 of 1.2.3.4.", &Window::default());
+        assert_eq!((out.diffs[0].was.as_str(), out.diffs[0].now.as_str()), ("28.4.0", "28.5.0"));
+    }
+
+    #[test]
+    fn a_short_hash_is_known_by_the_long_one() {
+        let (x, y) = ("740552893e4b86d8477f4027b51e42d07b787249", "545e509300aabbccddeeff00112233445566778a");
+        let tokens: HashMap<Vec<u8>, Vec<u8>> = beginnings(x.as_bytes(), y.as_bytes()).collect();
+        assert!(shortened(b"740552893e", b"545e509300", &tokens) && !shortened(b"740552893e", b"545e509301", &tokens));
+        assert_eq!(beginnings(b"a1b2c3d4e5f6g7h8", b"z9y8x7w6v5u4t3s2").count(), 0);
     }
 
     #[test]
