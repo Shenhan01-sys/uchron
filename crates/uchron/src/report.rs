@@ -156,7 +156,7 @@ pub fn points(r: &Value) -> String {
         out.push("no point yet: there is nothing to go back to".into());
     }
     if let Some(why) = r["trouble"].as_str() {
-        out.push(format!("No point is taken now: {why}"));
+        out.push(format!("Now {why}"));
     }
     out.join("\n")
 }

@@ -133,6 +133,10 @@ def spread(waited):
     return {"of": len(ranked), "middle": round(ranked[len(ranked) // 2]), "slowest": round(ranked[-1])} if ranked else None
 
 
+def pool_used():
+    return int(vx("cluster", "totals")["poolUsed"]) >> 20
+
+
 def second(seed):
     warm_shop()
     ledger, gate = Ledger(), open_gate("--every", "3s", "--keep-all", "30s")
@@ -190,13 +194,16 @@ def many(seed):
         asked = uchron("point").get("point")
         go_home = five_visitors(ledger, 0.6, seed)
         count = lambda: sum(l["k"] == "point" for l in lines())
-        end = time.time() + 240
+        end, early = time.time() + 260, None
         while count() < 81 and time.time() < end:
             most = max(most, len(taken()))
+            if early is None and count() > 20:  # by then as many go as come
+                early = count(), pool_used()
             time.sleep(1)
         go_home()
         time.sleep(3)
         still = count()
+        each = (pool_used() - early[1]) / (still - early[0])
         time.sleep(6)
         idle = count() - still
         kept, listed = taken(), known()
@@ -207,7 +214,7 @@ def many(seed):
         time.sleep(4)
         go_home()
         restarted = count() - still - idle
-        trouble = uchron("status").get("no_points_because")
+        trouble = uchron("status").get("points_trouble")
         patch = uchron("patch", "--json", "--swap", "--from", listed[-1]["point"], "--", "true")
         after = promises(ledger.promised, named(patch["candidate"]["machine"])) if patch.get("swapped") else None
         waited = waits()
@@ -226,7 +233,7 @@ def many(seed):
         "no visitor's request failed": not ledger.failed,
         "every promise is kept, once": whole(after),
     }, {"kind": "points many", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "points": still,
-        "most_at_once": most, "kept": len(kept), "held_ms": spread(waited), "why": patch.get("why") or patch.get("error")}
+        "most_at_once": most, "kept": len(kept), "pool_mib_a_point_keeps": round(each), "held_ms": spread(waited), "why": patch.get("why") or patch.get("error")}
 
 
 if __name__ == "__main__":

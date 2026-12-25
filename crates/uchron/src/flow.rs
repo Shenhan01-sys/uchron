@@ -31,8 +31,10 @@ const CAUGHT_UP: u64 = 2;
 const LONGEST: Duration = Duration::from_secs(900);
 /// How often the keeper of points looks whether one is due.
 const LOOK: Duration = Duration::from_secs(1);
-/// How soon it looks again after it found the pool full.
-const FULL: Duration = Duration::from_secs(60);
+/// How soon it looks again after something was wrong that may be over by then.
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long it waits for the requests inside to finish, with every new one waiting behind it.
+const QUIET: Duration = Duration::from_secs(3);
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// How many reads a twin replays at once unless told otherwise.
@@ -176,7 +178,7 @@ pub struct Flow {
     points: Mutex<()>,
     kept: Mutex<Option<Kept>>,
     runs: AtomicU64,
-    /// Why no point is taken without being asked for, when that is so.
+    /// What keeps points from being taken or let go of without being asked for, when something does.
     trouble: std::sync::Mutex<Option<String>>,
 }
 
@@ -231,23 +233,23 @@ impl Flow {
     /// Takes a point while the gate is held, and waits until it is ready before opening again, so that the point
     /// holds exactly the requests numbered below the one it names. `own` tells that nobody asked to keep it.
     pub async fn point(&self, own: bool, to: &Say) -> Res<Value> {
-        let (taken, held) = self
-            .gate
-            .hold(|| async move {
-                // Asked only now: a swap may have put another machine there while the gate was still open.
-                let (up, next) = (self.gate.upstream(), self.gate.next_number());
-                let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
-                let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await?;
-                if let Err(e) = self.gate.journal().point(&id, next, at, own) {
-                    let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
-                    return Err(format!("the point could not be written down: {e}").into());
-                }
-                Res::Ok(Point { id, next, at, own, of: Some(up.is()) })
-            })
-            .await;
+        let (taken, held) = self.gate.hold(|| self.take(own)).await;
         let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
         say(to, format!("point {} holds every request below {}; visitors waited {held_ms:.0} ms for it", p.id, p.next));
         Ok(json!({"point": p.id, "next": p.next, "at": p.at, "held_ms": held_ms}))
+    }
+
+    /// Called only while the gate is held.
+    async fn take(&self, own: bool) -> Res<Point> {
+        // Asked only now: a swap may have put another machine there while the gate was still open.
+        let (up, next) = (self.gate.upstream(), self.gate.next_number());
+        let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
+        let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await?;
+        if let Err(e) = self.gate.journal().point(&id, next, at, own) {
+            let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
+            return Err(format!("the point could not be written down: {e}").into());
+        }
+        Ok(Point { id, next, at, own, of: Some(up.is()) })
     }
 
     /// Why nothing new should go into virtax's pool, when it is nearly full.
@@ -303,18 +305,18 @@ impl Flow {
         Ok(json!({"points": all.iter().map(one).collect::<Vec<_>>(), "trouble": self.trouble()}))
     }
 
-    /// Why no point is taken without being asked for, when that is so.
+    /// What keeps points from being taken or let go of without being asked for, when something does.
     pub fn trouble(&self) -> Option<String> {
         self.trouble.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Says what keeps points from being taken, once, or that nothing does any more.
+    /// Says what is wrong with the points, once, or that nothing is any more.
     fn troubled(&self, why: Option<String>) {
         let mut now = self.trouble.lock().unwrap_or_else(|e| e.into_inner());
         if *now != why {
             match &why {
-                Some(why) => eprintln!("uchron: no point is taken: {why}"),
-                None => eprintln!("uchron: points are taken again"),
+                Some(why) => eprintln!("uchron: {why}"),
+                None => eprintln!("uchron: points are taken and let go of again"),
             }
         }
         *now = why;
@@ -337,24 +339,28 @@ impl Flow {
             }
             let (why, pause) = match self.tend(&plan, every, &mut last).await {
                 Ok(None) => (None, Duration::ZERO),
-                Ok(why) => (why, every.min(FULL)),
-                Err(e) => (Some(e.to_string()), every),
+                Ok(why) => (why, every.min(AGAIN)),
+                Err(e) => (Some(format!("no point is taken: {e}")), every),
             };
             not_before = Instant::now() + pause;
             self.troubled(why);
         }
     }
 
-    /// One look at the points. What it gives is the reason a point that is due is not taken.
+    /// One look at the points. What it gives is what is wrong with them.
     async fn tend(&self, plan: &Plan, every: Duration, last: &mut Option<(String, Instant)>) -> Res<Option<String>> {
         let (points, asked) = {
             let mut t = self.tail.lock().await;
             t.poll()?;
             (t.points.clone(), self.gate.next_number())
         };
+        let mut stays = None;
         for id in points::outlived(&points, gate::now(), plan).into_iter().map(|p| &p.id) {
             // First in virtax: a point that only the journal knows is never offered, one that only virtax knows stays.
-            self.virt.forget(id).await?;
+            if let Err(e) = self.virt.forget(id).await {
+                stays = Some(format!("{id} has had its time, but virtax does not let go of it: {e}"));
+                break; // the next would take as long to fail, and a point may be due
+            }
             self.gate.journal().gone(id)?;
         }
         let here = Some(self.gate.upstream().is());
@@ -372,16 +378,17 @@ impl Flow {
             _ => true,
         };
         if !due {
-            return Ok(self.trouble());
+            return Ok(stays.or_else(|| self.trouble()));
         }
         if let Some(full) = self.full().await? {
-            return Ok(Some(full));
+            return Ok(Some(format!("no point is taken: {full}")));
         }
-        let (tx, _) = mpsc::unbounded_channel();
-        let taken = self.point(true, &Say::new(tx)).await?;
-        let (id, at) = (taken["point"].as_str().unwrap_or("?"), taken["at"].as_f64().unwrap_or_default());
-        eprintln!("uchron: point {id} of {}; visitors waited {:.0} ms", points::shown(at), taken["held_ms"]);
-        Ok(None)
+        let Some((taken, held)) = self.gate.hold_if_quiet(QUIET, || self.take(true)).await else {
+            return Ok(Some("no point is taken: a request that takes long keeps the gate from closing for it".into()));
+        };
+        let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
+        eprintln!("uchron: point {} of {}; visitors waited {held_ms:.0} ms", p.id, points::shown(p.at));
+        Ok(stays)
     }
 
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the

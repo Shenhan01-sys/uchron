@@ -9,9 +9,10 @@ arch=$(uname -m)
 
 pool=${POOL_SIZE:-12GiB}
 [ -c /dev/kvm ] || { echo "no /dev/kvm: this server cannot run virtual machines" >&2; exit 1; }
-# Below 20 GiB free, virtax holds back every write of its machines, and they stop at their first one without a word.
+# Below 20 GiB free, virtax holds back every write of its machines, and they stop at their first one without a word. The
+# pool is a file that takes only the room it uses, and virtax keeps half of a small pool for itself.
 free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-[ "$free" -ge $((20 + ${pool%GiB})) ] || { echo "only $free GiB of the disk is free: virtax keeps 20, and the lab needs $pool" >&2; exit 1; }
+[ "$free" -ge $((20 + ${pool%GiB} / 2)) ] || { echo "only $free GiB of the disk is free: virtax keeps 20, and the lab needs half of $pool" >&2; exit 1; }
 sudo -n true
 read -r card addr < <(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++){if($i=="dev")d=$(i+1);if($i=="src")s=$(i+1)}} END{print d,s}')
 

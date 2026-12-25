@@ -47,7 +47,7 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
         let reply = match (word, &flow) {
             ("status", flow) => {
                 let mut status = gate.status();
-                status["no_points_because"] = json!(flow.as_ref().and_then(|f| f.trouble()));
+                status["points_trouble"] = json!(flow.as_ref().and_then(|f| f.trouble()));
                 status
             }
             ("hold", _) => hold(&gate, rest).await,

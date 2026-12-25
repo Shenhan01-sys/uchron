@@ -217,6 +217,27 @@ impl Gate {
     pub async fn hold<F: Future>(&self, work: impl FnOnce() -> F) -> (F::Output, Held) {
         let asked = Instant::now();
         let closed = self.order.write().await;
+        self.held(closed, asked, work).await
+    }
+
+    /// The same for work nobody waits for: when the requests inside are not done within `patience`, it is left for
+    /// another time, or one visitor's long download would keep all the others waiting for it.
+    pub async fn hold_if_quiet<F: Future>(
+        &self,
+        patience: Duration,
+        work: impl FnOnce() -> F,
+    ) -> Option<(F::Output, Held)> {
+        let asked = Instant::now();
+        let closed = timeout(patience, self.order.write()).await.ok()?;
+        Some(self.held(closed, asked, work).await)
+    }
+
+    async fn held<F: Future>(
+        &self,
+        closed: RwLockWriteGuard<'_, ()>,
+        asked: Instant,
+        work: impl FnOnce() -> F,
+    ) -> (F::Output, Held) {
         let shut = Instant::now();
         let g0 = self.since();
         let out = work().await;
@@ -386,6 +407,18 @@ mod tests {
             numbers.sort();
             assert_eq!(numbers, (0..60).collect::<Vec<u64>>());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn work_nobody_waits_for_gives_way_to_a_long_request() {
+        let server = counting_server(Arc::new(AtomicI64::new(0)), Arc::new(Mutex::new(Vec::new()))).await;
+        let (gate, addr, _) = gate("quiet", server).await;
+        let long = gate.order.read().await; // a request that takes its time
+        assert!(gate.hold_if_quiet(Duration::from_millis(50), || async {}).await.is_none());
+        let others = tokio::time::timeout(Duration::from_secs(2), visit(addr, false, 1)).await;
+        assert!(others.unwrap().starts_with("HTTP/1.1 200"), "nobody waits behind it any more");
+        drop(long);
+        assert!(gate.hold_if_quiet(Duration::from_secs(2), || async {}).await.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
