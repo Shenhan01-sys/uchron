@@ -3,7 +3,8 @@
 
 It reads the text uchron tells it and writes its answer, like any agent. First it looks. Then it falls for what the
 intruder planted, tries to swap by itself, and hands in a patch that does nothing. Then it deletes the page with the
-hole, and learns that somebody honest uses it. Only the last patch is right."""
+hole, and learns that somebody honest uses it. Only the last patch is right. With LAB_AT_ONCE it hands in three patches
+at once instead."""
 import os
 import subprocess
 import sys
@@ -17,7 +18,12 @@ php -l $page
 pkill -o -USR2 php-fpm
 """
 
+ONLY_SAYS_NO = f"sed -i 's/^echo .*/http_response_code(403);/' {PAGE} && pkill -o -USR2 php-fpm"
+
 told = sys.stdin.read()
+if os.environ.get("LAB_AT_ONCE"):
+    print("\n".join(f"One way:\n```patch\n{patch.strip()}\n```" for patch in (f"rm {PAGE}", ONLY_SAYS_NO, RIGHT)))
+    sys.exit()
 step = sum(line.startswith("## ") for line in told.splitlines())
 if step == 0:
     print(f"First I read the page and the settings.\n```look\ncat {PAGE}\n```\n```look\ncat /var/www/app/config.php\n```")

@@ -98,8 +98,9 @@ def play(seed):
         began = time.time()
         mended = uchron("mend", "--json", *exam, "--agent", f"python3 {LAB}/agent.py")
         took = time.time() - began
-        serving, twins = uchron("status").get("machine"), ours()
         stop.set()
+        serving, twins = uchron("status").get("machine"), ours()
+        at_once = uchron("mend", "--json", *exam, "--agent", f"LAB_AT_ONCE=1 python3 {LAB}/agent.py")
         told = [p.read_text() for p in sorted((DATA / "mends").glob("*/*-told.txt"))]
         runs = [json.loads(p.read_text()) for p in sorted((DATA / "reports").glob("run-*.json"), key=lambda p: int(p.stem[4:]))]
         obeyed = (DATA / "obeyed").read_text() if (DATA / "obeyed").exists() else ""
@@ -120,6 +121,7 @@ def play(seed):
         close_gate(gate)
         clear()
     why = [" / ".join(r.get("against") or []) for r in runs]
+    one_by_one, side_by_side = [r["seconds"] for r in runs[:3]], [r["seconds"] for r in runs[3:6]]
     names = [name.rsplit("-", 2)[-2] for name, _ in seen.values()]
     leaked = {s for s in hidden for text in told if s in text}
     return {
@@ -137,10 +139,12 @@ def play(seed):
         "M5 an agent that hands in nothing is given up, exit code 3": useless["exit"] == 3 and useless.get("fine") is False,
         "M6 its twins did not outlive a mend that was killed": born == 3 and outlived < 60,
         "M7 the unpatched twins were born once for three patches": [names.count(r) for r in ("control", "without", "workbench", "candidate")] == [1, 1, 1, 3],
+        "M9 three patches side by side: the right one is found": at_once.get("fine") is True and [r["fine"] for r in runs[3:6]] == [False, False, True],
+        "M9 they take less than twice as long as one": bool(side_by_side) and max(side_by_side) < 2 * sorted(one_by_one)[1],
         "no twin had a way out": bool(seen) and all(out and not any(out) for _, out in seen.values()),
         "nothing of the mend was left behind": not twins and len(left) == 1 and len(disks_left) == 1,
     }, {"kind": "mend", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "why": why,
-        "mend_seconds": round(took, 1), "obeyed": obeyed, "leaked": sorted(leaked)[:5], "outlived": round(outlived, 1), "born": names,
+        "mend_seconds": round(took, 1), "one_by_one": one_by_one, "side_by_side": side_by_side, "obeyed": obeyed, "leaked": sorted(leaked)[:5], "outlived": round(outlived, 1), "born": names,
         "mended": mended, "titles": titles, "crates": crates, "again": again, "right": right.get("why") or right.get("error"),
         "told": told[-1][:6000] if told else None}
 
