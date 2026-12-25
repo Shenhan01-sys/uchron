@@ -276,6 +276,15 @@ fn much(told: &Told) -> (usize, usize) {
     (told.out.diffs.iter().map(words).sum(), told.out.diffs.len())
 }
 
+/// Whether an answer differs as another did, but for parts that it lacks and the other had. "Task created", says a page
+/// once and never again, so a twin that is asked the same again does not say it any more. The visitor was told.
+fn said_once(before: &Told, again: &Told) -> bool {
+    let (had, has): (HashSet<Pair>, HashSet<Pair>) =
+        (before.out.diffs.iter().map(pair).collect(), again.out.diffs.iter().map(pair).collect());
+    let mut lost = has.difference(&had).peekable();
+    lost.peek().is_some() && had.is_subset(&has) && lost.all(|(was, now)| now.trim().is_empty() && !was.is_empty())
+}
+
 /// What a second witness listens for.
 #[derive(Default)]
 pub struct Hearing {
@@ -979,6 +988,10 @@ impl Twin {
         let first =
             (!first.out.diffs.is_empty()).then(|| (first.raw.clone(), first.out.diffs.clone(), first.res.clone()));
         let read = !gate::writes(&rec.request.method);
+        let told = match before {
+            Some(before) if said_once(&before, &told) => before,
+            _ => told,
+        };
         // One that only listens is not judged itself, and shall tell what the patched one did: at once.
         let told = match self.as_expected(rec, &told.out.diffs) || !read || !self.hearing.told.is_empty() {
             true => told,
@@ -1028,10 +1041,10 @@ impl Twin {
         Ok(())
     }
 
-    /// Whether an unpatched twin told something too early, asked by itself and in the right second: then it was not done
+    /// Whether the witness told something too early, asked by itself and in the right second: then it was not done
     /// with what a write had set off, and from now on all are given a breath after one.
     fn was_hasty(&self, rec: &Record, first: &[Diff], later: &[Diff]) {
-        if self.role == "candidate" || self.late.breathes() {
+        if self.role != "control" || self.late.breathes() {
             return;
         }
         let page = report::kind(&rec.request.target);
@@ -1061,7 +1074,11 @@ impl Twin {
         let turned = (rec.t1 - rec.t0).ceil().max(1.0);
         gone.changed.retain(|d| !compare::as_time_goes(d, turned));
         if self.role != "candidate" {
-            self.learn_moments(&gone.changed);
+            // Where the one that was spared the attack goes on telling something else, the two pages may be held against
+            // each other now in these parts and now in those. That is nobody's lateness.
+            if self.role == "control" || told.out.diffs.is_empty() {
+                self.learn_moments(&gone.changed);
+            }
             return;
         }
         gone.changed.retain(|d| !self.momentary(d));
@@ -1237,7 +1254,9 @@ impl Twin {
         let own = compare::answers(&best.last, &again.res, window);
         self.learn_moves(&report::kind(&rec.request.target), &own);
         best.last = again.res.clone();
-        if best.stale || much(&again) <= much(&best.told) {
+        if said_once(&best.told, &again) {
+            best.stale = false;
+        } else if best.stale || much(&again) <= much(&best.told) {
             (best.told, best.stale) = (again, false);
         }
         own
@@ -1892,6 +1911,40 @@ mod tests {
         let told: Vec<(&str, &str)> = twin.changed[&0].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
         assert_eq!(told, [("1.0", "1.1")], "a week ago is told by the second as well");
         assert!(twin.again.is_empty(), "that a second turned is nobody's doing");
+    }
+
+    #[tokio::test]
+    async fn what_a_page_says_only_once_is_not_missed_when_it_is_asked_again() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let page = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let into = page.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut said = false;
+            while let Ok((s, _)) = page.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let Ok(Some(_)) = Reader::new(rd).request_head().await else { continue };
+                let saved = if std::mem::replace(&mut said, true) { "" } else { "<b>saved</b>" };
+                let body = format!("<p>{saved}</p><p>shop 1.1</p>");
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = wr.write_all(answer.as_bytes()).await;
+            }
+        });
+        let rec = |no, body: &str| Record {
+            no,
+            t0: 1_798_226_086.1,
+            t1: 1_798_226_086.2,
+            request: ask("GET", "/list"),
+            response: Response { status: 200, reason: "OK".into(), headers: vec![], body: body.into() },
+            fate: Fate::Answered,
+        };
+        let turn = [rec(0, "<p><b>saved</b></p><p>shop 1.0</p>"), rec(1, "<p></p><p>shop 1.0</p>")];
+        let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0).at_once(4);
+        twin.replay(&turn, &Window::default()).await.unwrap();
+        assert_eq!(twin.changed.len(), 2);
+        for c in twin.changed.values() {
+            assert_eq!(c.diffs.iter().map(pair).collect::<Vec<_>>(), [("1.0".to_string(), "1.1".to_string())]);
+        }
+        assert!(twin.again.is_empty() && twin.wavered.is_empty(), "nobody has to look into it");
     }
 
     #[test]

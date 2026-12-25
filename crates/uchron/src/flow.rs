@@ -58,7 +58,7 @@ const PATCH_FOLDER: &str = "/root/uchron-patch";
 const ROLES: [&str; 5] = ["control", "without", "workbench", "candidate", "second"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
-const LAST_MOMENTS: usize = 4;
+const LAST_MOMENTS: usize = 6;
 const AGAIN_SLOWLY: &str = "this application works on after it answered, and a twin was asked too early: once more, with \
      more time after each write";
 /// How long every visitor may wait at the last moment, while the last requests are replayed and judged.
@@ -1149,12 +1149,15 @@ impl Flow {
         let (up, patch, mut longest) = (&birth.up, examined.patch, examined.held);
         // The new machine is let out like the machine it replaces, or it could not reach what the application needs.
         let ways = self.virt.ways_out(&up.id).await?;
-        let (mut why, mut hurried) = (String::new(), false);
-        for left in (0..LAST_MOMENTS).rev() {
+        let mut hurried = false;
+        let mut why = "every time the gate was shut, the last requests raised another doubt: nothing swapped. Try again \
+                       when fewer people are at work"
+            .to_string();
+        for _ in 0..LAST_MOMENTS {
             // While the patch was weighed, and another twin heard, people went on.
             self.overtake(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
-            let (came, held) = self.gate.hold(|| self.last_moment(ask, up, c, k, kept, left == 0)).await;
+            let (came, held) = self.gate.hold(|| self.last_moment(ask, up, c, k, kept)).await;
             if longest.as_ref().is_none_or(|l| l.whole() < held.whole()) {
                 longest = Some(held);
             }
@@ -1185,7 +1188,8 @@ impl Flow {
         Ok(Verdict { hurried, patch, clear: false, swapped: false, why, held: longest })
     }
 
-    /// The last moment, while the gate is held. `finally` tells that no doubt can be looked into any more.
+    /// The last moment, while the gate is held. A doubt is looked into with the gate open again: it takes a while, and
+    /// everybody would wait.
     async fn last_moment(
         &self,
         ask: &PatchAsk,
@@ -1193,7 +1197,6 @@ impl Flow {
         unpatched: &mut Unpatched,
         candidate: &mut Twin,
         ways: WaysOut,
-        finally: bool,
     ) -> Res<Last> {
         let began = Instant::now();
         let until = match self.last_look(up, unpatched, Some(&mut *candidate)).await? {
@@ -1203,9 +1206,6 @@ impl Flow {
         if !unpatched.control.changed.is_empty() {
             return Ok(Last::No(UNTRUSTED.to_string()));
         }
-        if finally {
-            unpatched.steady(candidate).await;
-        }
         let mut judged = verdict(ask, unpatched, candidate);
         if !judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
             unpatched.doubt(ask, candidate, &AT_LAST[..2]).await?;
@@ -1213,10 +1213,6 @@ impl Flow {
         }
         match judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
             true => candidate.all_its_ways(),
-            false if finally => {
-                let why = judged.against.join("; ");
-                return Ok(Last::No(format!("while the gate was held at last: {why}: nothing swapped")));
-            }
             false => return Ok(Last::Doubt),
         }
         if began.elapsed() > LAST_LOOK {
