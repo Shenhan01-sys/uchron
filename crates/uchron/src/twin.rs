@@ -22,7 +22,10 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex as Slot},
+    sync::{
+        Arc, Mutex as Slot,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -31,8 +34,21 @@ use tokio::sync::Mutex;
 const LONGEST_TURN: usize = 64;
 /// How long a twin is given, in steps, to finish what earlier requests set off, when an answer differs. Applications do
 /// part of their work after they answered, and the visitor who asked back then left them more time than a replay does.
-const SETTLING: [Duration; 4] =
-    [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(200), Duration::from_millis(500)];
+const SETTLING: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+/// The last steps are only for an application that is known to work on after it answered, and only as long as that has
+/// rarely been in vain.
+const USUAL: usize = 4;
+const RARELY: usize = 10;
+/// Such an application is also given time after each write: half of what the original had until the next request, and
+/// no more than this. Without it, somebody reads a message before it is written, and it stays unread for ever.
+const BREATH: Duration = Duration::from_millis(100);
 /// The same at the end, while visitors wait: the machine may be at work on what the last of them asked for.
 const AT_LAST: [Duration; 5] = [
     Duration::ZERO,
@@ -135,6 +151,10 @@ pub struct Twin {
     /// What stayed different although it was given time.
     stubborn: HashSet<(String, String)>,
     in_vain: usize,
+    /// Whether the application was seen to work on after it answered, by any of the twins that share this.
+    late: Arc<AtomicBool>,
+    /// When this twin and the original answered the last write.
+    wrote: Option<(Instant, f64)>,
     /// How many bytes of answers are kept.
     kept: usize,
     /// Whether this is the witness, whose replay is worth nothing once it differs in more than a few answers.
@@ -200,6 +220,8 @@ impl Twin {
             restless: HashSet::new(),
             stubborn: HashSet::new(),
             in_vain: 0,
+            late: Arc::default(),
+            wrote: None,
             kept: 0,
             strict: false,
             at_once: 1,
@@ -220,6 +242,12 @@ impl Twin {
             slowest: (Duration::ZERO, 0),
             spent: Spent::default(),
         }
+    }
+
+    /// Twins of one machine learn from each other that its application works on after it answered.
+    pub fn sharing(mut self, late: &Arc<AtomicBool>) -> Self {
+        self.late = late.clone();
+        self
     }
 
     pub fn at_once(mut self, n: usize) -> Self {
@@ -578,7 +606,10 @@ impl Twin {
         }
         self.set_clock(rec.t0).await?;
         let pair = |d: &Diff| (d.was.clone(), d.now.clone());
-        for pause in SETTLING {
+        for (step, pause) in SETTLING.into_iter().enumerate() {
+            if step >= USUAL && (self.in_vain >= RARELY || !self.late.load(Relaxed)) {
+                break;
+            }
             if self.in_vain >= IN_VAIN || told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d))) {
                 return Ok(told);
             }
@@ -586,6 +617,7 @@ impl Twin {
             told = self.ask(rec, window).await;
             self.count(rec.no, &told);
             if told.out.diffs.is_empty() {
+                self.late.store(true, Relaxed);
                 return Ok(told);
             }
         }
@@ -612,8 +644,17 @@ impl Twin {
     /// read whose answer differs in company is asked once more alone, and only that answer counts.
     async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
         let began = Instant::now();
+        if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
+            && self.late.load(Relaxed)
+        {
+            let gap = Duration::try_from_secs_f64((first.t0 - theirs) / 2.0).unwrap_or_default();
+            tokio::time::sleep(gap.min(BREATH).saturating_sub(mine.elapsed())).await;
+        }
         if let [only] = turn {
             self.alone(only, window).await?;
+            if gate::writes(&only.request.method) {
+                self.wrote = Some((Instant::now(), only.t1));
+            }
         } else {
             self.set_clock(turn.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min)).await?;
             let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
@@ -1099,6 +1140,36 @@ mod tests {
             candidate.keep_expected(1, &[]);
             assert!(candidate.changed.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn an_application_that_works_on_after_it_answered_is_given_time_after_a_write() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-breath", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = slow_books(1, false).await;
+        let (journal, _) = Journal::open(&dir, "breath", "mch", "ip").unwrap();
+        // The answers of an original that had a quarter of a second between any two requests, by its own clock.
+        let from = Upstream::new("breath".into(), String::new(), original, Clock::new(clock, 2));
+        for (no, method) in ["POST", "GET", "POST", "GET"].into_iter().enumerate() {
+            let (req, at) =
+                (ask(method, if method == "POST" { "/sell" } else { "/page/40" }), 1767225600.0 + no as f64 / 4.0);
+            journal.request(no as u64, Some(at), 0.0, method == "POST", &req, "breath").unwrap();
+            journal.answer(no as u64, Some(at + 0.01), 0.0, &gate::forward(from.addr, &req, 1 << 20).await.unwrap());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let tail = Mutex::new(Tail::open(journal.path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        let into = slow_books(2, false).await;
+        let mut twin = Twin::new("twin", "t".into(), String::new(), into, clock.port(), 0);
+        twin.restless.insert((b"Page:".to_vec(), b"#ms".to_vec())); // so that only what comes late differs
+        twin.catch_up(&tail, 4).await.unwrap();
+        assert_eq!(
+            (twin.changed.len(), twin.asked_again),
+            (0, 1),
+            "asked again after the first write, and not the second"
+        );
+        assert!(twin.late.load(Relaxed));
     }
 
     #[tokio::test]

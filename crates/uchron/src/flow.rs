@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -188,6 +188,7 @@ struct Birth {
     up: Arc<Upstream>,
     tokens: Tokens,
     at_once: usize,
+    late: Arc<AtomicBool>,
 }
 
 impl Birth {
@@ -196,6 +197,7 @@ impl Birth {
         Twin::new(role, name, born.id, addr, self.up.clock.port(), self.next)
             .knowing(self.tokens.clone())
             .at_once(self.at_once)
+            .sharing(&self.late)
     }
 }
 
@@ -605,7 +607,7 @@ impl Flow {
         if let Some(full) = self.full().await? {
             return Err(format!("no twin is born: {full}").into());
         }
-        Ok(Birth { point, at, next, up, tokens, at_once: ask.at_once })
+        Ok(Birth { point, at, next, up, tokens, at_once: ask.at_once, late: Arc::default() })
     }
 
     /// What is told of a patch, whatever came of it.
