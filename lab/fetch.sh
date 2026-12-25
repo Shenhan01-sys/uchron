@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Fetches what the lab's shop is made of: Kanboard, and three builds of Ubuntu's nginx. 7.15 has the hole, 7.16 is the
 # update Ubuntu pulled back the same day because static files turned into 404s, 7.18 is the update that works.
+# With `forge`, what the second application is made of: Gitea 28.4.0 and its security release 28.5.0.
 set -euo pipefail
 cd "$(dirname "$0")"
-arch=$(dpkg --print-architecture 2>/dev/null || echo "${1:?give amd64 or arm64}")
+arch=$(dpkg --print-architecture)
 mkdir -p parts
 get() { [ -f "parts/$1" ] || curl -fsSL --retry 3 -o "parts/$1" "$2"; }
+if [ "${1:-shop}" = forge ]; then
+  for v in 28.4.0 28.5.0; do
+    get "gitea-$v-linux-$arch" "https://github.com/go-gitea/gitea/releases/download/v$v/gitea-$v-linux-$arch" &
+  done
+  wait
+  (cd parts && sha256sum --check --ignore-missing --strict ../SHA256SUMS)
+  exit
+fi
 get kanboard-1.2.60.zip https://github.com/kanboard/kanboard/archive/refs/tags/v1.2.60.zip &
 lp=https://launchpad.net/ubuntu/+archive/primary/+files
 get nginx-common_1.24.0-2ubuntu7.15_all.deb "$lp/nginx-common_1.24.0-2ubuntu7.15_all.deb" &

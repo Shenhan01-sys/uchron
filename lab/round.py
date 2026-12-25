@@ -88,18 +88,18 @@ def intrude(title):
     return intruder.ask("the hole", "POST", HOLE, {"id": LEDGER[0], "title": title})[0]
 
 
-def begin():
+def begin(open_it=open_shop):
     """An empty lab, and a shop that has just opened: its machine id and address."""
     clear()
     subprocess.run(["rm", "-rf", str(DATA)], check=True)
     DATA.mkdir(parents=True)
-    return open_shop()
+    return open_it()
 
 
-def five_visitors(ledger, pause, seed):
+def five_visitors(ledger, pause, seed, kind=Visitor):
     """Five people who come in through the gate, and what sends them home."""
     leave = threading.Event()
-    people = [Visitor(n, ("127.0.0.1", PORT), ledger, leave, pause, seed) for n in range(5)]
+    people = [kind(n, ("127.0.0.1", PORT), ledger, leave, pause, seed) for n in range(5)]
     [p.start() for p in people]
 
     def go_home():

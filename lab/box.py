@@ -90,22 +90,40 @@ def clear(prefix="lab-"):
         subprocess.run(["vx", "disk", "remove", d["id"]], capture_output=True)
 
 
-def build_parent():
-    """The shop every round starts from: an unchanged Kanboard on Ubuntu, with people and boards, warm, as a point."""
-    if any(p["name"] == PARENT for p in vx("point", "list").get("points", [])):
-        return
+def new_machine(parts, setup, *ports):
+    """An Ubuntu machine with these files in /root/lab, where the script `setup` has run: its id and address."""
     disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", {"amd64": "x86-64"}.get(arch(), arch()),
               "--name", "lab-parent")["id"]
     vx("disk", "wait", disk, as_json=False)
     parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", "1", "--memory", "640M",
                 "--net", f"eth0={network(SHOP_NET)}", "--wait", "--", "sleep", "infinity")["id"]
-    parts = [str(p) for p in (LAB / "parts").iterdir() if p.name.endswith((f"7.15_{arch()}.deb", "7.15_all.deb", ".zip"))]
-    packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *parts, str(CLOCK), str(LAB / "machine/setup.sh"),
-                             *[str(LAB / "machine" / name) for name in ("site.conf", "dump.py", "rename.php")]], capture_output=True, check=True)
+    packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *map(str, parts), str(CLOCK), str(LAB / "machine" / setup)],
+                            capture_output=True, check=True)
     inside(parent, "tar", "x", "-C", "/root", stdin=packed.stdout)
-    log("installing the shop:", inside(parent, "bash", "/root/lab/setup.sh", timeout=1200).decode().strip().splitlines()[-1:])
+    log("installing the application:", inside(parent, "bash", f"/root/lab/{setup}", timeout=1200).decode().strip().splitlines()[-1:])
     ip = address(parent)
-    wait_port(ip, 80), wait_port(ip, 9)
+    [wait_port(ip, port) for port in (9, *ports)]
+    return parent, ip
+
+
+def keep_as(name, parent):
+    """Keeps the machine as the point `name`, and clears the machine away."""
+    point = vx("machine", "capture", parent, "--name", name)["id"]
+    vx("point", "wait", point, as_json=False)
+    clear("lab-parent")
+    log("ready as point", name, point)
+
+
+def there(point):
+    return any(p["name"] == point for p in vx("point", "list").get("points", []))
+
+
+def build_parent():
+    """The shop every round starts from: an unchanged Kanboard on Ubuntu, with people and boards, warm, as a point."""
+    if there(PARENT):
+        return
+    parts = [p for p in (LAB / "parts").iterdir() if p.name.endswith((f"7.15_{arch()}.deb", "7.15_all.deb", ".zip"))]
+    parent, ip = new_machine([*parts, *[LAB / "machine" / name for name in ("site.conf", "dump.py", "rename.php")]], "setup.sh", 80)
     owner = Visitor(0, (ip, 80), Ledger(), threading.Event())
     for project in ("Shop", "Warehouse"):
         owner.api("createProject", name=project)
@@ -118,21 +136,18 @@ def build_parent():
     if owner.api("createTask", title=LEDGER[1], project_id=archive) != LEDGER[0]:
         raise RuntimeError("the shop is not as the lab expects it")
     warm_up(Visitor(7, (ip, 80), Ledger(), threading.Event()), 3)
-    point = vx("machine", "capture", parent, "--name", PARENT)["id"]
-    vx("point", "wait", point, as_json=False)
-    clear("lab-parent")
-    log("the shop is ready as point", point)
+    keep_as(PARENT, parent)
 
 
-def open_shop():
+def open_shop(parent=PARENT, port=80):
     """A shop that carries on from the parent point: its machine id and address."""
-    point = next(p["id"] for p in vx("point", "list")["points"] if p["name"] == PARENT)
+    point = next(p["id"] for p in vx("point", "list")["points"] if p["name"] == parent)
     source = next(d["disk"] for d in vx("point", "get", point)["disks"] if d["name"] == "boot")
     disk = vx("disk", "copy", source, "--name", "lab-shop")["id"]
     vx("disk", "wait", disk, as_json=False)
     shop = vx("machine", "create", disk, "--point", point, "--name", SHOP, "--net", f"eth0={network(SHOP_NET)}", "--wait")["id"]
     ip = address(shop)
-    wait_port(ip, 9), wait_port(ip, 80)
+    wait_port(ip, 9), wait_port(ip, port)
     return shop, ip
 
 
