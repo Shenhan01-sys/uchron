@@ -11,7 +11,6 @@ use crate::{
     names::Tokens,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustix::fs::FallocateFlags;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -67,6 +66,19 @@ fn base(p: &Point, tokens: Option<&Tokens>) -> Value {
 
 fn pairs(v: &Value) -> io::Result<Tokens> {
     v.as_array().into_iter().flatten().map(|p| Ok((body(&p[0])?, body(&p[1])?))).collect()
+}
+
+/// Gives the first `len` bytes of a file back to the disk. Everything after them stays where it is.
+#[cfg(target_os = "linux")]
+fn punch(file: &File, len: u64) -> io::Result<()> {
+    use rustix::fs::FallocateFlags;
+    Ok(rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, 0, len)?)
+}
+
+/// virtax runs on Linux. Elsewhere there are only journals to read, and their room is not given back.
+#[cfg(not(target_os = "linux"))]
+fn punch(_: &File, _: u64) -> io::Result<()> {
+    Ok(())
 }
 
 /// The file that says where a journal begins, when its beginning is gone.
@@ -220,8 +232,7 @@ impl Tail {
         self.begun = p.line;
         self.entries.drain(..(p.next - self.first) as usize);
         self.first = p.next;
-        let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
-        rustix::fs::fallocate(&File::options().write(true).open(path)?, hole, 0, p.line)?;
+        punch(&File::options().write(true).open(path)?, p.line)?;
         Ok(gone)
     }
 
@@ -436,7 +447,9 @@ mod tests {
         assert_eq!(tail.forget(&path, 40, u64::MAX).unwrap(), 0, "not worth it");
         assert!(tail.forget(&path, 40, 1).unwrap() > 1_000_000);
         let after = std::fs::metadata(&path).unwrap();
-        assert!(after.len() == before.len() && after.blocks() * 512 < after.len() / 2, "the disk has its room back");
+        assert_eq!(after.len(), before.len());
+        let room = after.blocks() * 512;
+        assert!(room < after.len() / 2 || cfg!(not(target_os = "linux")), "the disk has its room back");
         let mut again = Tail::open(&path).unwrap();
         again.poll().unwrap();
         for t in [&tail, &again] {

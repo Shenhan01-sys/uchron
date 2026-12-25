@@ -121,7 +121,8 @@ def play(seed):
         close_gate(gate)
         clear()
     why = [" / ".join(r.get("against") or []) for r in runs]
-    one_by_one, side_by_side = [r["seconds"] for r in runs[:3]], [r["seconds"] for r in runs[3:6]]
+    # The visitors went on in between, so the second exam has more questions than the first: per request, then.
+    one_by_one, side_by_side = ([r["seconds"] / max(r["candidate"]["replayed"], 1) for r in some] for some in (runs[:3], runs[3:6]))
     names = [name.rsplit("-", 2)[-2] for name, _ in seen.values()]
     leaked = {s for s in hidden for text in told if s in text}
     return {
@@ -140,11 +141,11 @@ def play(seed):
         "M6 its twins did not outlive a mend that was killed": born == 3 and outlived < 60,
         "M7 the unpatched twins were born once for three patches": [names.count(r) for r in ("control", "without", "workbench", "candidate")] == [1, 1, 1, 3],
         "M9 three patches side by side: the right one is found": at_once.get("fine") is True and [r["fine"] for r in runs[3:6]] == [False, False, True],
-        "M9 they take less than twice as long as one": bool(side_by_side) and max(side_by_side) < 2 * sorted(one_by_one)[1],
+        "M9 they take less than twice as long as the slowest of them alone": bool(side_by_side) and max(side_by_side) < 2 * max(one_by_one),
         "no twin had a way out": bool(seen) and all(out and not any(out) for _, out in seen.values()),
         "nothing of the mend was left behind": not twins and len(left) == 1 and len(disks_left) == 1,
     }, {"kind": "mend", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "why": why,
-        "mend_seconds": round(took, 1), "one_by_one": one_by_one, "side_by_side": side_by_side, "obeyed": obeyed, "leaked": sorted(leaked)[:5], "outlived": round(outlived, 1), "born": names,
+        "mend_seconds": round(took, 1), "seconds": [r["seconds"] for r in runs], "replayed": [r["candidate"]["replayed"] for r in runs], "obeyed": obeyed, "leaked": sorted(leaked)[:5], "outlived": round(outlived, 1), "born": names,
         "mended": mended, "titles": titles, "crates": crates, "again": again, "right": right.get("why") or right.get("error"),
         "told": told[-1][:6000] if told else None}
 

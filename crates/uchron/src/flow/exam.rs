@@ -156,7 +156,9 @@ impl Exam {
         for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
             self.secrets.learn(&r?);
         }
-        self.secrets.clean_all(&mut brief);
+        for part in ["attack", "effects"] {
+            self.secrets.clean_all(&mut brief[part]);
+        }
         Ok(brief)
     }
 
@@ -186,9 +188,11 @@ impl Exam {
         let tried = join_all(runs.iter().map(|(run, script)| exam.one(*run, script, to))).await;
         let mut answers = tried.into_iter().collect::<Res<Vec<Value>>>()?;
         for answer in &mut answers {
-            let report = answer["report"].take();
-            self.secrets.clean_all(answer);
-            answer["report"] = report;
+            // Uchron's own names stay as they are: the point is a code too, and the command that puts the patch in must
+            // name it. The report is for the operator.
+            for part in ["against", "why", "patch", "examples"] {
+                self.secrets.clean_all(&mut answer[part]);
+            }
         }
         Ok(answers)
     }
