@@ -156,7 +156,7 @@ pub mod tests {
             status,
             diffs: diffs
                 .iter()
-                .map(|(was, now)| Diff { was: was.to_string(), now: now.to_string(), habit: None })
+                .map(|(was, now)| Diff { was: was.to_string(), now: now.to_string(), ..Diff::default() })
                 .collect(),
             question: None,
             response: None,
@@ -212,7 +212,7 @@ pub mod tests {
     fn what_the_patch_breaks_is_told_from_what_the_attack_had_done() {
         let style = || change("/css/light.css", &["cookie"], (200, 404), &[("status 200", "status 404")]);
         let mut board = page("contested");
-        board.diffs.push(Diff { was: "28.4.0".into(), now: "28.5.0".into(), habit: None });
+        board.diffs.push(Diff { was: "28.4.0".into(), now: "28.5.0".into(), ..Diff::default() });
         let answers = || vec![fended(), (5, page("contested")), (7, style()), (8, board.clone())];
         let j = verdict(answers(), "none");
         assert_eq!(j.unexpected.keys().copied().collect::<Vec<_>>(), [7, 8]);
@@ -228,7 +228,7 @@ pub mod tests {
         let clean = BTreeMap::from([(5, page("one way to cut it")), (8, page("contested"))]);
         let spared = BTreeMap::from([(3, Blow { target: "/x".into(), marks: vec![] })]);
         let candidate = BTreeMap::from([fended(), (5, page("another way")), (8, page("intruder, on a new page"))]);
-        let part = |was: &str, now: &str| Diff { was: was.into(), now: now.into(), habit: None };
+        let part = |was: &str, now: &str| Diff { was: was.into(), now: now.into(), ..Diff::default() };
         let told = |at_8: Diff| {
             let apart = BTreeMap::from([(5, vec![]), (8, vec![at_8])]);
             judge(

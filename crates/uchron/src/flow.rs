@@ -189,6 +189,8 @@ struct Birth {
     tokens: Tokens,
     at_once: usize,
     late: Arc<AtomicBool>,
+    /// What the operator does not count, on no machine: that is not the patch's doing.
+    units: Vec<String>,
 }
 
 impl Birth {
@@ -198,6 +200,7 @@ impl Birth {
             .knowing(self.tokens.clone())
             .at_once(self.at_once)
             .sharing(&self.late)
+            .not_counting(&self.units)
     }
 }
 
@@ -607,7 +610,8 @@ impl Flow {
         if let Some(full) = self.full().await? {
             return Err(format!("no twin is born: {full}").into());
         }
-        Ok(Birth { point, at, next, up, tokens, at_once: ask.at_once, late: Arc::default() })
+        let units = ask.accept.iter().filter_map(Rule::unit).collect();
+        Ok(Birth { point, at, next, up, tokens, at_once: ask.at_once, late: Arc::default(), units })
     }
 
     /// What is told of a patch, whatever came of it.

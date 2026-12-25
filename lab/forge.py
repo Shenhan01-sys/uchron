@@ -19,9 +19,12 @@ from visitors import Ledger, Visitor
 FORGE, HTTP, REPO = "uchron-lab-forge", 3000, "/owner/shop"
 OLD, NEW = "28.4.0", "28.5.0"
 OWNER = "Basic " + base64.b64encode(b"owner:lab-only-1").decode()
+# The forge tells how large a repository is on the disk. That hangs on how well its commits compress, and so on their
+# hashes, which are other on every machine: 18 KiB here may be 19 KiB there.
+SIZES = "number:KiB"
 # What the release changes in what people see, as uchron's report on it words it: the version at the foot of every page,
-# blanks between tags, one icon, and the markup of the list of commits.
-ACCEPT = f"change:{OLD}=>{NEW},blanks,change:svg-mfi-readme=>svg-mfi-document,path:/owner/shop/commits/branch/main"
+# blanks between tags, and the markup of the list of commits.
+ACCEPT = f"{SIZES},change:{OLD}=>{NEW},blanks,path:/owner/shop/commits/branch/main"
 
 
 class Coder(Visitor):
@@ -121,7 +124,7 @@ def play(kind, seed):
         go_home = five_visitors(ledger, 2.0, seed, Coder)
         log(f"the forge is open at {ip}, five people came in")
         time.sleep(22)
-        how = ("--accept", ACCEPT, "--from", "18 seconds ago", *update()) if kind == "update" else ("--from", "18 seconds ago", "--", "true")
+        how = ("--accept", ACCEPT, "--from", "18 seconds ago", *update()) if kind == "update" else ("--accept", SIZES, "--from", "18 seconds ago", "--", "true")
         report = uchron("patch", "--json", "--swap", *how)
         control, candidate = report.get("control") or {}, report.get("candidate") or {}
         swapped, on_new, undone, version = report.get("swapped") is True, None, {}, None

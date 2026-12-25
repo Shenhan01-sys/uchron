@@ -72,11 +72,13 @@ const QUARTER: i64 = 900;
 pub type Habit = (Vec<u8>, Vec<u8>);
 
 /// One difference nothing explains: the original's part and the twin's, cut short when they are long.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Diff {
     pub was: String,
     pub now: String,
     pub habit: Option<Habit>,
+    /// What both are numbers of: `KiB` for `28 KiB`, `ms` for `13ms`.
+    pub unit: Option<String>,
 }
 
 /// What one comparison found.
@@ -182,6 +184,15 @@ fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// What a number at `at` counts: what is written on to it, or the word after it.
+fn unit(words: &[&[u8]], at: usize) -> Option<String> {
+    let own = shape(words[at]).filter(|s| s[0] == b'#')?;
+    let after = || words[at + 1..].iter().find(|w| !w.iter().all(u8::is_ascii_whitespace)).copied();
+    let unit = if own.len() > 1 { &own[1..] } else { after()? };
+    (unit == b"%" || !unit[0].is_ascii_digit() && unit.iter().all(|b| word_byte(*b) || *b >= 0x80))
+        .then(|| String::from_utf8_lossy(unit).into_owned())
+}
+
 /// Two different words of the same length, at least 16: random codes, not content. Codes mix letters and digits, but one
 /// in two thousand of 16 hex digits has no letter, so it is enough that one of the two mixes them.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
@@ -262,7 +273,9 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             out.tokens.push((x, y));
         } else {
             let habit = shape(&x).filter(|s| shape(&y).as_ref() == Some(s)).and_then(|s| Some((label(&a, at)?, s)));
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit });
+            let numbers = shape(&x).zip(shape(&y)).is_some_and(|(p, q)| p == q && p[0] == b'#');
+            let unit = if numbers { unit(&a, at) } else { None };
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit });
         }
     }
     out
@@ -284,7 +297,7 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
     let mut out = Outcome::default();
     if orig.status != twin.status {
         let status = |r: &Response| format!("status {}", r.status);
-        out.diffs.push(Diff { was: status(orig), now: status(twin), habit: None });
+        out.diffs.push(Diff { was: status(orig), now: status(twin), ..Diff::default() });
         return out;
     }
     out.add(bytes(&compared_headers(orig), &compared_headers(twin), window));
@@ -400,6 +413,19 @@ mod tests {
         assert_eq!(habit("id a8f3k2", "id b9g4l3"), of("id", "~6"));
         assert_eq!(habit("made by ana", "made by bob"), None, "words are content");
         assert_eq!(habit("took 3ms", "took 3s"), None);
+    }
+
+    #[test]
+    fn a_number_is_known_by_what_it_counts() {
+        let unit = |a: &str, b: &str| bytes(a.as_bytes(), b.as_bytes(), &Window::default()).diffs.remove(0).unit;
+        assert_eq!(unit("<b>18 KiB</b>", "<b>19 KiB</b>").as_deref(), Some("KiB"));
+        assert_eq!(unit("<b>1.4 MiB</b>", "<b>12 MiB</b>").as_deref(), Some("MiB"));
+        assert_eq!(unit("took 13ms here", "took 9ms here").as_deref(), Some("ms"));
+        assert_eq!(unit("97%", "98%").as_deref(), Some("%"));
+        assert_eq!(unit("<b>3</b> open", "<b>4</b> open"), None, "a tag stands between");
+        assert_eq!(unit("3 4 5", "3 5 5"), None);
+        assert_eq!(unit("18 KiB", "18 MiB"), None, "that is another unit, not another number");
+        assert_eq!(unit("last 3", "last 4"), None);
     }
 
     #[test]

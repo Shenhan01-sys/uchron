@@ -61,6 +61,8 @@ const AT_LAST: [Duration; 5] = [
 const IN_A_ROW: usize = 4;
 /// After so many answers that stayed different however long they were given, no other is given any time.
 const IN_VAIN: usize = 50;
+/// And after so many, none is asked for again.
+const TIRED: usize = 200;
 
 /// A request whose answer from this machine differs from the original's in a way nothing explains.
 #[derive(Clone)]
@@ -113,6 +115,18 @@ struct Told {
     res: Response,
     answer: Duration,
     compare: Duration,
+}
+
+/// The closest of several answers to one question, and what all of them differed in.
+struct Best {
+    told: Told,
+    /// Whether any other answer is worth more, because the application had time to work since.
+    stale: bool,
+    always: HashSet<(String, String)>,
+}
+
+fn pair(d: &Diff) -> (String, String) {
+    (d.was.clone(), d.now.clone())
 }
 
 /// What a second witness listens for.
@@ -169,6 +183,8 @@ pub struct Twin {
     pub unknown: u64,
     /// How many requests were left out, because they never reached the original.
     never: u64,
+    /// Whose numbers may be any: `KiB`, when the operator says that sizes differ from one machine to the next.
+    units: Vec<String>,
     /// Which requests this twin is spared, and those it was: the attack, for the history in which it never came.
     spare: Vec<Rule>,
     pub spared: BTreeMap<u64, Blow>,
@@ -230,6 +246,7 @@ impl Twin {
             replayed: 0,
             unknown: 0,
             never: 0,
+            units: Vec::new(),
             spare: Vec::new(),
             spared: BTreeMap::new(),
             times: 0,
@@ -247,6 +264,11 @@ impl Twin {
     /// Twins of one machine learn from each other that its application works on after it answered.
     pub fn sharing(mut self, late: &Arc<AtomicBool>) -> Self {
         self.late = late.clone();
+        self
+    }
+
+    pub fn not_counting(mut self, units: &[String]) -> Self {
+        self.units = units.to_vec();
         self
     }
 
@@ -348,7 +370,7 @@ impl Twin {
             for (x, y) in out.tokens.drain(..) {
                 let was = String::from_utf8_lossy(&x).into_owned();
                 if let Err(other) = names.learn(x, y, rec.no) {
-                    out.diffs.push(Diff { was, now: String::from_utf8_lossy(&other).into_owned(), habit: None });
+                    out.diffs.push(Diff { was, now: String::from_utf8_lossy(&other).into_owned(), ..Diff::default() });
                 }
             }
             out.diffs.retain(|d| !compare::shortened(d.was.as_bytes(), d.now.as_bytes(), names.mine()));
@@ -359,6 +381,7 @@ impl Twin {
 
     fn makes_anew(&self, d: &Diff) -> bool {
         d.habit.as_ref().is_some_and(|h| self.restless.contains(h))
+            || d.unit.as_ref().is_some_and(|u| self.units.contains(u))
     }
 
     /// What the unpatched twin makes anew, the patched one may as well.
@@ -473,7 +496,7 @@ impl Twin {
             (None, _) => self.apart(original, &Tokens::new(), mine, &self.hearing.window),
         };
         // Held against each other the other way round, what the patch may change goes from new to old.
-        let back = |d: &Diff| Diff { was: d.now.clone(), now: d.was.clone(), habit: None };
+        let back = |d: &Diff| Diff { was: d.now.clone(), now: d.was.clone(), ..Diff::default() };
         let may =
             |d: &Diff| told.as_ref().is_some_and(|c| self.hearing.accept.iter().any(|r| r.covers(no, c, &back(d))));
         left.iter().all(may)
@@ -594,8 +617,9 @@ impl Twin {
 
     /// Asks a read whose answer differs again, for it may have differed only because the page was made right as a second
     /// or a minute turned, because the application was still at work on what an earlier request set off, or because it
-    /// makes a part of the page anew every time. Gives the last answer.
-    async fn once_more(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Told> {
+    /// makes a part of the page anew every time, or puts its parts in another order. Of the answers it gives once it had
+    /// its time, the one that comes closest to the original's counts: the twin can tell all of that.
+    async fn once_more(&mut self, rec: &Record, window: &Window, told: Told) -> io::Result<Told> {
         for second in (rec.t0.floor() as i64 + 1)..=(rec.t1.floor() as i64) {
             self.set_clock(second as f64 + 0.001).await?;
             let again = self.ask(rec, window).await;
@@ -605,39 +629,68 @@ impl Twin {
             }
         }
         self.set_clock(rec.t0).await?;
-        let pair = |d: &Diff| (d.was.clone(), d.now.clone());
+        let mut best = Best { always: told.out.diffs.iter().map(pair).collect(), told, stale: false };
+        // Before it is given any time: this finds another order, and nothing is learned from it yet.
+        for _ in 0..IN_A_ROW {
+            if self.settled(&best) || self.in_vain >= TIRED {
+                return Ok(best.told);
+            }
+            self.try_again(rec, window, &mut best).await;
+        }
         for (step, pause) in SETTLING.into_iter().enumerate() {
-            if step >= USUAL && (self.in_vain >= RARELY || !self.late.load(Relaxed)) {
+            if self.settled(&best) {
+                return Ok(best.told);
+            }
+            let unlikely = step >= USUAL && (self.in_vain >= RARELY || !self.late.load(Relaxed));
+            if self.in_vain >= IN_VAIN || unlikely {
                 break;
             }
-            if self.in_vain >= IN_VAIN || told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d))) {
-                return Ok(told);
-            }
             tokio::time::sleep(pause).await;
-            told = self.ask(rec, window).await;
-            self.count(rec.no, &told);
-            if told.out.diffs.is_empty() {
+            // What it told before may have been right by chance, while it was still at work.
+            best.stale = true;
+            self.try_again(rec, window, &mut best).await;
+            if best.told.out.diffs.is_empty() {
                 self.late.store(true, Relaxed);
-                return Ok(told);
             }
         }
-        // It had its time. What still differs from one answer to the next now is made anew for each.
-        for _ in 0..IN_A_ROW {
-            let again = self.ask(rec, window).await;
-            self.count(rec.no, &again);
-            let own = compare::answers(&told.res, &again.res, window);
-            if !own.reshaped {
+        // It had its time. What still differs from one answer to the next now is made anew for each. When words changed
+        // as well as numbers, parts of the page changed places, and whose number is whose would be a guess.
+        let mut last = self.try_again(rec, window, &mut best).await;
+        for _ in 1..IN_A_ROW {
+            if best.told.out.diffs.is_empty() {
+                break;
+            }
+            let next = self.try_again(rec, window, &mut best).await;
+            let own = compare::answers(&last, &next, window);
+            if !own.reshaped && own.diffs.iter().all(|d| d.habit.is_some()) {
                 self.restless.extend(own.diffs.into_iter().filter_map(|d| d.habit));
+                best.told.out.diffs.retain(|d| !self.makes_anew(d));
             }
-            told = again;
-            told.out.diffs.retain(|d| !self.makes_anew(d));
-            if told.out.diffs.is_empty() {
-                return Ok(told);
-            }
+            last = next;
         }
-        self.in_vain += 1;
-        self.stubborn.extend(told.out.diffs.iter().map(pair));
-        Ok(told)
+        if !best.told.out.diffs.is_empty() {
+            self.in_vain += 1;
+            self.stubborn.extend(best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)));
+        }
+        Ok(best.told)
+    }
+
+    /// Whether every difference left is one that was there before, however often and long after it was asked for.
+    fn settled(&self, best: &Best) -> bool {
+        best.told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d)))
+    }
+
+    /// Asks once more, and keeps the answer if none before came closer.
+    async fn try_again(&mut self, rec: &Record, window: &Window, best: &mut Best) -> Response {
+        let again = self.ask(rec, window).await;
+        self.count(rec.no, &again);
+        let now: HashSet<(String, String)> = again.out.diffs.iter().map(pair).collect();
+        best.always.retain(|p| now.contains(p));
+        let answer = again.res.clone();
+        if best.stale || again.out.diffs.len() <= best.told.out.diffs.len() {
+            (best.told, best.stale) = (again, false);
+        }
+        answer
     }
 
     /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A
@@ -748,6 +801,7 @@ impl Twin {
         let text = String::from_utf8_lossy;
         let mut anew: Vec<String> =
             self.restless.iter().map(|(label, shape)| format!("{} {}", text(label), text(shape))).collect();
+        anew.extend(self.units.iter().map(|unit| format!("every number of {unit}")));
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
                "unknown": self.unknown, "never_arrived": self.never, "spared": self.spared.len(),
@@ -1070,6 +1124,56 @@ mod tests {
         assert_eq!(patched.changed.keys().copied().collect::<Vec<_>>(), [1, 2]);
         let diffs = &patched.changed[&2].diffs;
         assert_eq!((diffs.len(), diffs[0].was.as_str(), diffs[0].now.as_str()), (1, "1", "2"));
+    }
+
+    /// `GET /N` tells who has how many boxes, in an order drawn anew for every answer.
+    async fn shuffled(seed: u64, version: &'static str, bobs: u64) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut rng = seed;
+            while let Ok((s, _)) = listener.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let Ok(Some(_)) = Reader::new(rd).request_head().await else { continue };
+                ticket(&mut rng);
+                let mut rows = ["<li>ana: 3 boxes</li>".to_string(), format!("<li>bob: {bobs} boxes</li>")];
+                rows.rotate_left((rng >> 40) as usize % 2);
+                let body = format!("<ul>{}</ul><p>shop {version}</p><p>{} KiB</p>", rows.concat(), 18 + seed);
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = wr.write_all(answer.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_order_drawn_anew_for_every_answer_is_no_change_but_a_number_that_changed_in_it_is() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-order", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = shuffled(1, "1.0", 5).await;
+        let up = Upstream::new("order".into(), String::new(), original, Clock::new(clock, 2));
+        let (journal, _) = Journal::open(&dir, "order", &up.is(), &original.to_string()).unwrap();
+        let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
+        for n in 0..12 {
+            gate.pass(&ask("GET", &format!("/{n}"))).await;
+        }
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        for (version, bobs, told) in
+            [("1.0", 5, vec![]), ("1.1", 5, vec![("1.0", "1.1")]), ("1.1", 6, vec![("5", "6"), ("1.0", "1.1")])]
+        {
+            let into = shuffled(2, version, bobs).await;
+            let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0)
+                .not_counting(&["KiB".to_string()]);
+            twin.catch_up(&tail, 12).await.unwrap();
+            assert_eq!(twin.changed.len(), if told.is_empty() { 0 } else { 12 }, "{:?}", twin.summary());
+            for c in twin.changed.values() {
+                let diffs: Vec<(&str, &str)> = c.diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
+                assert_eq!(diffs, told);
+            }
+            assert_eq!(twin.summary()["made_anew"], json!(["every number of KiB"]), "whose number it is was a guess");
+        }
     }
 
     #[tokio::test]

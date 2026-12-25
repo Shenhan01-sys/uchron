@@ -12,13 +12,15 @@ pub enum Rule {
     Path(String),
     /// This change and no other, on whichever page it shows.
     Change(String, String),
+    /// A number of these that became another number of them, on whichever page it shows.
+    Number(String),
     /// Changes of nothing but blanks.
     Blanks,
 }
 
 impl Rule {
-    /// `all`, `none`, request numbers, `header:NAME`, `path:/PREFIX`, `change:WAS=>NOW` and `blanks`, separated by
-    /// commas.
+    /// `all`, `none`, request numbers, `header:NAME`, `path:/PREFIX`, `change:WAS=>NOW`, `number:UNIT` and `blanks`,
+    /// separated by commas.
     pub fn parse(list: &str) -> Res<Vec<Rule>> {
         let mut rules = Vec::new();
         for r in list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none") {
@@ -27,14 +29,15 @@ impl Rule {
                 None if r == "blanks" => Rule::Blanks,
                 Some(("header", name)) if !name.is_empty() => Rule::Header(name.to_ascii_lowercase()),
                 Some(("path", prefix)) if prefix.starts_with('/') => Rule::Path(prefix.to_string()),
+                Some(("number", unit)) if !unit.is_empty() => Rule::Number(unit.into()),
                 Some(("change", c)) if c.split_once("=>").is_some_and(|(was, now)| was != now) => {
                     let (was, now) = c.split_once("=>").unwrap_or_default();
                     Rule::Change(was.into(), now.into())
                 }
                 _ => Rule::No(r.parse().map_err(|_| {
                     format!(
-                        "a rule is all, none, a request number, header:NAME, path:/PREFIX, change:WAS=>NOW or blanks, \
-                         not {r:?}"
+                        "a rule is all, none, a request number, header:NAME, path:/PREFIX, change:WAS=>NOW, \
+                         number:UNIT or blanks, not {r:?}"
                     )
                 })?),
             });
@@ -46,7 +49,7 @@ impl Rule {
     pub fn attack(list: &str) -> Res<Vec<(String, Rule)>> {
         let words = list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none").map(String::from);
         let rules: Vec<(String, Rule)> = words.zip(Rule::parse(list)?).collect();
-        match rules.iter().find(|(_, r)| matches!(r, Rule::All | Rule::Change(..) | Rule::Blanks)) {
+        match rules.iter().find(|(_, r)| matches!(r, Rule::All | Rule::Change(..) | Rule::Number(_) | Rule::Blanks)) {
             Some((word, _)) => Err(format!("--attack names requests, and {word} does not").into()),
             None => Ok(rules),
         }
@@ -59,13 +62,22 @@ impl Rule {
             Rule::No(n) => *n == no,
             Rule::Header(name) => marks.iter().any(|m| m == name),
             Rule::Path(prefix) => target.starts_with(prefix.as_str()),
-            Rule::Change(..) | Rule::Blanks => false,
+            Rule::Change(..) | Rule::Number(_) | Rule::Blanks => false,
+        }
+    }
+
+    /// Whose numbers may be any, if this rule is about that.
+    pub fn unit(&self) -> Option<String> {
+        match self {
+            Rule::Number(unit) => Some(unit.clone()),
+            _ => None,
         }
     }
 
     pub fn covers(&self, no: u64, c: &Change, d: &Diff) -> bool {
         match self {
             Rule::Change(was, now) => d.was == *was && d.now == *now,
+            Rule::Number(unit) => d.unit.as_ref() == Some(unit),
             Rule::Blanks => blank(d),
             _ => self.names(no, &c.target, &c.marks),
         }
@@ -102,12 +114,15 @@ mod tests {
             ["57", "path:/old/"]
         );
         assert!(Rule::attack("all").is_err() && Rule::attack("change:a=>b").is_err());
+        assert!(Rule::attack("number:KiB").is_err());
     }
 
     #[test]
     fn a_change_and_blanks_are_told_apart_from_what_else_changed_on_the_page() {
-        let page = change("/", &[], (200, 200), &[("28.4.0", "28.5.0"), ("", "\n\t"), ("3 open", "4 open")]);
-        let rules = Rule::parse("change:28.4.0=>28.5.0,blanks").unwrap();
+        let mut page =
+            change("/", &[], (200, 200), &[("28.4.0", "28.5.0"), ("", "\n\t"), ("3 open", "4 open"), ("18", "19")]);
+        page.diffs[3].unit = Some("KiB".into());
+        let rules = Rule::parse("change:28.4.0=>28.5.0,blanks,number:KiB").unwrap();
         let left: Vec<&str> = page
             .diffs
             .iter()

@@ -33,6 +33,11 @@ refused, because its work still shows in what visitors were told. A patch that b
 that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer it changes is
 one that you must expect.
 
+No two machines answer alike to the letter. Session codes, commit hashes, the time a page took, an order drawn anew for
+every answer, and work done a moment after the answer are told from real changes without a word about any application:
+by asking again, by giving the twin time, and by asking another twin that nobody patched. A number that is off by one is
+never explained away. If your application rounds what differs from machine to machine, you say so: `--accept number:KiB`.
+
 ## An agent writes the patch
 
 ```console

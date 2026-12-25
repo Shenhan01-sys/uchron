@@ -197,6 +197,7 @@ pub fn groups(changed: &BTreeMap<u64, Change>) -> Vec<Value> {
             let value = json!({
                 "what": what, "count": numbers.len(), "status": [first.change.status.0, first.change.status.1],
                 "only_these_carry": mine, "first": first.no, "example": first.example.map(|d| json!([d.was, d.now])),
+                "unit": first.example.and_then(|d| d.unit.as_deref()),
                 "accept": rule(&key, &numbers, prefix, changed), "requests": numbers,
             });
             (members.len(), first.no, value)
@@ -378,7 +379,8 @@ pub fn text(r: &Value) -> String {
         if before == after
             && let (Some(a), Some(b)) = (g["example"][0].as_str(), g["example"][1].as_str())
         {
-            out.push(format!("     for example {:?} became {:?}", short(a, 30), short(b, 30)));
+            let unit = g["unit"].as_str().map_or(String::new(), |u| format!(", a number of {}", short(u, 12)));
+            out.push(format!("     for example {:?} became {:?}{unit}", short(a, 30), short(b, 30)));
         }
         let only: Vec<&str> =
             g["only_these_carry"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -411,7 +413,7 @@ mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
-            diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), habit: None }],
+            diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), ..Diff::default() }],
             question: None,
             response: None,
             still: vec![],
@@ -497,10 +499,10 @@ mod tests {
                 let target = ["/", "/boards", "/issues/1"][n as usize % 3];
                 let mut c = change("GET", target, (200, 200), &["host"], ("28.4.0", "28.5.0"));
                 if target == "/boards" {
-                    c.diffs.push(Diff { was: "".into(), now: "\n\t".into(), habit: None });
+                    c.diffs.push(Diff { was: "".into(), now: "\n\t".into(), ..Diff::default() });
                 }
                 if n == 5 {
-                    c.diffs.push(Diff { was: "3 open".into(), now: "4 open".into(), habit: None });
+                    c.diffs.push(Diff { was: "3 open".into(), now: "4 open".into(), ..Diff::default() });
                 }
                 (n, c)
             })

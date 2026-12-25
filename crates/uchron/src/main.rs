@@ -86,7 +86,8 @@ touches the machine, it is told no password that came through the gate, and mend
 with the command by which a person puts it in.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
-change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks.
+change:WAS=>NOW, that change on whichever page it shows, blanks, changes of nothing but blanks, and number:UNIT, such as
+number:KiB for sizes that come out a little different on every machine, patched or not.
 
 patch exits with 0 when the patch is in, or, without --swap, when nothing speaks against it, as mend does when a patch
 passed; with 3 when uchron refused it; and with 1 when something went wrong.
