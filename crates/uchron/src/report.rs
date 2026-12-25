@@ -41,7 +41,7 @@ const NAMED: usize = 5;
 const WIDE: usize = 72;
 
 /// The kind of page a target asks for: numbers and codes become `#`, and a file is known by its folder and its ending.
-fn kind(target: &str) -> String {
+pub fn kind(target: &str) -> String {
     let plain = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic() || "-_.".contains(c));
     let code = |s: &str| s.len() >= 16 || s.chars().all(|c| c.is_ascii_digit());
     let (path, query) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));

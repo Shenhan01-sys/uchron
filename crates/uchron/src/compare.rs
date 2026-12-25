@@ -133,7 +133,7 @@ fn date_length(b: &[u8]) -> Option<usize> {
 
 /// Dates with their time of day, runs of letters, digits, `_` and `-`, with a full stop between two digits, and every
 /// other byte on its own.
-fn words(b: &[u8]) -> Vec<&[u8]> {
+pub fn words(b: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {

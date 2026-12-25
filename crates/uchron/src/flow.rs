@@ -5,6 +5,8 @@
 //! does not, the replay itself cannot be trusted, and uchron refuses to swap whatever the candidate says. When the
 //! operator tells which requests were the attack, a third twin lives through the history in which they never came.
 
+#[cfg(test)]
+mod chance;
 mod exam;
 
 pub use exam::Exam;
@@ -20,7 +22,7 @@ use crate::{
     report,
     rules::Rule,
     serving::Serving,
-    twin::{Change, Hearing, QUESTIONS, Twin, marks},
+    twin::{Change, Hearing, QUESTIONS, Sway, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
 };
 use futures_util::future::join_all;
@@ -169,6 +171,25 @@ impl Unpatched {
     fn teach(&mut self, candidate: &mut Twin) {
         self.teach_each_other();
         candidate.learn_from(&self.control);
+    }
+
+    /// Holds against the patch what the patched twin told now one way and then another, where an unpatched one does not.
+    /// An answer that came right and stayed right may only have been given too early: that is no fault, unless the twin
+    /// wavers on that kind of page now as well, when it has nothing left to do.
+    async fn steady(&self, candidate: &mut Twin) {
+        let (mut sway, mut calm) = (Sway::default(), BTreeSet::new());
+        for (no, (change, mut own)) in std::mem::take(&mut candidate.wavered) {
+            let Some(question) = &change.question else { continue };
+            let page = report::kind(&change.target);
+            if !calm.contains(&page) {
+                own.extend(candidate.wavers(question, &self.window).await);
+            }
+            if self.control.sways(question, &own, &mut sway, &self.window).await.is_empty() {
+                calm.insert(page);
+            } else {
+                candidate.changed.insert(no, change);
+            }
+        }
     }
 
     fn teach_each_other(&mut self) {
@@ -788,6 +809,7 @@ impl Flow {
         to: &Say,
     ) -> Res<Verdict> {
         candidate.learn_from(&unpatched.control);
+        unpatched.steady(candidate).await;
         let without = match &unpatched.without {
             Some(w) => format!(", and without the attack {} are other", w.changed.len()),
             None => String::new(),
@@ -854,6 +876,7 @@ impl Flow {
                 if !c.control.changed.is_empty() {
                     return Res::Ok(Err(UNTRUSTED.to_string()));
                 }
+                c.steady(k).await;
                 let judged = verdict(ask, c, k);
                 if !judged.against.is_empty() {
                     let why = judged.against.join("; ");

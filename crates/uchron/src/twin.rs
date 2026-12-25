@@ -45,6 +45,9 @@ const SETTLING: [Duration; 6] = [
 /// The last steps are only for an application that is known to work on after it answered, and only as long as that has
 /// rarely been in vain.
 const USUAL: usize = 4;
+/// And of one that never was seen to do so, although it was given time again and again, not even the usual ones are
+/// waited for: a patch that changes every page would be a long wait.
+const SOON: usize = 2;
 const RARELY: usize = 10;
 /// Such an application is also given time after each write: half of what the original had until the next request, and
 /// no more than this. Without it, somebody reads a message before it is written, and it stays unread for ever.
@@ -59,6 +62,14 @@ const AT_LAST: [Duration; 5] = [
 ];
 /// How often one question is asked in a row to see what the application makes anew for every answer.
 const IN_A_ROW: usize = 4;
+/// How often an answer that came right is asked for once more, to see whether it stays right.
+const STAYS: usize = 6;
+/// How often the patched twin is asked in a row, once it has nothing left to do, whether it wavers still.
+const CALM: usize = 20;
+/// How often an unpatched twin is asked in a row whether it tells now one thing and then another, as the patched did.
+const SWAYS: usize = 12;
+/// How many orders are remembered at most that parts of a page were seen to change to.
+const SWINGS: usize = 256;
 /// After so many answers that stayed different however long they were given, no other is given any time.
 const IN_VAIN: usize = 50;
 /// And after so many, none is asked for again.
@@ -122,10 +133,35 @@ struct Best {
     told: Told,
     /// Whether any other answer is worth more, because the application had time to work since.
     stale: bool,
-    always: HashSet<(String, String)>,
+    always: HashSet<Pair>,
+    /// The answer before, to see what the twin tells now and another way then.
+    last: Response,
 }
 
-fn pair(d: &Diff) -> (String, String) {
+/// What changed places, or takes other values, between one machine's own answers to one question.
+#[derive(Default)]
+pub struct Sway {
+    words: HashSet<Vec<u8>>,
+    habits: HashSet<compare::Habit>,
+}
+
+impl Sway {
+    fn learn(&mut self, d: Diff) {
+        for word in [&d.was, &d.now].into_iter().flat_map(|part| compare::words(part.as_bytes())) {
+            self.words.insert(word.to_vec());
+        }
+        self.habits.extend(d.habit);
+    }
+
+    fn covers(&self, d: &Diff) -> bool {
+        let words = || [&d.was, &d.now].into_iter().flat_map(|part| compare::words(part.as_bytes()));
+        d.habit.as_ref().is_some_and(|h| self.habits.contains(h)) || words().all(|w| self.words.contains(w))
+    }
+}
+
+type Pair = (String, String);
+
+fn pair(d: &Diff) -> Pair {
     (d.was.clone(), d.now.clone())
 }
 
@@ -183,6 +219,13 @@ pub struct Twin {
     pub unknown: u64,
     /// How many requests were left out, because they never reached the original.
     never: u64,
+    /// Parts of a page that changed places between two answers to one question, as the differences that makes, whole.
+    /// An answer to a write cannot be asked for again, so the same differences there are known by this.
+    swings: HashSet<Vec<Pair>>,
+    /// Answers of which one was right and another was not, with no time between them: the wrong one, and what was wrong
+    /// once more after it had been right. Held against the patch unless an unpatched twin does the same.
+    pub wavered: BTreeMap<u64, (Change, Vec<Diff>)>,
+    wavering: HashSet<Pair>,
     /// Whose numbers may be any: `KiB`, when the operator says that sizes differ from one machine to the next.
     units: Vec<String>,
     /// Which requests this twin is spared, and those it was: the attack, for the history in which it never came.
@@ -246,6 +289,9 @@ impl Twin {
             replayed: 0,
             unknown: 0,
             never: 0,
+            swings: HashSet::new(),
+            wavered: BTreeMap::new(),
+            wavering: HashSet::new(),
             units: Vec::new(),
             spare: Vec::new(),
             spared: BTreeMap::new(),
@@ -375,8 +421,32 @@ impl Twin {
             }
             out.diffs.retain(|d| !compare::shortened(d.was.as_bytes(), d.now.as_bytes(), names.mine()));
         }
-        out.diffs.retain(|d| !self.makes_anew(d));
+        self.leave_out(&mut out.diffs);
         Told { out, res, answer, compare: read.elapsed() }
+    }
+
+    /// Takes out what is no difference for this twin: what is made anew, and what only stands in another order.
+    fn leave_out(&self, diffs: &mut Vec<Diff>) {
+        diffs.retain(|d| !self.makes_anew(d));
+        for swing in &self.swings {
+            while let Some(at) =
+                diffs.windows(swing.len()).position(|part| part.iter().map(pair).eq(swing.iter().cloned()))
+            {
+                diffs.drain(at..at + swing.len());
+            }
+        }
+    }
+
+    /// Remembers parts of a page that only changed places from one answer to the next: the same words, all of them.
+    fn learn_swing(&mut self, own: &[Diff]) {
+        let swing: Vec<Pair> = own.iter().filter(|d| !self.makes_anew(d)).map(pair).collect();
+        let (mut was, mut now): (Vec<&String>, Vec<&String>) = swing.iter().map(|(was, now)| (was, now)).unzip();
+        was.sort_unstable();
+        now.sort_unstable();
+        if swing.len() > 1 && self.swings.len() < SWINGS && was == now {
+            self.swings.insert(swing.iter().map(|(was, now)| (now.clone(), was.clone())).collect());
+            self.swings.insert(swing);
+        }
     }
 
     fn makes_anew(&self, d: &Diff) -> bool {
@@ -387,6 +457,7 @@ impl Twin {
     /// What the unpatched twin makes anew, the patched one may as well.
     pub fn learn_from(&mut self, other: &Twin) {
         self.restless.extend(other.restless.iter().cloned());
+        self.swings.extend(other.swings.iter().cloned());
         self.settle();
     }
 
@@ -484,7 +555,9 @@ impl Twin {
         let out = compare::answers(&renamed(theirs, names), &renamed(mine, &self.theirs()), window);
         let short: Tokens = out.tokens.iter().flat_map(|(x, y)| compare::beginnings(x, y)).collect();
         let explained = |d: &Diff| self.makes_anew(d) || compare::shortened(d.was.as_bytes(), d.now.as_bytes(), &short);
-        out.diffs.into_iter().filter(|d| !explained(d)).collect()
+        let mut diffs: Vec<Diff> = out.diffs.into_iter().filter(|d| !explained(d)).collect();
+        self.leave_out(&mut diffs);
+        diffs
     }
 
     /// Whether an answer of this twin is what the patched one told there, but for what the patch may change.
@@ -552,7 +625,7 @@ impl Twin {
     fn settle(&mut self) {
         let mut changed = std::mem::take(&mut self.changed);
         changed.retain(|_, c| {
-            c.diffs.retain(|d| !self.makes_anew(d));
+            self.leave_out(&mut c.diffs);
             !c.diffs.is_empty()
         });
         self.changed = changed;
@@ -597,22 +670,24 @@ impl Twin {
         }
         self.times += told.out.times;
         if !told.out.diffs.is_empty() {
-            let status = told.res.status;
-            self.kept += told.res.body.len();
-            let response = (self.kept <= ROOM).then(|| Arc::new(told.res));
-            let change = Change {
-                method: rec.request.method.clone(),
-                target: rec.request.target.clone(),
-                marks: marks(&rec.request),
-                status: (rec.response.status, status),
-                diffs: told.out.diffs,
-                question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
-                response,
-                still: Vec::new(),
-            };
+            let change = self.change(rec, told.out.diffs, told.res);
             self.changed.insert(rec.no, change);
         }
         Ok(())
+    }
+
+    fn change(&mut self, rec: &Record, diffs: Vec<Diff>, res: Response) -> Change {
+        self.kept += res.body.len();
+        Change {
+            method: rec.request.method.clone(),
+            target: rec.request.target.clone(),
+            marks: marks(&rec.request),
+            status: (rec.response.status, res.status),
+            diffs,
+            question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
+            response: (self.kept <= ROOM).then(|| Arc::new(res)),
+            still: Vec::new(),
+        }
     }
 
     /// Asks a read whose answer differs again, for it may have differed only because the page was made right as a second
@@ -629,19 +704,48 @@ impl Twin {
             }
         }
         self.set_clock(rec.t0).await?;
-        let mut best = Best { always: told.out.diffs.iter().map(pair).collect(), told, stale: false };
+        let first = (told.out.diffs.clone(), told.res.clone());
+        let always = told.out.diffs.iter().map(pair).collect();
+        let mut best = Best { always, last: told.res.clone(), told, stale: false };
         // Before it is given any time: this finds another order, and nothing is learned from it yet.
         for _ in 0..IN_A_ROW {
             if self.settled(&best) || self.in_vain >= TIRED {
-                return Ok(best.told);
+                break;
             }
             self.try_again(rec, window, &mut best).await;
+        }
+        // No time passed, and it told something else. Is that the application's way, or the patch's doing?
+        let mut wavered = first.0;
+        wavered.retain(|d| !best.told.out.diffs.contains(d));
+        if wavered.iter().any(|d| !self.wavering.contains(&pair(d))) {
+            let mut back: Vec<Diff> = Vec::new();
+            for _ in 0..STAYS {
+                let again = self.ask(rec, window).await;
+                self.count(rec.no, &again);
+                back.extend(
+                    wavered
+                        .iter()
+                        .filter(|d| again.out.diffs.contains(d) && !back.contains(d))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+            self.wavering.extend(wavered.iter().map(pair));
+            let change = self.change(rec, wavered, first.1);
+            self.wavered.insert(rec.no, (change, back));
+        }
+        if self.settled(&best) || self.in_vain >= TIRED {
+            return Ok(best.told);
         }
         for (step, pause) in SETTLING.into_iter().enumerate() {
             if self.settled(&best) {
                 return Ok(best.told);
             }
-            let unlikely = step >= USUAL && (self.in_vain >= RARELY || !self.late.load(Relaxed));
+            let rarely = self.in_vain < RARELY;
+            let unlikely = match self.late.load(Relaxed) {
+                true => step >= USUAL && !rarely,
+                false => step >= if rarely { USUAL } else { SOON },
+            };
             if self.in_vain >= IN_VAIN || unlikely {
                 break;
             }
@@ -655,18 +759,16 @@ impl Twin {
         }
         // It had its time. What still differs from one answer to the next now is made anew for each. When words changed
         // as well as numbers, parts of the page changed places, and whose number is whose would be a guess.
-        let mut last = self.try_again(rec, window, &mut best).await;
+        self.try_again(rec, window, &mut best).await;
         for _ in 1..IN_A_ROW {
             if best.told.out.diffs.is_empty() {
                 break;
             }
-            let next = self.try_again(rec, window, &mut best).await;
-            let own = compare::answers(&last, &next, window);
+            let own = self.try_again(rec, window, &mut best).await;
             if !own.reshaped && own.diffs.iter().all(|d| d.habit.is_some()) {
                 self.restless.extend(own.diffs.into_iter().filter_map(|d| d.habit));
-                best.told.out.diffs.retain(|d| !self.makes_anew(d));
+                self.leave_out(&mut best.told.out.diffs);
             }
-            last = next;
         }
         if !best.told.out.diffs.is_empty() {
             self.in_vain += 1;
@@ -680,17 +782,61 @@ impl Twin {
         best.told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d)))
     }
 
-    /// Asks once more, and keeps the answer if none before came closer.
-    async fn try_again(&mut self, rec: &Record, window: &Window, best: &mut Best) -> Response {
+    /// Asks once more, and keeps the answer if none before came closer. Gives how it differs from the one before.
+    async fn try_again(&mut self, rec: &Record, window: &Window, best: &mut Best) -> compare::Outcome {
         let again = self.ask(rec, window).await;
         self.count(rec.no, &again);
-        let now: HashSet<(String, String)> = again.out.diffs.iter().map(pair).collect();
+        let now: HashSet<Pair> = again.out.diffs.iter().map(pair).collect();
         best.always.retain(|p| now.contains(p));
-        let answer = again.res.clone();
-        if best.stale || again.out.diffs.len() <= best.told.out.diffs.len() {
+        let own = compare::answers(&best.last, &again.res, window);
+        if !own.reshaped {
+            self.learn_swing(&own.diffs);
+        }
+        best.last = again.res.clone();
+        // By how much differs, not in how many places: a page that tells more in one stretch differs in fewer.
+        let much = |told: &Told| {
+            let words = |d: &Diff| d.was.trim().len() + d.now.trim().len();
+            (told.out.diffs.iter().map(words).sum::<usize>(), told.out.diffs.len())
+        };
+        if best.stale || much(&again) <= much(&best.told) {
             (best.told, best.stale) = (again, false);
         }
-        answer
+        own
+    }
+
+    /// What this twin tells now one way, then another, and then the first again, asked the same again and again, but for
+    /// what it is known for.
+    pub async fn wavers(&self, question: &Request, window: &Window) -> Vec<Diff> {
+        let (mut last, mut all) = (self.send(question).await, HashSet::new());
+        for _ in 1..CALM {
+            let answer = self.send(question).await;
+            let mut own = compare::answers(&last, &answer, window).diffs;
+            self.leave_out(&mut own);
+            all.extend(own);
+            last = answer;
+        }
+        // What changed once and for good was work it still had to finish.
+        let there: HashSet<Pair> = all.iter().map(pair).collect();
+        all.into_iter().filter(|d| there.contains(&(d.now.clone(), d.was.clone()))).collect()
+    }
+
+    /// What of these differences this twin does not show between its own answers when it is asked the same again and
+    /// again. What it does show is added to `sway`.
+    pub async fn sways(&self, question: &Request, diffs: &[Diff], sway: &mut Sway, window: &Window) -> Vec<Diff> {
+        let left = |sway: &Sway| -> Vec<Diff> {
+            diffs.iter().filter(|d| !self.makes_anew(d) && !sway.covers(d)).cloned().collect()
+        };
+        let mut last: Option<Response> = None;
+        for _ in 0..SWAYS {
+            if left(sway).is_empty() {
+                break;
+            }
+            let answer = self.send(question).await;
+            if let Some(last) = last.replace(answer.clone()) {
+                compare::answers(&last, &answer, window).diffs.into_iter().for_each(|d| sway.learn(d));
+            }
+        }
+        left(sway)
     }
 
     /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A

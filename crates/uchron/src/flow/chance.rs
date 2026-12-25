@@ -1,0 +1,492 @@
+//! Histories drawn by lot, and an answer key worked out without uchron.
+//!
+//! Dice decide who does what in a small shop, when an intruder comes, and which patch is tried. The shop is as awkward
+//! as real ones: session codes, form codes, page times, icons in another order every time, times of day, and news that
+//! are only there a moment after the answer. The key comes from the same shop's rules with none of that and no network:
+//! which answers the patch gets wrong, and so whether it may go in. Uchron has to come to the same, through a gate, a
+//! journal, three twins and the judge. Only virtax is left out.
+//!
+//! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
+
+use super::*;
+use crate::{
+    clock::Clock,
+    http1::{Reader, Request, Response},
+    journal::Journal,
+    record::Tail,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex as Slot,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+const KEY: &str = "warehouse-7";
+/// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
+const LATE: Duration = Duration::from_millis(15);
+const THINKS: Duration = Duration::from_millis(40);
+
+struct Dice(u64);
+
+impl Dice {
+    fn of(seed: u64) -> Self {
+        let mut d = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        (0..8).for_each(|_| _ = d.roll(2));
+        d
+    }
+
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % sides
+    }
+
+    fn code(&mut self, length: usize) -> String {
+        (0..length).map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[self.roll(36)] as char).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Patch {
+    Nothing,
+    Right,
+    /// Says no, and does it all the same.
+    Pretends,
+    /// Takes the page away, from the scanner too.
+    Deletes,
+    /// The rest close the hole and get something else wrong: this kind of page fails,
+    Breaks(&'static str),
+    /// the count is one too high,
+    Miscounts,
+    /// the newest thing is missing on the front page,
+    Forgets,
+    /// every page tells another version, which somebody expects, or nobody,
+    Renames,
+    /// one answer in three is an error,
+    Wavers,
+    /// or the front page has lost its order.
+    Shuffles,
+}
+
+const PATCHES: [Patch; 13] = [
+    Patch::Nothing,
+    Patch::Right,
+    Patch::Right,
+    Patch::Pretends,
+    Patch::Deletes,
+    Patch::Breaks("/thing/"),
+    Patch::Breaks("/news"),
+    Patch::Miscounts,
+    Patch::Forgets,
+    Patch::Renames,
+    Patch::Renames,
+    Patch::Wavers,
+    Patch::Shuffles,
+];
+
+#[derive(Clone, Debug)]
+enum Act {
+    LogIn,
+    Front,
+    Thing(usize),
+    Count,
+    News,
+    Add(String),
+    Rename(usize, String),
+    /// The page nobody locked: with a key, by the scanner, or without, by the intruder.
+    Old(usize, String, bool),
+}
+
+/// The shop's rules, and nothing else: what is there, and what a page says about it.
+#[derive(Default, Clone)]
+struct Things(Vec<(String, usize)>);
+
+impl Things {
+    /// The status and the lines of a page. `seen` of the things are old enough to be in the news.
+    fn turn(&mut self, who: usize, act: &Act, patch: Patch, seen: usize) -> Page {
+        let all = &mut self.0;
+        let closed = !matches!(patch, Patch::Nothing);
+        let broken = |page| patch == Patch::Breaks(page);
+        match act {
+            Act::LogIn => (200, vec![format!("welcome, person {who}")]),
+            Act::Front => {
+                let shown = if patch == Patch::Forgets { all.len().saturating_sub(1) } else { all.len() };
+                (200, all[..shown].iter().map(|(title, by)| format!("{title}, by person {by}")).collect())
+            }
+            Act::Thing(_) if broken("/thing/") => (500, vec!["something went wrong".into()]),
+            Act::Thing(n) => match all.get(*n) {
+                Some((title, by)) => (200, vec![format!("{title}, by person {by}")]),
+                None => (404, vec!["no such thing".into()]),
+            },
+            Act::Count => (200, vec![format!("{} things", all.len() + usize::from(patch == Patch::Miscounts))]),
+            Act::News if broken("/news") => (500, vec!["something went wrong".into()]),
+            Act::News => (200, vec![format!("{} new", all[..seen].iter().filter(|(_, by)| *by != who).count())]),
+            Act::Add(title) => {
+                all.push((title.clone(), who));
+                (200, vec![format!("added thing {}", all.len() - 1)])
+            }
+            Act::Rename(n, title) | Act::Old(n, title, _) if *n < all.len() => {
+                let old = matches!(act, Act::Old(..));
+                let stranger = matches!(act, Act::Old(_, _, false));
+                let refused = match patch {
+                    Patch::Deletes if old => Some((404, true)),
+                    Patch::Pretends if stranger => Some((403, false)),
+                    _ if stranger && closed => Some((403, true)),
+                    _ => None,
+                };
+                if !matches!(refused, Some((_, true))) {
+                    all[*n].0 = title.clone();
+                }
+                refused.map_or((200, vec!["renamed".into()]), |(status, _)| (status, vec!["no".into()]))
+            }
+            _ => (404, vec!["no such thing".into()]),
+        }
+    }
+}
+
+type Page = (u16, Vec<String>);
+
+/// What every request is answered when the attack does or does not come, without anything that is drawn anew. Somebody
+/// whose last page failed, and had not failed in `was`, has no slip to send the next form with.
+fn played(acts: &[(usize, Act)], patch: Patch, attack: bool, was: Option<&[Page]>) -> Vec<Page> {
+    let (mut things, mut without_slip) = (Things::default(), HashSet::new());
+    let turn = |(i, (who, act)): (usize, &(usize, Act))| {
+        if !attack && matches!(act, Act::Old(_, _, false)) {
+            return (0, Vec::new());
+        }
+        let seen = things.0.len();
+        let page = match act {
+            Act::Add(_) | Act::Rename(..) if without_slip.contains(who) => (403, vec!["who are you?".to_string()]),
+            _ => things.turn(*who, act, patch, seen),
+        };
+        if was.is_some_and(|was| was[i].0 != page.0) {
+            without_slip.insert(*who);
+        } else {
+            without_slip.remove(who);
+        }
+        page
+    };
+    acts.iter().enumerate().map(turn).collect()
+}
+
+/// A machine's clock: it runs, or is held.
+#[derive(Default)]
+struct Wall(Slot<Option<f64>>);
+
+impl Wall {
+    fn now(&self) -> f64 {
+        self.0.lock().unwrap().unwrap_or_else(gate::now)
+    }
+
+    async fn helper(self: Arc<Self>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let wall = self.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = match line.split_once(' ') {
+                            Some(("T", secs)) => {
+                                *wall.0.lock().unwrap() = secs.parse().ok();
+                                "ok\n".to_string()
+                            }
+                            _ => format!("{:.6}\n", wall.now()),
+                        };
+                        let _ = wr.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+}
+
+/// The shop as a server, with everything that makes two of them answer differently.
+struct Shop {
+    things: Things,
+    added: Vec<(Instant, i64)>,
+    sessions: HashMap<String, usize>,
+    slips: HashSet<String>,
+    dice: Dice,
+    patch: Patch,
+    wall: Arc<Wall>,
+}
+
+impl Shop {
+    /// Opens one: where it answers, and its clock.
+    async fn open(seed: u64, patch: Patch) -> (SocketAddr, SocketAddr) {
+        let (wall, listener) = (Arc::new(Wall::default()), TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (addr, clock) = (listener.local_addr().unwrap(), wall.clone().helper().await);
+        let shop = Arc::new(Slot::new(Shop {
+            things: Things::default(),
+            added: Vec::new(),
+            sessions: HashMap::new(),
+            slips: HashSet::new(),
+            dice: Dice::of(seed),
+            patch,
+            wall,
+        }));
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(Self::serve(s, shop.clone()));
+            }
+        });
+        (addr, clock)
+    }
+
+    async fn serve(s: TcpStream, shop: Arc<Slot<Shop>>) {
+        let (rd, mut wr) = s.into_split();
+        let mut rd = Reader::new(rd);
+        let Ok(Some(head)) = rd.request_head().await else { return };
+        let Ok(req) = rd.request_body(head, 1 << 20).await else { return };
+        let answer = shop.lock().unwrap().answer(&req);
+        let _ = wr.write_all(&answer.encode(false, true)).await;
+    }
+
+    fn answer(&mut self, req: &Request) -> Response {
+        let header = |name: &str| {
+            let found = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name));
+            found.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default()
+        };
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        let field = |name: &str| {
+            let found = body.split('&').filter_map(|f| f.split_once('=')).find(|(k, _)| *k == name);
+            found.map(|(_, v)| v.to_string()).unwrap_or_default()
+        };
+        let path = req.target.as_str();
+        let who = self.sessions.get(header("cookie").trim_start_matches("sid=")).copied();
+        let number = |s: &str| s.parse().unwrap_or(usize::MAX);
+        let act = match (req.method.as_str(), path.trim_matches(|c: char| c.is_ascii_digit())) {
+            ("POST", "/login") => Some(Act::LogIn),
+            ("POST", "/old/rename") => Some(Act::Old(number(&field("id")), field("title"), header("x-key") == KEY)),
+            (_, _) if who.is_none() => None,
+            ("POST", _) if !self.slips.contains(&field("slip")) => None,
+            ("POST", "/add") => Some(Act::Add(field("title"))),
+            ("POST", "/rename/") => Some(Act::Rename(number(&path[8..]), field("title"))),
+            ("GET", "/") => Some(Act::Front),
+            ("GET", "/count") => Some(Act::Count),
+            ("GET", "/news") => Some(Act::News),
+            ("GET", "/thing/") => Some(Act::Thing(number(&path[7..]))),
+            _ => None,
+        };
+        let act_is_front = matches!(act, Some(Act::Front));
+        let mut headers = vec![("Content-Type".to_string(), b"text/html".to_vec())];
+        let who = if matches!(act, Some(Act::LogIn)) { number(&field("user")) } else { who.unwrap_or(9) };
+        let (status, mut lines) = match &act {
+            Some(act) => {
+                let seen = self.added.iter().take_while(|(at, _)| at.elapsed() >= LATE).count();
+                self.things.turn(who, act, self.patch, seen)
+            }
+            None => (403, vec!["who are you?".to_string()]),
+        };
+        match act {
+            Some(Act::LogIn) => {
+                let sid = self.dice.code(24);
+                headers.push(("Set-Cookie".into(), format!("sid={sid}").into_bytes()));
+                self.sessions.insert(sid, who);
+            }
+            Some(Act::Add(_)) => self.added.push((Instant::now(), self.wall.now() as i64)),
+            Some(Act::Thing(n)) if status == 200 => lines.push(format!("since {}", self.added[n].1)),
+            _ => {}
+        }
+        if self.patch == Patch::Shuffles && act_is_front {
+            (1..lines.len()).for_each(|i| lines.swap(i, self.dice.roll(i + 1)));
+        }
+        if self.patch == Patch::Wavers && self.dice.roll(3) == 0 {
+            return Response { status: 500, reason: "No".into(), headers, body: b"something went wrong".to_vec() };
+        }
+        let slip = self.dice.code(20);
+        self.slips.insert(slip.clone());
+        let mut icons = ["<i class=star>* 3</i>", "<i class=box># 12</i>"];
+        icons.rotate_left(self.dice.roll(2));
+        let version = if self.patch == Patch::Renames { "1.1" } else { "1.0" };
+        let body = format!(
+            "<html><h1>shop {version}</h1><p>{}</p><ul>{}</ul><input name=slip value={slip}><p>Page: <b>{}ms</b></p></html>",
+            icons.concat(),
+            lines.iter().map(|l| format!("<li>{l}</li>")).collect::<String>(),
+            3 + self.dice.roll(90)
+        );
+        Response { status, reason: "OK".into(), headers, body: body.into_bytes() }
+    }
+}
+
+/// Who does what. Everybody logs in first, and the intruder comes once.
+fn drawn(dice: &mut Dice) -> Vec<(usize, Act)> {
+    let mut acts: Vec<(usize, Act)> = (0..3).map(|who| (who, Act::LogIn)).collect();
+    acts.extend((0..3).map(|who| (who, Act::Add(format!("thing of {}", dice.code(5))))));
+    let (long, comes) = (18 + dice.roll(30), 2 + dice.roll(14));
+    let mut there = 3;
+    for i in 0..long {
+        let (who, n, title) = (dice.roll(3), dice.roll(there), format!("now {}", dice.code(5)));
+        if i == comes {
+            acts.push((8, Act::Old(n, format!("broken into {}", dice.code(4)), false)));
+        }
+        acts.push(match dice.roll(12) {
+            0..3 => (who, Act::Front),
+            3..5 => (who, Act::Thing(dice.roll(there + 1))),
+            5 => (who, Act::Count),
+            6 => (who, Act::News),
+            7 | 8 => {
+                there += 1;
+                (who, Act::Add(title))
+            }
+            9 => (who, Act::Rename(n, title)),
+            _ => (7, Act::Old(n, title, true)),
+        });
+    }
+    acts
+}
+
+/// Does what was drawn at the gate, as browsers do: with the cookie they were given, and the slip of the last page.
+async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
+    let mut held: HashMap<usize, (String, String)> = HashMap::new();
+    for (who, act) in acts {
+        let (sid, slip) = held.get(who).cloned().unwrap_or_default();
+        let (method, target, body) = match act {
+            Act::LogIn => ("POST", "/login".to_string(), format!("user={who}")),
+            Act::Front => ("GET", "/".into(), String::new()),
+            Act::Thing(n) => ("GET", format!("/thing/{n}"), String::new()),
+            Act::Count => ("GET", "/count".into(), String::new()),
+            Act::News => ("GET", "/news".into(), String::new()),
+            Act::Add(title) => ("POST", "/add".into(), format!("slip={slip}&title={title}")),
+            Act::Rename(n, title) => ("POST", format!("/rename/{n}"), format!("slip={slip}&title={title}")),
+            Act::Old(n, title, _) => ("POST", "/old/rename".into(), format!("id={n}&title={title}")),
+        };
+        let mut headers = vec![("Host".to_string(), b"shop".to_vec())];
+        match act {
+            Act::Old(_, _, true) => headers.push(("X-Key".into(), KEY.into())),
+            Act::Old(..) | Act::LogIn => {}
+            _ => headers.push(("Cookie".into(), format!("sid={sid}").into_bytes())),
+        }
+        if matches!(act, Act::News) {
+            tokio::time::sleep(THINKS).await;
+        }
+        let framed = method == "POST";
+        let req = Request { method: method.into(), target, version: 1, headers, body: body.into_bytes(), framed };
+        let res = gate.pass(&req).await;
+        let page = String::from_utf8_lossy(&res.body).into_owned();
+        let given = res.headers.iter().find(|(k, _)| k == "Set-Cookie").map(|(_, v)| String::from_utf8_lossy(v));
+        let sid = given.map_or(sid, |c| c.trim_start_matches("sid=").to_string());
+        let slip = page.split("value=").nth(1).and_then(|s| s.split('>').next()).unwrap_or_default().to_string();
+        held.insert(*who, (sid, slip));
+    }
+}
+
+struct Outcome {
+    patch: Patch,
+    fine: bool,
+    /// Where uchron and the key disagree, in words.
+    wrong: Vec<String>,
+}
+
+async fn history(seed: u64) -> Outcome {
+    let mut dice = Dice::of(seed);
+    let patch = PATCHES[dice.roll(PATCHES.len())];
+    let expected = patch == Patch::Renames && dice.roll(2) == 0;
+    let acts = drawn(&mut dice);
+    let attack = acts.iter().position(|(_, a)| matches!(a, Act::Old(_, _, false))).unwrap();
+
+    // The key.
+    let (was, without) = (played(&acts, Patch::Nothing, true, None), played(&acts, Patch::Nothing, false, None));
+    let now = played(&acts, patch, true, Some(&was));
+    let renamed = patch == Patch::Renames && !expected;
+    // Which answers of these two are wrong is a matter of luck, but some are.
+    let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles);
+    let wrong: BTreeSet<u64> =
+        (0..acts.len()).filter(|i| *i != attack && (renamed || now[*i] != without[*i])).map(|i| i as u64).collect();
+    let several = without.iter().zip(&acts).any(|((_, lines), (_, act))| matches!(act, Act::Front) && lines.len() > 1);
+    let spoilt = patch == Patch::Wavers || patch == Patch::Shuffles && several;
+    let fine = wrong.is_empty() && !spoilt && now[attack] != was[attack];
+
+    // And uchron.
+    let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing).await;
+    let up = Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
+    let (journal, _) = Journal::open(&dir, "shop", &up.is(), &addr.to_string()).unwrap();
+    let gate = Gate::new(up, journal, 0, 1 << 20);
+    visited(&gate, &acts).await;
+    let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+    tail.lock().await.poll().unwrap();
+    let until = acts.len() as u64;
+    let ask = PatchAsk {
+        from: Start::Now,
+        swap: false,
+        accept: Rule::parse(if expected { "change:1.0=>1.1" } else { "none" }).unwrap(),
+        attack: Rule::attack(&attack.to_string()).unwrap(),
+        accepting: String::new(),
+        attacking: String::new(),
+        command: String::new(),
+        with: Vec::new(),
+        at_once: 4,
+        anew: false,
+    };
+    let late = Arc::default();
+    let twin = async |n: u64, patch| {
+        let (addr, clock) = Shop::open(seed ^ n, patch).await;
+        Twin::new("twin", n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).sharing(&late)
+    };
+    let mut unpatched = Unpatched {
+        control: twin(0xb2, Patch::Nothing).await.strict(),
+        without: Some(twin(0xc3, Patch::Nothing).await.sparing(ask.spared())),
+        window: tail.lock().await.window.clone(),
+    };
+    let mut candidate = twin(0xd4, patch).await;
+    tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
+    unpatched.teach(&mut candidate);
+    unpatched.steady(&mut candidate).await;
+    let judged = verdict(&ask, &unpatched, &candidate);
+    let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut out = Outcome { patch, fine, wrong: Vec::new() };
+    if !unpatched.control.changed.is_empty() {
+        out.wrong.push(format!("the witness differs: {}", unpatched.control.summary()["changes"]));
+    }
+    if judged.against.is_empty() != fine {
+        out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
+    }
+    if blamed != wrong && !lucky {
+        let extra: Vec<String> = blamed
+            .difference(&wrong)
+            .map(|no| format!("{no} {:?} {:?}", acts[*no as usize], candidate.changed.get(no).map(|c| &c.diffs)))
+            .collect();
+        let missed: Vec<String> =
+            wrong.difference(&blamed).map(|no| format!("{no} {:?}", acts[*no as usize])).collect();
+        out.wrong.push(format!("blamed for nothing: {extra:?}; missed: {missed:?}"));
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
+    let given = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let seeds: Vec<u64> = match given("UCHRON_HISTORY") {
+        Some(one) => vec![one],
+        None => (1..=given("UCHRON_HISTORIES").unwrap_or(24)).collect(),
+    };
+    let began = Instant::now();
+    let room = Arc::new(tokio::sync::Semaphore::new(96));
+    let runs = seeds.iter().map(|seed| {
+        let (seed, room) = (*seed, room.clone());
+        tokio::spawn(async move {
+            let _seat = room.acquire_owned().await.unwrap();
+            (seed, history(seed).await)
+        })
+    });
+    let (mut kinds, mut wrong) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new());
+    for run in join_all(runs).await {
+        let (seed, o) = run.unwrap();
+        kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
+        wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
+    }
+    println!("{} histories in {:.0} s; patch: [refused, fine]: {kinds:?}", seeds.len(), began.elapsed().as_secs_f64());
+    assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
+}

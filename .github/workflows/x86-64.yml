@@ -32,6 +32,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Five hundred histories drawn by lot, judged as an answer key made without uchron says
+        run: UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:

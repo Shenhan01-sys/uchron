@@ -62,6 +62,26 @@ scanner sends is the one in the settings. What strangers wrote is marked as thei
 agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
 said, and the command by which a person puts the patch in.
 
+## What it does with virtax
+
+Everything rests on one thing virtax can do: carry on a running machine, memory and all, from an instant in its past, as
+often as you like. No part of virtax is changed. Uchron is a client of its API, through the `virtax` crate.
+
+- **Points of a machine at work.** Requests that write pass the gate one at a time, so there are instants in which none
+  is half done. There the gate closes and virtax takes the point. The gate opens when the point is ready, not when the
+  capture answers: a request in between could slip into the point, and be replayed into it a second time.
+- **Forks that do not boot.** A twin is born with the sessions, caches and worker processes the machine had that day.
+  A patch needs two or three of them; `mend` needs three, and one more for each patch it tries.
+- **Networks that lead nowhere.** Twins are born without egress, and uchron reads that back from the API before it goes
+  on. At the swap it gives the new machine the old one's ways out, and shuts the old one in, while both run.
+- **Commands and files into a running machine**, which is how a patch gets into a twin that can download nothing.
+- **The state of the pool**, so that points never fill it.
+
+One thing of ours is in the machine: a small clock helper. A twin of last Tuesday has to live through last Tuesday
+again, so its clock is held at the moment each request came in, and sessions, dates and numbers drawn from the time come
+out as they did. That moment is read from the machine, not from the gate, because a capture moves a machine's clock, by
+as much as 73 ms in our lab.
+
 ## Points
 
 Nobody has to think of points beforehand. `watch` takes one as it starts and then every hour in which somebody came,
