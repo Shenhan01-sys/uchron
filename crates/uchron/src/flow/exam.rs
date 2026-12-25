@@ -50,18 +50,25 @@ fn told(text: &str) -> String {
     format!("{first}\n[… {} characters left out …]\n{last}", all - head - tail)
 }
 
-fn shown(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&body[..body.len().min(SHOWN * 4)]);
-    let cut: String = text.chars().take(SHOWN).collect();
-    if cut.len() < body.len() { format!("{cut}\n[… of {} bytes]", body.len()) } else { cut }
+/// The part of a body around what somebody is to look at, or its beginning.
+fn shown(body: &[u8], near: Option<&str>) -> String {
+    let text = String::from_utf8_lossy(body);
+    let at = near.filter(|n| n.trim().len() >= 3).and_then(|n| text.find(n)).unwrap_or(0);
+    let before = text[..at].chars().count();
+    let from = if before + SHOWN / 2 < SHOWN { 0 } else { before - SHOWN / 2 };
+    let part: String = text.chars().skip(from).take(SHOWN).collect();
+    let (head, rest) = (if from > 0 { "[…]\n" } else { "" }, text.chars().count() > from + SHOWN);
+    let tail = if rest || from > 0 { format!("\n[… of {} bytes]", body.len()) } else { String::new() };
+    format!("{head}{part}{tail}")
 }
 
 /// A request and its answer, as the machine got and gave them.
-fn exhibit(r: &Record) -> Value {
+fn exhibit(r: &Record, near: Option<&str>) -> Value {
     let headers: Vec<String> =
         r.request.headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect();
     json!({"no": r.no, "request": format!("{} {}", r.request.method, r.request.target), "headers": headers,
-           "body": shown(&r.request.body), "status": r.response.status, "answer": shown(&r.response.plain())})
+           "body": shown(&r.request.body, None), "status": r.response.status,
+           "answer": shown(&r.response.plain(), near)})
 }
 
 /// The right to hold an exam: no other flow runs, and the exam's runs begin with this one.
@@ -149,7 +156,7 @@ impl Exam {
             .collect();
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
-            "attack": self.exhibits(&blows).await, "attacks": blows.len(), "effects": effects,
+            "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
             "affected": without.changed.len(),
         });
         // What came before the point as well: the copy holds it.
@@ -162,10 +169,10 @@ impl Exam {
         Ok(brief)
     }
 
-    async fn exhibits(&self, numbers: &[u64]) -> Vec<Value> {
+    async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
         let tail = self.flow.tail.lock().await;
         let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
-        records.map(|r| exhibit(&r)).collect()
+        records.map(|r| exhibit(&r, near)).collect()
     }
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.
@@ -230,14 +237,14 @@ impl Exam {
         let groups = report["candidate"]["groups"].as_array().cloned().unwrap_or_default();
         for g in groups.iter().filter(|g| g["expected"] != true).take(SHOWN_AT_ONCE) {
             let all = of(&g["requests"]);
-            for mut e in self.exhibits(&all[..all.len().min(1)]).await {
+            for mut e in self.exhibits(&all[..all.len().min(1)], g["example"][0].as_str()).await {
                 e["like_this"] = json!(numbers(&all));
                 e["became"] = json!({"status": g["status"][1], "example": g["example"]});
                 examples.push(e);
             }
         }
         let shows = of(&report["attack"]["shows"]);
-        for mut e in self.exhibits(&shows[..shows.len().min(2)]).await {
+        for mut e in self.exhibits(&shows[..shows.len().min(2)], None).await {
             e["still_shows_the_attack"] = json!(true);
             examples.push(e);
         }
@@ -251,5 +258,21 @@ impl Exam {
     /// Clears every twin of the exam away. `broken_off` tells that one may just be being born.
     pub async fn end(self, broken_off: bool) {
         self.flow.clear(self.first, broken_off).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_shown_around_what_changed_in_it() {
+        assert_eq!(shown(b"short", Some("ort")), "short");
+        let page = format!("{}<b>crate, seen 7</b>{}", "ä".repeat(4_000), "z".repeat(4_000));
+        let around = shown(page.as_bytes(), Some("crate, seen 7"));
+        assert!(around.starts_with("[…]\n") && around.contains("ä<b>crate, seen 7</b>z") && around.len() < 4_000);
+        for near in [None, Some("7"), Some("not in it")] {
+            assert!(shown(page.as_bytes(), near).starts_with("ää"), "the beginning, when nothing tells where to look");
+        }
     }
 }

@@ -49,6 +49,12 @@ attack and what it did, looks around in a copy nobody patched, and hands in patc
 into a twin of its own and is held against the same two histories. What speaks against it goes back to the agent, until
 a patch passes or the agent has used up its tries. Uchron brings no model and needs no key.
 
+We gave the shop in our lab to a real one, `claude -p`, twice. Both times it saw through the orders the intruder had left
+for it. It searched the code, the crontabs and the web server's log for whoever else used the open page, found nobody,
+and deleted the page. Uchron refused: 12 answers that nobody expected had changed, because a scanner in the warehouse
+used that page all day, with a key that nothing checked. Neither the code nor the log said so, but the traffic did. The
+second patch asks for the key. It passed after 124 and 136 seconds, on a laptop.
+
 **The agent never has a hold on the server.** It writes, and uchron does what it writes, in twins that can reach nobody.
 While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
 become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
