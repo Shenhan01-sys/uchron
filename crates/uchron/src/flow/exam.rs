@@ -16,6 +16,8 @@ const TOLD: usize = 12_000;
 /// How much of a request's or an answer's body is shown, and how many requests at most.
 const SHOWN: usize = 1_500;
 const SHOWN_AT_ONCE: usize = 6;
+/// From how many of the newest requests secrets are learned. Older ones are told by their look alone.
+const REMEMBERED: u64 = 50_000;
 
 pub struct Exam {
     flow: Arc<Flow>,
@@ -142,9 +144,9 @@ impl Exam {
             "attack": self.exhibits(&blows).await, "attacks": blows.len(), "effects": effects,
             "affected": without.changed.len(),
         });
-        // Everything that ever came through the gate, not only since the point: the copy holds that as well.
-        for r in flow.tail.lock().await.since(0) {
-            self.secrets.learn(r);
+        // What came before the point as well: the copy holds it.
+        for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
+            self.secrets.learn(&r?);
         }
         self.secrets.clean_all(&mut brief);
         Ok(brief)
@@ -152,7 +154,8 @@ impl Exam {
 
     async fn exhibits(&self, numbers: &[u64]) -> Vec<Value> {
         let tail = self.flow.tail.lock().await;
-        numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no)).map(exhibit).collect()
+        let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
+        records.map(|r| exhibit(&r)).collect()
     }
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.

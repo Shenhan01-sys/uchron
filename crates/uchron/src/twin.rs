@@ -650,7 +650,7 @@ impl Twin {
             let turn = {
                 let mut t = tail.lock().await;
                 t.poll()?;
-                t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })
+                t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })?
             };
             if let [Record { fate: Fate::Never, .. }] = turn.as_slice() {
                 self.next += 1;

@@ -26,7 +26,7 @@ use crate::{
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -373,16 +373,22 @@ impl Flow {
     pub async fn asked(&self, since: f64, only: &[(String, Rule)]) -> Res<Value> {
         let mut t = self.tail.lock().await;
         t.poll()?;
-        let named = |r: &&Record| {
+        let named = |r: &Record| {
             only.is_empty() || only.iter().any(|(_, o)| o.names(r.no, &r.request.target, &marks(&r.request)))
         };
-        let told = |r: &Record| {
-            json!({"no": r.no, "at": r.t0, "method": r.request.method, "target": r.request.target,
-                   "status": r.response.status})
-        };
-        let all: Vec<Value> = t.since(0).filter(|r| r.t0 >= since).filter(named).map(told).collect();
-        let older = all.len().saturating_sub(LISTED);
-        Ok(json!({"requests": all[older..], "older": older}))
+        let (mut newest, mut older) = (VecDeque::new(), 0);
+        for r in t.since(0, since) {
+            let r = r?;
+            if named(&r) {
+                newest.push_back(json!({"no": r.no, "at": r.t0, "method": r.request.method,
+                    "target": r.request.target, "status": r.response.status}));
+            }
+            if newest.len() > LISTED {
+                newest.pop_front();
+                older += 1;
+            }
+        }
+        Ok(json!({"requests": newest, "older": older}))
     }
 
     /// What keeps points from being taken or let go of without being asked for, when something does.
@@ -626,12 +632,18 @@ impl Flow {
     async fn came(&self, next: u64, attack: &[(String, Rule)]) -> Res<()> {
         let mut t = self.tail.lock().await;
         t.poll()?;
-        for (word, rule) in attack {
-            if !t.since(next).any(|r| rule.names(r.no, &r.request.target, &marks(&r.request))) {
-                return Err(format!("no request since the point is one that --attack {word} names").into());
-            }
+        let mut missing: Vec<&(String, Rule)> = attack.iter().collect();
+        let mut records = t.since(next, 0.0);
+        while !missing.is_empty()
+            && let Some(r) = records.next().transpose()?
+        {
+            let marks = marks(&r.request);
+            missing.retain(|(_, rule)| !rule.names(r.no, &r.request.target, &marks));
         }
-        Ok(())
+        match missing.first() {
+            Some((word, _)) => Err(format!("no request since the point is one that --attack {word} names").into()),
+            None => Ok(()),
+        }
     }
 
     /// Twins of a machine, one for each role, all born at once from the same point. When one is not born, or could send

@@ -223,7 +223,7 @@ mod tests {
     }
 
     fn fates(tail: &Tail) -> Vec<Fate> {
-        (0..tail.complete).map(|no| tail.turn(no, no + 1, 1)[0].fate).collect()
+        (0..tail.complete).map(|no| tail.turn(no, no + 1, 1).unwrap()[0].fate).collect()
     }
 
     #[test]

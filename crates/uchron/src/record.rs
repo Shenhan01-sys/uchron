@@ -1,5 +1,8 @@
 //! Reads the journal back while the gate keeps writing it: each request in the gate's order, once both of its halves
 //! are there, and the points and swaps between them.
+//!
+//! What is kept in memory of a request is where its halves stand in the file, and when it came. A journal of many days
+//! is far larger than the memory of the machine that watches.
 
 use crate::{
     compare::Window,
@@ -13,6 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     io::{self, BufRead, BufReader, Seek, SeekFrom},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -51,11 +55,44 @@ pub struct Point {
     pub of: Option<String>,
 }
 
+/// Where a line stands in the journal.
+#[derive(Clone, Copy)]
+struct Place {
+    at: u64,
+    len: usize,
+}
+
+/// One half of a request, while the other is not there yet: its place, its time, and what else is said of its fate.
+#[derive(Clone, Copy)]
+struct Half {
+    place: Option<Place>,
+    time: Option<f64>,
+    /// Whether the machine never got the request, and whether its answer says nothing of the application.
+    never: bool,
+    silent: bool,
+    writes: bool,
+}
+
+/// What is known of a whole request without reading it.
+#[derive(Clone, Copy)]
+struct Entry {
+    question: Option<Place>,
+    answer: Option<Place>,
+    t0: f64,
+    t1: f64,
+    fate: Fate,
+    writes: bool,
+}
+
 pub struct Tail {
     reader: BufReader<File>,
+    /// The same file, to read any line of it again.
+    file: File,
     partial: Vec<u8>,
-    halves: HashMap<u64, (Option<Value>, Option<Value>)>,
-    records: BTreeMap<u64, Record>,
+    halves: HashMap<u64, (Option<Half>, Option<Half>)>,
+    /// Every request up to `complete`, and those after it that are whole already.
+    entries: Vec<Entry>,
+    early: BTreeMap<u64, Entry>,
     /// How many requests have both halves written, counted from 0 without a gap.
     pub complete: u64,
     /// The number after the highest one seen.
@@ -92,45 +129,27 @@ fn body(v: &Value) -> io::Result<Vec<u8>> {
     STANDARD.decode(v.as_str().unwrap_or_default()).map_err(|e| bad(format!("a body is not base64: {e}")))
 }
 
-/// Both halves of request `no` as one. A time that is not known is taken to be `latest`.
-fn record(no: u64, q: &Value, a: &Value, latest: f64) -> io::Result<Record> {
-    let (t0, t1) = (q["t0"].as_f64(), a["t1"].as_f64());
-    let silent = matches!(a["s"].as_u64(), None | Some(502..=504));
-    let fate = match a["never"].as_bool() {
-        Some(true) => Fate::Never,
-        _ if silent || !a["e"].is_null() || t0.is_none() || t1.is_none() => Fate::Unknown,
-        _ => Fate::Answered,
+/// Both halves of a request as one. A time that is not known is taken to be `latest`.
+fn whole(q: Half, a: Half, latest: f64) -> Entry {
+    let fate = match a.never {
+        true => Fate::Never,
+        false if a.silent || q.time.is_none() || a.time.is_none() => Fate::Unknown,
+        false => Fate::Answered,
     };
-    let t0 = t0.unwrap_or(latest);
-    Ok(Record {
-        no,
-        t0,
-        t1: t1.unwrap_or(t0).max(t0),
-        fate,
-        request: Request {
-            method: q["m"].as_str().unwrap_or_default().to_string(),
-            target: q["u"].as_str().unwrap_or_default().to_string(),
-            version: q["v"].as_u64().unwrap_or(1) as u8,
-            headers: headers(&q["h"]),
-            body: body(&q["b"])?,
-            framed: q["f"].as_bool().unwrap_or(false),
-        },
-        response: Response {
-            status: a["s"].as_u64().unwrap_or(0) as u16,
-            reason: a["r"].as_str().unwrap_or_default().to_string(),
-            headers: headers(&a["h"]),
-            body: body(&a["b"])?,
-        },
-    })
+    let t0 = q.time.unwrap_or(latest);
+    let t1 = a.time.unwrap_or(t0).max(t0);
+    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes }
 }
 
 impl Tail {
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Tail {
             reader: BufReader::new(File::open(path)?),
+            file: File::open(path)?,
             partial: Vec::new(),
             halves: HashMap::new(),
-            records: BTreeMap::new(),
+            entries: Vec::new(),
+            early: BTreeMap::new(),
             complete: 0,
             next: 0,
             machine: None,
@@ -151,7 +170,7 @@ impl Tail {
 
     /// Every request that got a number but no second half, and whether its first half is there.
     pub fn unanswered(&self) -> Vec<(u64, bool)> {
-        let open = (self.complete..self.next).filter(|no| !self.records.contains_key(no));
+        let open = (self.complete..self.next).filter(|no| !self.early.contains_key(no));
         open.map(|no| (no, self.halves.get(&no).is_some_and(|h| h.0.is_some()))).collect()
     }
 
@@ -164,28 +183,35 @@ impl Tail {
             }
             let full = std::mem::take(&mut self.partial);
             let v: Value = serde_json::from_slice(&full).map_err(|e| bad(format!("a journal line: {e}")))?;
+            let place = Place { at: self.whole, len: full.len() };
             self.whole += full.len() as u64;
             self.next = self.next.max(v["next"].as_u64().unwrap_or(0)).max(v["no"].as_u64().map_or(0, |no| no + 1));
             match v["k"].as_str() {
                 Some(k @ ("q" | "a")) => {
                     let no = v["no"].as_u64().ok_or_else(|| bad("a journal line without a number"))?;
-                    let never = v["never"] == true;
+                    let half = Half {
+                        place: Some(place),
+                        time: v[if k == "q" { "t0" } else { "t1" }].as_f64(),
+                        never: v["never"] == true,
+                        silent: !v["e"].is_null() || matches!(v["s"].as_u64(), None | Some(502..=504)),
+                        writes: v["m"].as_str().is_some_and(gate::writes),
+                    };
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
-                        halves.0 = Some(v)
+                        halves.0 = Some(half)
                     } else {
-                        halves.1 = Some(v)
+                        halves.1 = Some(half)
                     }
-                    if never && halves.0.is_none() {
-                        halves.0 = Some(Value::Null); // it could not even be written down before it was turned away
+                    if half.never && halves.0.is_none() {
+                        halves.0 = Some(Half { place: None, ..half }); // it could not even be written down
                     }
-                    if let Some((Some(q), Some(a))) = self.halves.get(&no) {
-                        let r = record(no, q, a, self.latest)?;
-                        if r.fate == Fate::Answered {
-                            self.window.add(r.t0, r.t1);
-                            self.latest = self.latest.max(r.t1);
+                    if let (Some(q), Some(a)) = *halves {
+                        let e = whole(q, a, self.latest);
+                        if e.fate == Fate::Answered {
+                            self.window.add(e.t0, e.t1);
+                            self.latest = self.latest.max(e.t1);
                         }
-                        self.records.insert(no, r);
+                        self.early.insert(no, e);
                         self.halves.remove(&no);
                     }
                 }
@@ -209,37 +235,59 @@ impl Tail {
                 }
                 _ => {}
             }
-            while self.records.contains_key(&self.complete) {
+            while let Some(e) = self.early.remove(&self.complete) {
+                self.entries.push(e);
                 self.complete += 1;
             }
         }
     }
 
-    pub fn record(&self, no: u64) -> Option<&Record> {
-        self.records.get(&no)
+    fn line(&self, place: Option<Place>) -> io::Result<Value> {
+        let Some(place) = place else { return Ok(Value::Null) };
+        let mut line = vec![0; place.len];
+        self.file.read_exact_at(&mut line, place.at)?;
+        serde_json::from_slice(&line).map_err(|e| bad(format!("a journal line: {e}")))
     }
 
-    /// Every whole request from `no` on.
-    pub fn since(&self, no: u64) -> impl Iterator<Item = &Record> {
-        self.records.range(no..self.complete.max(no)).map(|(_, r)| r)
+    /// Request `no` as it stands in the journal, when it is whole.
+    pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
+        let Some(e) = self.entries.get(no as usize) else { return Ok(None) };
+        let (q, a) = (self.line(e.question)?, self.line(e.answer)?);
+        let request = Request {
+            method: q["m"].as_str().unwrap_or_default().to_string(),
+            target: q["u"].as_str().unwrap_or_default().to_string(),
+            version: q["v"].as_u64().unwrap_or(1) as u8,
+            headers: headers(&q["h"]),
+            body: body(&q["b"])?,
+            framed: q["f"].as_bool().unwrap_or(false),
+        };
+        let response = Response {
+            status: a["s"].as_u64().unwrap_or(0) as u16,
+            reason: a["r"].as_str().unwrap_or_default().to_string(),
+            headers: headers(&a["h"]),
+            body: body(&a["b"])?,
+        };
+        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, request, response }))
+    }
+
+    /// Every whole request from `no` on that came at or after `at`, one after the other.
+    pub fn since(&self, no: u64, at: f64) -> impl Iterator<Item = io::Result<Record>> {
+        let later = (no..self.complete).filter(move |no| self.entries[*no as usize].t0 >= at);
+        later.filter_map(|no| self.record(no).transpose())
     }
 
     /// What may be replayed next: the request numbered `no`, and when it only reads, the reads right after it as well,
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.
-    pub fn turn(&self, no: u64, until: u64, longest: usize) -> Vec<Record> {
-        let mut turn: Vec<Record> = Vec::new();
-        for r in (no..until).map_while(|n| self.records.get(&n)).take(longest) {
-            let alone = gate::writes(&r.request.method) || r.fate != Fate::Answered;
-            if turn.first().is_some_and(|f| alone || f.t0.floor() != r.t0.floor()) {
-                break;
-            }
-            turn.push(r.clone());
-            if alone {
-                break;
-            }
-        }
-        turn
+    pub fn turn(&self, no: u64, until: u64, longest: usize) -> io::Result<Vec<Record>> {
+        let entry = |no: u64| self.entries.get(no as usize);
+        let Some(first) = entry(no).filter(|_| no < until) else { return Ok(Vec::new()) };
+        let alone = |e: &Entry| e.writes || e.fate != Fate::Answered;
+        let second = first.t0.floor();
+        let company = |no: &u64| entry(*no).is_some_and(|e| !alone(e) && e.t0.floor() == second);
+        let more = if alone(first) { 0 } else { longest.saturating_sub(1) };
+        let numbers = std::iter::once(no).chain((no + 1..until).take_while(company).take(more));
+        numbers.filter_map(|no| self.record(no).transpose()).collect()
     }
 
     pub fn point(&self, id: &str) -> Option<&Point> {
@@ -277,7 +325,7 @@ mod tests {
         f.write_all(point.as_bytes()).unwrap();
         tail.poll().unwrap();
         assert_eq!(tail.complete, 1);
-        let r = tail.turn(0, 1, 1).remove(0);
+        let r = tail.turn(0, 1, 1).unwrap().remove(0);
         assert_eq!(
             (r.request.target.as_str(), r.t0, r.t1, r.response.body.as_slice()),
             ("/caf\u{e9}", 1.25, 1.5, &b"ok"[..])
