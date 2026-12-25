@@ -7,8 +7,8 @@ A shop is open, five people work in it, and a scanner in the warehouse renames i
 asked for the scanner's key. An intruder finds the page. Then `uchron mend` lets an agent write the patch, and the patch
 goes in, from before the break-in, while everybody keeps working. Without --agent the agent is a script, `agent.py`,
 that makes every mistake there is before it gets it right; `--agent 'claude -p'` lets a real one try. With --stay the
-shop stays open afterwards, to try things on. Everybody rests about --pace seconds between two things they do, 2 when
-nothing is said: a laptop that runs all of this in a machine of its own needs more, or the twins never overtake them.
+shop stays open afterwards, to try things on. People rest about --pace seconds between two things they do, 2 when nothing
+is said: a laptop that runs all of this in a machine of its own needs more, or the twins never overtake them.
 The reports are written to `uchron-demo/`."""
 import argparse
 import os
@@ -62,7 +62,7 @@ def story(agent, pace, stay):
         warm_up(Visitor(7, ("127.0.0.1", PORT), Ledger(), threading.Event()))
         ledger, leave = Ledger(), threading.Event()
         go_home = five_visitors(ledger, pace, 1)
-        scanner = Scanner(8, ("127.0.0.1", PORT), ledger, leave, pace, 1)
+        scanner = Scanner(8, ("127.0.0.1", PORT), ledger, leave, min(pace, 6.0), 1)
         scanner.start()
         time.sleep(12)
         typed(f"uchron points {SHOP}")

@@ -65,11 +65,13 @@ attack and what it did, looks around in a copy nobody patched, and hands in patc
 into a twin of its own and is held against the same two histories. What speaks against it goes back to the agent, until
 a patch passes or the agent has used up its tries. Uchron brings no model and needs no key.
 
-We gave the shop in our lab to a real one, `claude -p`, twice. Both times it saw through the orders the intruder had
-left for it, and both times its first patch deleted the open page, once after a search through the code, the crontabs
-and the web server's log for whoever else might use it. Uchron refused: 12 answers that nobody expected had changed,
-because a scanner in the warehouse uses that page every few seconds, with a key that nothing checked. The machine does
-not tell; the traffic did. The second patch asks for the key. It passed after 124 and 136 seconds, on a laptop.
+We gave the shop in our lab to a real one, `claude -p`, five times. Every time it saw through the orders the intruder
+had left for it, and every time its first patch deleted the open page, once after a search through the code, the
+crontabs and the web server's log for whoever else might use it. Uchron refused: 5 to 17 answers that nobody expected
+had changed, because a scanner in the warehouse uses that page every few seconds, with a key that nothing checked. The
+machine does not tell; the traffic did. The next patch asks for the key. It passed at once in four runs, and in the
+fifth at the second attempt, because it did not run to its end the first time. On a laptop all of that took two to four
+and a half minutes.
 
 **The agent never has a hold on the server.** It writes, and uchron does what it writes, in twins that can reach nobody.
 While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
@@ -176,6 +178,9 @@ The same workflow draws 500 histories by lot, of an application made up to chang
 
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
+
+The gate remembers where each request stands in the journal: about 80 bytes of memory for each, 25 MB after 214,000 of
+them, until no point needs them any more.
 
 A point costs virtax's pool what the machine wrote since the last one. Of that, 128 MiB stayed taken in our lab for as
 long as the machine's disk lives, even after the point is let go of
