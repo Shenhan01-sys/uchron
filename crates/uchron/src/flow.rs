@@ -1150,9 +1150,10 @@ impl Flow {
         // The new machine is let out like the machine it replaces, or it could not reach what the application needs.
         let ways = self.virt.ways_out(&up.id).await?;
         let mut hurried = false;
-        let mut why = "every time the gate was shut, the last requests raised another doubt: nothing swapped. Try again \
+        let mut why =
+            "every time the gate was shut, the last requests raised another doubt: nothing swapped. Try again \
                        when fewer people are at work"
-            .to_string();
+                .to_string();
         for _ in 0..LAST_MOMENTS {
             // While the patch was weighed, and another twin heard, people went on.
             self.overtake(unpatched, Some(candidate)).await?;
