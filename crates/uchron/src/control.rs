@@ -134,7 +134,8 @@ async fn attended<T>(lines: &mut Lines, wr: &mut OwnedWriteHalf, work: impl Asyn
 }
 
 /// An exam lasts for as long as its client stays. After the brief, each line is a `look` with a command or an `attempt`
-/// with patches to try side by side, both as a JSON list of texts, and each gets an answer.
+/// with patches to try side by side, both as a JSON list of texts, and each gets an answer. `done` ends it, and is
+/// answered when every twin is cleared away.
 async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
     let ask = patch_ask(rest)?;
     let turn = flow.turn_for(&ask)?;
@@ -149,6 +150,7 @@ async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWri
     };
     let sat = questions(&mut exam, brief, lines, wr).await;
     exam.end(sat.is_err()).await;
+    let _ = send(wr, &json!({"ended": true})).await; // only now can another flow begin
     sat
 }
 
@@ -157,6 +159,9 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
     while let Some(line) = lines.next_line().await? {
         let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
         let texts: Vec<String> = serde_json::from_str(text).unwrap_or_default();
+        if word == "done" {
+            break;
+        }
         let answer = match (word, texts.as_slice()) {
             ("look", [command]) => attended(lines, wr, async |_| exam.look(command).await).await?,
             ("attempt", patches @ [_, ..]) if patches.len() <= ABREAST => {

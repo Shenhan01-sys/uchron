@@ -5,7 +5,7 @@
 //! Everything it tells has been through [`Secrets`].
 
 use super::{BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, broken, refused, say};
-use crate::{Res, judge::numbers, record::Record, report, secrets::Secrets, twin::Twin};
+use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
@@ -136,8 +136,13 @@ impl Exam {
             .iter()
             .take(SHOWN_AT_ONCE)
             .map(|(no, c)| {
-                let parts: Vec<Value> =
-                    c.diffs.iter().take(4).map(|d| json!({"told": d.was, "without_the_attack": d.now})).collect();
+                let parts: Vec<Value> = c
+                    .diffs
+                    .iter()
+                    .filter(|d| !blank(d))
+                    .take(4)
+                    .map(|d| json!({"told": d.was, "without_the_attack": d.now}))
+                    .collect();
                 json!({"no": no, "request": format!("{} {}", c.method, c.target), "status": [c.status.0, c.status.1],
                        "parts": parts})
             })
