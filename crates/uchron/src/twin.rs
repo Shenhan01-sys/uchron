@@ -161,9 +161,30 @@ struct Spent {
 pub struct Late {
     seen: AtomicBool,
     unpatched: AtomicBool,
+    /// Whether an unpatched twin was too early once, although it told the right thing as soon as it was asked again.
+    hasty: AtomicBool,
+    /// Where it was seen first, for whoever reads the report.
+    at: Slot<Option<String>>,
 }
 
 impl Late {
+    /// Whether twins are given a breath after a write.
+    fn breathes(&self) -> bool {
+        self.seen() || self.hasty.load(Relaxed)
+    }
+
+    fn note(&self, twin: &str, rec: &Record, d: Option<&Diff>) {
+        let mut at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        at.get_or_insert_with(|| {
+            let what = d.map(|d| format!(": {:?} was {:?} a moment before", d.was, d.now)).unwrap_or_default();
+            format!("{twin} at request {}, {} {}{what}", rec.no, rec.request.method, rec.request.target)
+        });
+    }
+
+    pub fn at(&self) -> Option<String> {
+        self.at.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn seen(&self) -> bool {
         self.seen.load(Relaxed)
     }
@@ -879,6 +900,12 @@ impl Twin {
         }
     }
 
+    /// Lets go of the answers in which nothing differs but what the witness tells one way as well as another.
+    pub fn all_its_ways(&mut self) {
+        let ways = &self.cleared;
+        self.changed.retain(|_, c| !ways.left(&c.target, c.diffs.clone()).is_empty());
+    }
+
     /// Looks at every change once more with what was learned since.
     fn settle(&mut self) {
         let mut changed = std::mem::take(&mut self.changed);
@@ -914,7 +941,7 @@ impl Twin {
     }
 
     /// Replays one request with the clock held where the original's was, and compares the answers. `before` is what it
-    /// told already, in the company of others, when that was not what the original had told.
+    /// told already, in the company of others, when that was neither what the original had told nor what is expected.
     async fn alone(&mut self, rec: &Record, window: &Window, before: Option<Told>) -> io::Result<()> {
         self.set_clock(held(rec)).await?;
         let told = self.ask(rec, window).await;
@@ -934,9 +961,15 @@ impl Twin {
             (!first.out.diffs.is_empty()).then(|| (first.raw.clone(), first.out.diffs.clone(), first.res.clone()));
         let read = !gate::writes(&rec.request.method);
         // One that only listens is not judged itself, and shall tell what the patched one did: at once.
-        let told = match told.out.diffs.is_empty() || !read || !self.hearing.told.is_empty() {
+        let told = match self.as_expected(rec, &told.out.diffs) || !read || !self.hearing.told.is_empty() {
             true => told,
-            false => self.once_more(rec, window, told).await?,
+            false => {
+                let (told, at) = self.at_its_second(rec, window, told).await?;
+                let (raw, wrong) = (told.raw.clone(), !told.out.diffs.is_empty());
+                let told = if wrong { self.once_more(rec, window, told, at).await? } else { told };
+                self.was_hasty(rec, &raw, &told.raw);
+                told
+            }
         };
         if let Some((raw, diffs, res)) = first.filter(|_| read) {
             self.wrong_at_first(rec, &told, raw, diffs, res);
@@ -976,6 +1009,23 @@ impl Twin {
         Ok(())
     }
 
+    /// Whether an unpatched twin told something too early, asked by itself and in the right second: then it was not done
+    /// with what a write had set off, and from now on all are given a breath after one.
+    fn was_hasty(&self, rec: &Record, first: &[Diff], later: &[Diff]) {
+        if self.role == "candidate" || self.late.breathes() {
+            return;
+        }
+        let page = report::kind(&rec.request.target);
+        let real = |diffs: &[Diff]| -> Vec<Diff> {
+            diffs.iter().filter(|d| !self.makes_anew(Some(&page), d)).cloned().collect()
+        };
+        let gone = self.cleared.left_of_gone(&rec.request.target, &real(first), &real(later));
+        if let Some(d) = gone.changed.first() {
+            self.late.note(&self.name, rec, Some(d));
+            self.late.hasty.store(true, Relaxed);
+        }
+    }
+
     /// Remembers what an answer told otherwise at first, and not any more when it was asked for again.
     fn wrong_at_first(&mut self, rec: &Record, told: &Told, raw: Vec<Diff>, diffs: Vec<Diff>, res: Response) {
         let (target, page) = (&rec.request.target, report::kind(&rec.request.target));
@@ -992,11 +1042,6 @@ impl Twin {
         let turned = (rec.t1 - rec.t0).ceil().max(1.0);
         gone.changed.retain(|d| !compare::as_time_goes(d, turned));
         if self.role != "candidate" {
-            // Right after a write, an unpatched one was not done with its work either: from now on all get their breath.
-            if !gone.changed.is_empty() {
-                self.late.seen.store(true, Relaxed);
-                self.late.unpatched.store(true, Relaxed);
-            }
             self.learn_moments(&gone.changed);
             return;
         }
@@ -1028,28 +1073,30 @@ impl Twin {
         }
     }
 
-    /// Asks a read whose answer differs again, for it may have differed only because the page was made right as a second
-    /// or a minute turned, because the application was still at work on what an earlier request set off, or because it
-    /// makes a part of the page anew every time, or puts its parts in another order. Of the answers it gives once it had
-    /// its time, the one that comes closest to the original's counts: the twin can tell all of that.
-    async fn once_more(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Told> {
+    /// Asks a read whose answer differs again in every second it may have been answered in, for the page may have been made
+    /// right as a second or a minute turned. Gives the answer that comes closest, and where the clock was held for it.
+    async fn at_its_second(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<(Told, f64)> {
         let first = rec.t0.floor();
         let mut at = held(rec);
         for second in 0..=(rec.t1.floor() - first) as u64 {
             let moment = if second == 0 { rec.t0.min(first + 1.0 - TURN) } else { first + second as f64 };
-            if moment == at {
+            if moment == at || told.out.diffs.is_empty() {
                 continue;
             }
             self.set_clock(moment).await?;
             let again = self.ask(rec, window).await;
             self.count(rec.no, &again);
-            if again.out.diffs.is_empty() {
-                return Ok(again);
-            }
             if much(&again) < much(&told) {
                 (told, at) = (again, moment);
             }
         }
+        Ok((told, at))
+    }
+
+    /// Asks a read whose answer differs again, for it may have differed only because the application was still at work on what an earlier request set off, or because it
+    /// makes a part of the page anew every time, or puts its parts in another order. Of the answers it gives once it had
+    /// its time, the one that comes closest to the original's counts: the twin can tell all of that.
+    async fn once_more(&mut self, rec: &Record, window: &Window, told: Told, at: f64) -> io::Result<Told> {
         self.set_clock(at).await?;
         let page = report::kind(&rec.request.target);
         let first = (told.raw.clone(), told.out.diffs.clone(), told.res.clone());
@@ -1098,6 +1145,7 @@ impl Twin {
             best.stale = true;
             self.try_again(rec, window, &mut best).await;
             if best.told.out.diffs.is_empty() {
+                self.late.note(&self.name, rec, first.1.first());
                 self.late.seen.store(true, Relaxed);
                 self.late.unpatched.fetch_or(self.role != "candidate", Relaxed);
             }
@@ -1139,6 +1187,15 @@ impl Twin {
             self.stubborn.extend(best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)));
         }
         Ok(best.told)
+    }
+
+    /// Whether nothing differs but what somebody expects of the patch.
+    fn as_expected(&self, rec: &Record, diffs: &[Diff]) -> bool {
+        if diffs.is_empty() || self.expected.is_empty() {
+            return diffs.is_empty();
+        }
+        let marks = marks(&rec.request);
+        diffs.iter().all(|d| self.expected.iter().any(|r| r.covers(rec.no, &rec.request.target, &marks, d)))
     }
 
     /// Whether every difference left is one that somebody expects, or that was there before, however often and long after
@@ -1215,7 +1272,8 @@ impl Twin {
     }
 
     /// Replays one turn: a write alone, or reads side by side with the clock held where the first of them came in. A
-    /// read whose answer differs in company is asked once more alone, and only that answer counts.
+    /// read whose answer differs in company, in more than somebody expects, is asked once more alone, and only that
+    /// answer counts.
     async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
         let began = Instant::now();
         if self.strict
@@ -1227,7 +1285,7 @@ impl Twin {
             self.draw_apart(&first.request).await;
         }
         if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
-            && self.late.seen()
+            && self.late.breathes()
         {
             let gap = Duration::try_from_secs_f64((first.t0 - theirs) / 2.0).unwrap_or_default();
             tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
@@ -1251,9 +1309,14 @@ impl Twin {
                 if self.hearing.told.contains_key(&rec.no) {
                     self.heed(rec, &told.res);
                 }
-                if told.out.diffs.is_empty() {
+                let known = rec.fate != Fate::Unknown && self.as_expected(rec, &told.out.diffs);
+                if known || told.out.diffs.is_empty() {
                     self.times += told.out.times;
                     self.side_by_side += 1;
+                    if !told.out.diffs.is_empty() {
+                        let change = self.change(rec, told.out.diffs, told.res);
+                        self.changed.insert(rec.no, change);
+                    }
                 } else {
                     self.alone(rec, window, Some(told)).await?;
                 }

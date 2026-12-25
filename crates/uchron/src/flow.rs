@@ -200,6 +200,7 @@ impl Unpatched {
         self.steady(candidate).await;
         self.know_its_ways(ask, candidate).await;
         candidate.cleared = self.swayed();
+        candidate.all_its_ways();
     }
 
     /// What the witness does not explain when it is asked the same again and again.
@@ -910,7 +911,7 @@ impl Flow {
         };
         let without = unpatched.without.as_ref().map(Twin::summary);
         let mut report = json!({
-            "machine": birth.up.name, "point": birth.point, "point_at": birth.at, "replayed_from": birth.next,
+            "machine": birth.up.name, "point": birth.point, "point_at": birth.at, "late": birth.late.at(), "replayed_from": birth.next,
             "accept": ask.accepting, "swap_asked": ask.swap, "control": unpatched.control.summary(),
             "candidate": candidate.summary(), "without": without, "against": judged.against,
         });
@@ -1134,6 +1135,8 @@ impl Flow {
         let ways = self.virt.ways_out(&up.id).await?;
         let (mut why, mut hurried) = (String::new(), false);
         for left in (0..LAST_MOMENTS).rev() {
+            // While the patch was weighed, and another twin heard, people went on.
+            self.overtake(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
             let (came, held) = self.gate.hold(|| self.last_moment(ask, up, c, k, kept, left == 0)).await;
             if longest.as_ref().is_none_or(|l| l.whole() < held.whole()) {
@@ -1160,7 +1163,6 @@ impl Flow {
                         (why, hurried) = (weighed.why, weighed.hurried);
                         break;
                     }
-                    self.overtake(unpatched, Some(candidate)).await?;
                 }
             }
         }
@@ -1193,7 +1195,7 @@ impl Flow {
             judged = verdict(ask, unpatched, candidate);
         }
         match judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
-            true => {}
+            true => candidate.all_its_ways(),
             false if finally => {
                 let why = judged.against.join("; ");
                 return Ok(Last::No(format!("while the gate was held at last: {why}: nothing swapped")));
