@@ -54,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+        if: matrix.kind != 'demo'
         with:
           name: uchron
           path: target/release
@@ -62,7 +63,7 @@ jobs:
           uname -srm; nproc; free -h; df -h /
           grep -m1 "model name" /proc/cpuinfo
           ls -l /dev/kvm
-          chmod +x target/release/*
+          chmod +x target/release/* || true
       - name: Make room, virtax keeps 20 GiB of the disk free
         run: |
           for unused in /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /usr/share/dotnet /opt/hostedtoolcache; do
@@ -70,17 +71,25 @@ jobs:
           done
           wait
           df -h /
+      - name: The demo, as somebody runs it on a server that has nothing yet
+        if: matrix.kind == 'demo'
+        run: |
+          rm -rf ~/.cargo ~/.rustup
+          env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin POOL_SIZE=16GiB lab/demo.sh
       - name: Install virtax, fetch the shop's parts
+        if: matrix.kind != 'demo'
         run: |
           lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || 'shop' }} &
           # Eighty points take more room than the rest of the lab together.
           POOL_SIZE=${{ matrix.kind == 'many' && '40GiB' || '16GiB' }} lab/install-virtax.sh
           wait $!
       - name: Build the shop, or the forge
+        if: matrix.kind != 'demo'
         run: |
           . ~/virtax-lab/env
           python3 lab/${{ startsWith(matrix.kind, 'forge') && 'forge' || 'box' }}.py build
       - name: One round, ${{ matrix.kind }} ${{ matrix.seed }}
+        if: matrix.kind != 'demo'
         run: |
           . ~/virtax-lab/env
           case ${{ matrix.kind }} in
@@ -100,6 +109,7 @@ jobs:
           name: round-${{ matrix.kind }}-${{ matrix.seed }}
           path: |
             lab/results.jsonl
+            uchron-demo
             /tmp/uchron-lab/reports
             /tmp/uchron-lab/mends
             /tmp/uchron-lab/watch.log

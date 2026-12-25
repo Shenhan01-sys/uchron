@@ -19,6 +19,17 @@ $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 's
 $ uchron undo shop                           # or uchron keep shop, to make it final
 ```
 
+The whole story, from nothing, on an Ubuntu 24.04 server you can throw away, with `/dev/kvm`, passwordless sudo and
+32 GiB of free disk:
+
+```console
+$ git clone https://github.com/Shenhan01-sys/uchron && uchron/lab/demo.sh
+$ uchron/lab/demo.sh --agent 'claude -p'     # the same, with an agent of your own
+```
+
+It installs virtax, builds a shop, lets five people and a scanner work in it and an intruder in, has an agent write the
+patch, and puts it in while they go on.
+
 ## Three histories
 
 | Twin | Patched | Gets the attack | What it is for |

@@ -4,6 +4,12 @@ A real shop, real updates, and visitors who keep coming. Everything is built fro
 throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm`, passwordless sudo and 32 GiB of free disk:
 
 ```console
+$ lab/demo.sh                 # all of the first five lines, and then the whole story once, with commands and reports
+```
+
+Or step by step:
+
+```console
 $ cargo build --release
 $ lab/fetch.sh                # Kanboard and three builds of Ubuntu's nginx, checked against SHA256SUMS
 $ lab/install-virtax.sh       # one node of virtax; it adds kernel modules, so use a server you can throw away
