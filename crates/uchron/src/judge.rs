@@ -95,20 +95,25 @@ pub fn judge(
                 j.fended.insert(*no, Change { diffs, ..c.clone() });
             }
         }
-        let mut open = BTreeSet::new();
+        // Somebody who names a request of the attack in --accept as well says that its answer tells nothing.
+        let excused = |no: &u64, b: &Blow| accept.iter().any(|r| r.names(*no, &b.target, &b.marks));
+        let mut open: BTreeSet<u64> = BTreeSet::new();
         for (word, rule) in attack {
-            let named = || spared.iter().filter(|(no, b)| rule.names(**no, &b.target, &b.marks));
-            if named().next().is_none() {
+            let mut named = spared.iter().filter(|(no, b)| rule.names(**no, &b.target, &b.marks)).peekable();
+            if named.peek().is_none() {
                 j.against.push(format!("no request came that --attack {word} names"));
-            } else if !named().any(|(no, _)| j.fended.contains_key(no)) {
-                open.extend(named().map(|(no, _)| *no));
             }
-            open.extend(named().filter(|(no, b)| b.landed() && !j.fended.contains_key(no)).map(|(no, _)| *no));
+            let still = named.filter(|(no, b)| b.landed() && !j.fended.contains_key(no) && !excused(no, b));
+            open.extend(still.map(|(no, _)| *no));
         }
         if !open.is_empty() {
-            let some = if j.fended.is_empty() { "" } else { ". Those that do no harm must not be named in --attack" };
+            let some = if j.fended.is_empty() { "" } else { ". Those that did no harm do not belong in --attack" };
             let open = numbers(&open);
             j.against.push(format!("the attack is answered as it was then, so the hole is still open: {open}{some}"));
+        } else if !spared.is_empty() && j.fended.is_empty() && clean.is_empty() {
+            let all = numbers(spared.keys());
+            j.against
+                .push(format!("no answer shows whether the attack still works: not that to {all}, and no later one"));
         }
     }
     let mut lost = Vec::new();
@@ -305,13 +310,20 @@ pub mod tests {
         assert!(says(&[], vec![fended()], "none").is_empty());
         assert!(says(&[(4, 403)], vec![fended()], "none").is_empty(), "the machine had said no itself");
         let open = says(&[(4, 200), (7, 500)], vec![fended()], "none");
-        assert!(open.len() == 1 && open[0].contains("still open: requests 4 and 7. Those that do no harm"), "{open:?}");
+        assert!(
+            open.len() == 1 && open[0].contains("still open: requests 4 and 7. Those that did no harm"),
+            "{open:?}"
+        );
         // The page of the attack tells the new version like every other page, and nothing else.
         let version = |no| (no, change("/old/x", &[], (200, 200), &[("1.0", "1.1")]));
         let open = says(&[(4, 200)], vec![fended(), version(4)], "change:1.0=>1.1");
         assert!(open.len() == 1 && open[0].contains("still open: request 4"), "{open:?}");
         assert!(says(&[(4, 200)], vec![fended(), version(4)], "none").is_empty(), "nobody said that means nothing");
         assert_eq!(says(&[], vec![version(3)], "change:1.0=>1.1").len(), 1);
+        // One is answered alike whether it works or not. Somebody who knows says so.
+        assert!(says(&[(4, 200)], vec![fended()], "4").is_empty());
+        let blind = says(&[], vec![], "3");
+        assert!(blind.len() == 1 && blind[0].starts_with("no answer shows whether"), "{blind:?}");
     }
 
     #[test]

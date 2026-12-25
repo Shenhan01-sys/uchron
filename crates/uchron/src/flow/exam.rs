@@ -4,7 +4,9 @@
 //!
 //! Everything it tells has been through [`Secrets`].
 
-use super::{AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, broken, refused, say};
+use super::{
+    AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, UNTRUSTED, Unpatched, broken, last_chars, refused, say,
+};
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -50,6 +52,20 @@ fn told(text: &str) -> String {
     format!("{first}\n[… {} characters left out …]\n{last}", all - head - tail)
 }
 
+/// Parts of a page are kept only so far. Where one was cut off, its last word goes: of half a secret nobody would see that
+/// it is one.
+fn whole_words(v: &mut Value) {
+    match v {
+        Value::String(s) if (crate::compare::SHOWN - 3..=crate::compare::SHOWN).contains(&s.len()) => {
+            s.truncate(s.trim_end_matches(|c: char| !c.is_whitespace()).len());
+            s.push('…');
+        }
+        Value::Array(all) => all.iter_mut().for_each(whole_words),
+        Value::Object(all) => all.values_mut().for_each(whole_words),
+        _ => {}
+    }
+}
+
 /// The part of a body around what somebody is to look at, or its beginning. Secrets go first: of one that is cut in two
 /// nobody would see that it is one.
 fn shown(body: &[u8], near: Option<&str>, secrets: &mut Secrets) -> String {
@@ -66,6 +82,7 @@ fn shown(body: &[u8], near: Option<&str>, secrets: &mut Secrets) -> String {
 
 /// A request and its answer, as the machine got and gave them.
 fn exhibit(r: &Record, near: Option<&str>, secrets: &mut Secrets) -> Value {
+    secrets.learn(r);
     let headers: Vec<String> =
         r.request.headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect();
     json!({"no": r.no, "request": format!("{} {}", r.request.method, r.request.target), "headers": headers,
@@ -175,6 +192,7 @@ impl Exam {
             "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
             "affected": without.changed.len(),
         });
+        whole_words(&mut brief["effects"]);
         for part in ["attack", "effects"] {
             self.secrets().clean_all(&mut brief[part]);
         }
@@ -211,6 +229,7 @@ impl Exam {
         let tried = join_all(runs.iter().map(|(run, script)| exam.one(*run, script, to))).await;
         let mut answers = tried.into_iter().collect::<Res<Vec<Value>>>()?;
         for answer in &mut answers {
+            whole_words(&mut answer["examples"]);
             // Uchron's own names stay as they are: the point is a code too, and the command that puts the patch in must
             // name it. The report is for the operator.
             for part in ["against", "why", "patch", "examples"] {
@@ -253,6 +272,10 @@ impl Exam {
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
         let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
+        // The writer is told more of what the script said than the report keeps.
+        let said = report["patch"]["said"].as_str().unwrap_or("").to_string();
+        let for_the_writer = told(&self.secrets().clean(&said));
+        report["patch"]["said"] = json!(last_chars(&said, SAID));
         report["patch"]["command"] = json!(script);
         report["seconds"] = json!(began.elapsed().as_secs_f64());
         flow.file(&mut report)?;
@@ -274,7 +297,7 @@ impl Exam {
         }
         Ok(json!({
             "fine": report["fine"], "run": run, "point": birth.point, "against": report["against"], "why": report["why"],
-            "patch": {"exit": report["patch"]["exit"], "said": report["patch"]["said"]}, "examples": examples,
+            "patch": {"exit": report["patch"]["exit"], "said": for_the_writer}, "examples": examples,
             "script": file.display().to_string(), "report": report::text(&report),
         }))
     }
@@ -306,5 +329,13 @@ mod tests {
         let page = format!("{} password=correcthorse {}", "z".repeat(SHOWN - 20), "z".repeat(4_000));
         let told = shown(page.as_bytes(), None, &mut Secrets::default());
         assert!(told.contains("password=«secr") && !told.contains("corr"), "{told}");
+    }
+
+    #[test]
+    fn of_a_part_that_was_cut_off_the_last_word_is_left_out() {
+        let mut v = json!({"example": ["x ".repeat(56) + "password", "short text"], "no": 3});
+        assert_eq!(v["example"][0].as_str().unwrap().len(), crate::compare::SHOWN);
+        whole_words(&mut v);
+        assert!(v["example"][0].as_str().unwrap().ends_with("x …") && v["example"][1] == "short text");
     }
 }

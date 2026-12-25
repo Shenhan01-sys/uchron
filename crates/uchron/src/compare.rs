@@ -15,8 +15,12 @@ use std::{
 };
 
 pub const SHOWN: usize = 120;
+/// A word this long that mixes letters and digits may be a code drawn by lot.
+const CODE: usize = 16;
+/// No code is longer. What is may be a picture inside the page.
+const LONGEST: usize = 8192;
 /// Headers of the connection and of the moment, and the names and versions of what a patch is meant to change.
-const LEFT_OUT: [&str; 14] = [
+const LEFT_OUT: [&str; 20] = [
     "date",
     "age",
     "etag",
@@ -31,6 +35,12 @@ const LEFT_OUT: [&str; 14] = [
     "alt-svc",
     "server",
     "x-powered-by",
+    "x-runtime",
+    "x-response-time",
+    "server-timing",
+    "x-request-id",
+    "x-correlation-id",
+    "traceparent",
 ];
 /// The machine's clock is sometimes set back a few milliseconds by virtax itself, so each span is widened a little.
 const EDGE: f64 = 0.03;
@@ -84,7 +94,8 @@ enum Moment {
 
 const QUARTER: i64 = 900;
 
-/// The label a value stands behind, and the value's shape: `Page` and `#ms` for `Page: <strong>13ms</strong>`.
+/// The label a value stands behind, and the value's shape with what it counts: `Page:` and `#ms` for
+/// `Page: <strong>13ms</strong>`, `Inbox` and `# new` for `Inbox 3 new`.
 pub type Habit = (Vec<u8>, Vec<u8>);
 
 /// One difference nothing explains: the original's part and the twin's, cut short when they are long.
@@ -95,6 +106,20 @@ pub struct Diff {
     pub habit: Option<Habit>,
     /// What both are numbers of: `KiB` for `28 KiB`, `ms` for `13ms`.
     pub unit: Option<String>,
+    /// Of two codes: the label they stand behind.
+    pub code: Option<Vec<u8>>,
+}
+
+impl Diff {
+    pub fn of_code(c: &Code) -> Self {
+        let text = |code: &[u8]| String::from_utf8_lossy(code).into_owned();
+        Diff {
+            was: text(&c.was),
+            now: text(&c.now),
+            code: Some(c.label.clone().unwrap_or_default()),
+            ..Diff::default()
+        }
+    }
 }
 
 /// Two codes in one place, and the label they stand behind.
@@ -155,7 +180,56 @@ fn date_length(b: &[u8]) -> Option<usize> {
     Some(end).filter(|end| !b.get(*end).is_some_and(|b| word_byte(*b)))
 }
 
-/// Dates with their time of day, runs of letters, digits, `_` and `-`, with a full stop between two digits, and every
+/// How long the date at the start of `b` is, when it is one as headers tell it: `Fri, 25 Dec 2026 18:24:35 GMT`.
+fn http_date_length(b: &[u8]) -> Option<usize> {
+    const FORM: &[u8] = b"Aaa, 00 Aaa 0000 00:00:00 GMT";
+    let fits = |(have, form): (&u8, &u8)| match form {
+        b'0' => have.is_ascii_digit(),
+        b'A' => have.is_ascii_uppercase(),
+        b'a' => have.is_ascii_lowercase(),
+        b' ' => matches!(have, b' ' | b'-'),
+        _ => have == form,
+    };
+    (b.len() >= FORM.len() && b.iter().zip(FORM).all(fits)).then_some(FORM.len())
+}
+
+/// How long the code at the start of `b` is, when it is one in base 64: that may hold signs which otherwise end a word,
+/// and in a cookie or a link they are written as `%2B`.
+fn base64_length(b: &[u8]) -> Option<usize> {
+    let escaped = |at: usize, signs: [&[u8]; 2]| {
+        signs.iter().any(|s| b[at..].len() >= 3 && b[at..at + 3].eq_ignore_ascii_case(s))
+    };
+    let (mut i, mut signs, mut long) = (0, 0, 0);
+    while i < b.len().min(LONGEST) {
+        match b[i] {
+            c if word_byte(c) => i += 1,
+            b'+' => (i, signs) = (i + 1, signs + 1),
+            b'/' => i += 1,
+            b'%' if escaped(i, [b"%2B", b"%2F"]) => (i, signs) = (i + 3, signs + 1),
+            _ => break,
+        }
+        long += 1;
+    }
+    let body = &b[..i];
+    for _ in 0..2 {
+        match b.get(i) {
+            Some(b'=') => (i, signs) = (i + 1, signs + 1),
+            Some(b'%') if escaped(i, [b"%3D", b"%3D"]) => (i, signs) = (i + 3, signs + 1),
+            _ => break,
+        }
+    }
+    let has = |kind: fn(&u8) -> bool| body.iter().any(kind);
+    let mixed = has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
+    (long >= 20 && signs > 0 && mixed).then_some(i)
+}
+
+/// Whether a code in base 64 may begin here: with a letter or a digit, or right behind a sign that opens a value.
+fn begins_code(b: &[u8], at: usize) -> bool {
+    let opened = || at == 0 || matches!(b[at - 1], b'=' | b':' | b'"' | b'\'' | b' ');
+    word_byte(b[at]) || matches!(b[at], b'%' | b'+' | b'/') && opened()
+}
+
+/// Dates with their time of day, codes, runs of letters, digits, `_` and `-`, with a full stop between two digits, and every
 /// other byte on its own.
 pub fn words(b: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
@@ -163,6 +237,10 @@ pub fn words(b: &[u8]) -> Vec<&[u8]> {
     while i < b.len() {
         let start = i;
         if let Some(n) = b[i].is_ascii_digit().then(|| date_length(&b[i..])).flatten() {
+            i += n;
+        } else if let Some(n) = b[i].is_ascii_uppercase().then(|| http_date_length(&b[i..])).flatten() {
+            i += n;
+        } else if let Some(n) = begins_code(b, i).then(|| base64_length(&b[i..])).flatten() {
             i += n;
         } else if word_byte(b[i]) {
             let digit = |at: usize| b.get(at).is_some_and(u8::is_ascii_digit);
@@ -188,13 +266,32 @@ fn shape(value: &[u8]) -> Option<Vec<u8>> {
     (mixed && value.len() >= 6 && value.iter().all(|b| word_byte(*b))).then(|| format!("~{}", value.len()).into_bytes())
 }
 
+/// A word of a label, without a value that may be another next time.
+fn plain(word: &[u8]) -> &[u8] {
+    match word {
+        w if w[0].is_ascii_digit() => b"#",
+        w if w.len() >= CODE && w.iter().any(u8::is_ascii_digit) => b"~",
+        w => w,
+    }
+}
+
+/// The label of a code: the name it is given to, as in `csrf_token=`, wherever that stands. A name that says nothing of
+/// what the value is needs the whole tag.
+fn code_label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
+    const VAGUE: [&[u8]; 7] = [b"value", b"content", b"href", b"src", b"action", b"id", b"data"];
+    let quoted = at > 0 && matches!(words[at - 1], b"\"" | b"'");
+    let sign = at.checked_sub(1 + usize::from(quoted))?;
+    let name = sign.checked_sub(1).map(|i| words[i]).filter(|w| words[sign] == b"=" && w[0].is_ascii_alphabetic());
+    name.filter(|w| !VAGUE.contains(w)).map(|w| [w, b"="].concat()).or_else(|| label(words, at))
+}
+
 /// The nearest word before `at` that a person would read as a name for what stands there, with the signs between the
-/// two. Another number on the way is only told to be one, for its value may change as well. Tags are looked through, or every cell of a table would have the same label. What stands inside a tag has the
+/// two. Another number or code on the way is only told to be one, for its value may change as well. Tags are looked through, or every cell of a table would have the same label. What stands inside a tag has the
 /// tag up to there for its label: `value="` alone would be the name of every field of every form.
 fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
     let sign = |w: &&[u8]| matches!(*w, b"<" | b">");
     if let Some(tag) = words[..at].iter().rposition(sign).filter(|i| words[*i] == b"<" && at - i < 200) {
-        return Some(words[tag..at].concat());
+        return Some(words[tag..at].iter().flat_map(|w| plain(w)).copied().collect());
     }
     let (mut signs, mut in_tag) = (Vec::new(), false);
     for w in words[..at].iter().rev().take(200) {
@@ -207,8 +304,7 @@ fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
                 signs.iter().rev().for_each(|sign: &&[u8]| label.extend_from_slice(sign));
                 return Some(label);
             }
-            w if w[0].is_ascii_digit() => signs.push(b"#"),
-            w => signs.push(w),
+            w => signs.push(plain(w)),
         }
     }
     None
@@ -255,11 +351,15 @@ fn unit(words: &[&[u8]], at: usize) -> Option<String> {
 }
 
 /// Two different words of the same length, at least 16: random codes, not content. Codes mix letters and digits, but one
-/// in two thousand of 16 hex digits has no letter, so it is enough that one of the two mixes them.
+/// in two thousand of 16 hex digits has no letter, so it is enough that one of the two mixes them, and some of 20 letters
+/// and digits have no digit. Numbers are never codes.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
-    let word = |s: &[u8]| s.iter().all(|b| word_byte(*b));
+    // In base 64 some signs are written as three.
+    let long = |s: &[u8]| s.len() - 2 * s.iter().filter(|b| **b == b'%').count();
+    let word = |s: &[u8]| s.iter().all(|b| word_byte(*b)) || base64_length(s) == Some(s.len());
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
-    x.len() == y.len() && x.len() >= 16 && word(x) && word(y) && (mixed(x) || mixed(y))
+    let letters = |s: &[u8]| s.iter().all(u8::is_ascii_alphabetic);
+    long(x) == long(y) && long(x) >= CODE && word(x) && word(y) && (mixed(x) || mixed(y) || letters(x) && letters(y))
 }
 
 /// Seconds since the epoch, with a fraction or in milliseconds, or a date with its time of day.
@@ -270,6 +370,21 @@ fn moment(s: &[u8]) -> Option<Moment> {
         (10, 10) => text.parse().ok().map(Moment::Exact),
         (10, 12..) if s[10] == b'.' => text[..10].parse().ok().map(Moment::Exact),
         (13, 13) => text.parse::<i64>().ok().map(|ms| Moment::Exact(ms / 1000)),
+        (0, 29) if http_date_length(s).is_some() => {
+            const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+            let month = MONTHS.find(&text[8..11]).filter(|at| at % 3 == 0)? / 3 + 1;
+            let part = |range: std::ops::Range<usize>| text[range].parse::<i8>().ok();
+            let date = DateTime::new(
+                text[12..16].parse().ok()?,
+                month as i8,
+                part(5..7)?,
+                part(17..19)?,
+                part(20..22)?,
+                part(23..25)?,
+                0,
+            );
+            Some(Moment::Exact(TimeZone::UTC.to_timestamp(date.ok()?).ok()?.as_second()))
+        }
         (4, 19..) => {
             const PARSER: DateTimeParser = DateTimeParser::new();
             if let Ok(t) = PARSER.parse_timestamp(s) {
@@ -296,6 +411,13 @@ pub fn beginnings(x: &[u8], y: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)
 
 fn shown(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..b.len().min(SHOWN)]).into_owned()
+}
+
+/// Whether a value stands in a drawing inside the page, where numbers are strokes and nobody reads them.
+fn drawn(words: &[&[u8]], at: usize) -> bool {
+    const SHAPES: [&[u8]; 8] = [b"path", b"polygon", b"polyline", b"circle", b"ellipse", b"rect", b"line", b"svg"];
+    let sign = |w: &&[u8]| matches!(*w, b"<" | b">");
+    words[..at].iter().rposition(sign).is_some_and(|i| words[i] == b"<" && SHAPES.contains(&words[i + 1]))
 }
 
 /// Compares two byte strings word by word.
@@ -331,12 +453,17 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
             out.times += 1;
         } else if times.is_none() && random_like(&x, &y) {
-            out.codes.push(Code { was: x, now: y, label: label(&a, at) });
+            out.codes.push(Code { was: x, now: y, label: code_label(&a, at) });
+        } else if drawn(&a, at) {
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), ..Diff::default() });
         } else {
-            let habit = shape(&x).filter(|s| shape(&y).as_ref() == Some(s)).and_then(|s| Some((label(&a, at)?, s)));
-            let numbers = shape(&x).zip(shape(&y)).is_some_and(|(p, q)| p == q && p[0] == b'#');
-            let unit = if numbers { unit(&a, at) } else { None };
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit });
+            let both = shape(&x).filter(|s| shape(&y).as_ref() == Some(s));
+            let unit = both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(&a, at));
+            let habit = both.and_then(|s| {
+                let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
+                Some((label(&a, at)?, counts.unwrap_or(s)))
+            });
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None });
         }
     }
     out
@@ -487,7 +614,61 @@ mod tests {
         assert_eq!(habit("<b>Total</b> 3 <b>8</b>", "<b>Total</b> 3 <b>9</b>"), of("Total#", "#"), "and the second");
         assert_eq!(habit("id a8f3k2", "id b9g4l3"), of("id", "~6"));
         assert_eq!(habit("made by ana", "made by bob"), None, "words are content");
+        assert_eq!(habit("<svg><path d=\"M7 16h8\"/>", "<svg><path d=\"M9 16h8\"/>"), None, "strokes of a drawing");
         assert_eq!(habit("took 3ms", "took 3s"), None);
+    }
+
+    #[test]
+    fn a_code_is_known_by_its_name_whatever_else_stands_in_the_link() {
+        let label = |before: &str| {
+            let page = |code: &str| format!("<p>Total</p>{before}{code}\">");
+            let out =
+                bytes(page("a1b2c3d4e5f6g7h8").as_bytes(), page("z9y8x7w6v5u4t3s2").as_bytes(), &Window::default());
+            String::from_utf8(out.codes[0].label.clone().unwrap()).unwrap()
+        };
+        assert_eq!(label("<a href=\"/?action=check&amp;timestamp=1798223068&amp;csrf_token="), "csrf_token=");
+        assert_eq!(label("<form data-token=\""), "data-token=");
+        assert_eq!(
+            label("<input name=\"slip\" tabindex=\"3\" value=\""),
+            "<input name=\"slip\" tabindex=\"#\" value=\""
+        );
+        assert_eq!(label("<img src=\"/avatar/12/q1w2e3r4t5y6u7i8/"), "<img src=\"/avatar/#/~/");
+    }
+
+    #[test]
+    fn a_code_in_base_64_is_one_word_and_the_path_of_a_file_is_none() {
+        let told = |x: &str, y: &str| {
+            let page = |code: &str| format!("laravel_session={code}; expires=Fri, 25 Dec 2026 18:24:35 GMT; path=/");
+            bytes(page(x).as_bytes(), page(y).as_bytes(), &Window::default())
+        };
+        let out = told("eyJpdiI6IkFh%2BZz09IiwidmFsdWUi%3D", "eyJpdiI6Ikaa9Zz09Iiwid%2FFsdWUi%3D");
+        assert_eq!(
+            (out.codes.len(), out.diffs.len(), out.codes[0].label.as_deref()),
+            (1, 0, Some(&b"laravel_session="[..]))
+        );
+        for (x, y) in [
+            ("%2BJpdiI6IkFhZz09IiwidmFsdWUi%3D", "eyJpdiI6Ikaa9Zz09IiwidFFsdWUi%3D"),
+            ("/BI0VniavN7+BI0VnZZ=", "+q83vEjRWeJCrzeASNF="),
+        ] {
+            assert_eq!(told(x, y).codes.len(), 1, "{x} {y}");
+        }
+        let plain = told("q83vEjRWeJCrze+/ASNFZ4mrze8=", "ze8BI0VniavN7/+BI0VniasN7w8=");
+        assert_eq!((plain.codes.len(), plain.diffs.len()), (1, 0));
+        let paths =
+            bytes(b"src=\"Img2/shop/logo-big-1234.png\"", b"src=\"Img2/shop/logo-red-1234.png\"", &Window::default());
+        assert_eq!((paths.codes.len(), paths.diffs.len()), (0, 1));
+    }
+
+    #[test]
+    fn the_date_of_a_cookie_is_a_time_too() {
+        let w = Window::default();
+        w.add(1_798_223_068.9, 1_798_223_069.1);
+        let cookie = |s: &str| format!("sid=1; expires=Fri, 25 Dec 2026 {s} GMT");
+        let at = 1_798_223_068 % 86_400;
+        let clock = |s: i64| format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+        let out = bytes(cookie(&clock(at)).as_bytes(), cookie(&clock(at + 1)).as_bytes(), &w);
+        assert_eq!((out.times, out.diffs.len()), (1, 0), "{:?}", out.diffs);
+        assert_eq!(bytes(cookie(&clock(at)).as_bytes(), cookie(&clock(at + 9)).as_bytes(), &w).diffs.len(), 1);
     }
 
     #[test]

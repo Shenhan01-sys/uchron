@@ -50,8 +50,9 @@ every answer, and work done a moment after the answer are told from real changes
 One rule decides: **what an unpatched twin does as well is the application's way, and what only the patched one does is
 the patch's doing.** So a code may only be another where the witness told another there too, a number may only change
 from one answer to the next if it does so without the patch, and an answer that comes right when it is asked for again
-counts as wrong, unless a twin that nobody patched was as early. If some numbers of your application do differ from
-machine to machine, you say so: `--accept number:KiB`.
+counts as wrong, unless a twin that nobody patched was as early. An order that is drawn anew is known by counting words:
+when none was gained or lost, everything only changed places. If some numbers of your application do differ from machine
+to machine, you say so: `--accept number:KiB`.
 
 ## An agent writes the patch
 
@@ -125,7 +126,8 @@ lab-shop run 1: the patch changed 11 answers, not all of them accepted: nothing 
 
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
-out: whoever broke into it may still be there.
+out: whoever broke into it may still be there. `undo` passes on to it every request since the swap, once each, and stops
+with everything as it was when it does not take a write.
 
 ## Status
 
@@ -176,7 +178,9 @@ which nobody came cost nothing.
 - **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
 - **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
-  shows what became of each, and points at those that still got a 200: look whether that is a no.
+  shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
+  answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
+  attack left behind.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and no
   log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages it
   is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its

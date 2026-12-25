@@ -51,6 +51,15 @@ impl Names {
         }
     }
 
+    /// Where the original told `x` and this twin `y`, visitors will come with `x`, and the twin must get `y` if that is a
+    /// name for the same thing. Whether it is, is not known, so in the twin's answers `y` stays what it is.
+    pub fn lend(&mut self, x: Vec<u8>, y: Vec<u8>, no: u64) {
+        for (x, y) in beginnings(&x, &y).chain([(x.clone(), y.clone())]) {
+            self.since.entry(x.clone()).or_insert(no);
+            self.mine.entry(x).or_insert(y);
+        }
+    }
+
     /// Whether the original's name was known from the start.
     pub fn knew(&self, x: &[u8]) -> bool {
         self.since.get(x) == Some(&BEFORE)
@@ -106,6 +115,13 @@ mod tests {
         assert_eq!(n.mine()[&fourth], mine_4, "and the names stay as they were");
         assert_eq!(n.mine()[&fifth[..10]], mine_5[..10], "short names are known as well");
         assert_eq!(n.learn(fourth, commit('e'), 9), Err(commit('e')), "a commit has one name");
+    }
+
+    #[test]
+    fn a_name_that_is_only_lent_is_sent_and_not_taken_back() {
+        let mut n = Names::default();
+        n.lend(word("theirs"), word("mine"), 3);
+        assert_eq!((n.mine().get(&word("theirs")), n.theirs().len()), (Some(&word("mine")), 0));
     }
 
     #[test]

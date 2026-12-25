@@ -24,6 +24,7 @@ mod secrets;
 mod serving;
 mod twin;
 mod virt;
+mod ways;
 
 use serde_json::{Value, json};
 use std::{
@@ -70,16 +71,20 @@ from before it. uchron points shows them all.
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
 then runs beside it. With --swap, the patched twin takes the machine's place when the unpatched one answered
-exactly as the machine did, and every answer the patch changed is one --accept names. The machine it replaced keeps
-running until undo puts it back or keep clears it away. undo passes on to it every request it missed, and stops at a
-write it does not take; with --anyway it passes over those, and keeps the patched machine, which holds them. --at-once is how many reads are replayed at once. A point from
-before an earlier swap holds none of the patches that went in since: --swap refuses it, unless --anew says that
-COMMAND puts in all of them.
+exactly as the machine did, and every answer the patch changed is one --accept names. --at-once is how many reads are
+replayed at once. A point from before an earlier swap holds none of the patches that went in since: --swap refuses it,
+unless --anew says that COMMAND puts in all of them.
+
+The machine a swap replaced keeps running until undo puts it back or keep clears it away. undo passes on to it every
+request it missed, and stops at a write it does not take; with --anyway it passes over those. When the old machine does
+not take a write, or answers it otherwise than visitors were told, the patched one is kept, shut in, for it holds what
+they were told.
 
 --attack names the requests of a break-in, which uchron requests helps to find. A third twin, unpatched, then lives
 through the same history without them, and the patched one, which gets them, must answer as that one does: the hole is
 closed, nothing the attack did still shows, and the patch broke nothing. Every request --attack names must be answered
-otherwise than it was, so leave out those that did no harm. What follows from the attack never having
+otherwise than it was, so leave out those that did no harm. If one is answered alike whether it works or not, name it
+in --accept as well: then only what it left behind is looked at. What follows from the attack never having
 happened then needs no --accept.
 
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the

@@ -9,6 +9,8 @@
 //! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
 
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+
 use crate::{
     clock::Clock,
     http1::{Reader, Request, Response},
@@ -27,6 +29,10 @@ use tokio::{
 const KEY: &str = "warehouse-7";
 /// A line of a page that the server sends as a header.
 const FRAME: &str = "X-Frame-Options: DENY";
+/// How a line begins that leads to a thing, by the code the server drew for it.
+const LEADS: &str = "leads to ";
+/// How long a patched shop takes to start again, behind a web server that is there already.
+const STARTS: Duration = Duration::from_millis(150);
 /// How long after an answer the news of it are there, and how long a visitor takes at least to look for them.
 const LATE: Duration = Duration::from_millis(25);
 const THINKS: Duration = Duration::from_millis(70);
@@ -74,6 +80,8 @@ enum Patch {
     Rolls,
     /// the number of an invoice is that of the next,
     Misnumbers,
+    /// a page leads to another thing than its own,
+    Mixes,
     /// the newest thing is missing on the front page,
     Forgets,
     /// every page tells another version, which somebody expects, or nobody,
@@ -92,7 +100,7 @@ enum Patch {
     Shuffles,
 }
 
-const PATCHES: [Patch; 21] = [
+const PATCHES: [Patch; 22] = [
     Patch::Nothing,
     Patch::Right,
     Patch::Right,
@@ -105,6 +113,7 @@ const PATCHES: [Patch; 21] = [
     Patch::Miscounts,
     Patch::Rolls,
     Patch::Misnumbers,
+    Patch::Mixes,
     Patch::Forgets,
     Patch::Renames,
     Patch::Renames,
@@ -169,7 +178,9 @@ impl Things {
             Act::Thing(n) => match all.get(*n) {
                 Some((title, by)) => {
                     let invoice = n + usize::from(patch == Patch::Misnumbers);
-                    (200, vec![format!("{title}, by person {by}"), format!("invoice RE2026-{invoice:010}")])
+                    let to = if patch == Patch::Mixes { (n + 1) % all.len() } else { *n };
+                    let invoice = format!("invoice RE2026-{invoice:010}");
+                    (200, vec![format!("{title}, by person {by}"), invoice, format!("{LEADS}{to}")])
                 }
                 None => (404, vec!["no such thing".into()]),
             },
@@ -179,7 +190,7 @@ impl Things {
             Act::News => (200, vec![format!("{} new", all[..seen].iter().filter(|(_, by)| *by != who).count())]),
             Act::Add(title) => {
                 all.push((title.clone(), who));
-                (200, vec![format!("added thing {}", all.len() - 1)])
+                (200, vec![format!("added thing {}", all.len() - 1), format!("{LEADS}{}", all.len() - 1)])
             }
             Act::Rename(n, title) | Act::Old(n, title, _) if *n < all.len() => {
                 let old = matches!(act, Act::Old(..));
@@ -267,6 +278,9 @@ impl Wall {
 struct Shop {
     things: Things,
     added: Vec<(Instant, i64)>,
+    /// What each thing is called in links.
+    codes: Vec<String>,
+    began: Instant,
     sessions: HashMap<String, usize>,
     slips: HashSet<String>,
     dice: Dice,
@@ -283,6 +297,8 @@ impl Shop {
         let shop = Arc::new(Slot::new(Shop {
             things: Things::default(),
             added: Vec::new(),
+            codes: Vec::new(),
+            began: Instant::now(),
             sessions: HashMap::new(),
             slips: HashSet::new(),
             dice: Dice::of(seed),
@@ -312,7 +328,7 @@ impl Shop {
             let mut shop = shop.lock().unwrap();
             let alone = shop.inside < 2;
             shop.inside = shop.inside.saturating_sub(1);
-            match alone {
+            match alone && (shop.patch == Patch::Nothing || shop.began.elapsed() >= STARTS) {
                 true => shop.answer(&req),
                 false => Response { status: 503, reason: "No".into(), headers: vec![], body: b"too many".to_vec() },
             }
@@ -359,17 +375,30 @@ impl Shop {
         };
         match act {
             Some(Act::LogIn) => {
-                let sid = self.dice.code(24);
-                headers.push(("Set-Cookie".into(), format!("sid={sid}").into_bytes()));
+                // As a framework in PHP does it: in base 64, some of its signs written as three, and good for an hour.
+                let drawn: Vec<u8> = (0..23).map(|_| self.dice.roll(256) as u8).collect();
+                let sid = STANDARD.encode(drawn).replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+                let until = jiff::Timestamp::from_second(self.wall.now() as i64 + 3600).unwrap();
+                let until = until.strftime("%a, %d %b %Y %H:%M:%S GMT");
+                headers.push(("Set-Cookie".into(), format!("sid={sid}; expires={until}; path=/").into_bytes()));
                 self.sessions.insert(sid, who);
             }
-            Some(Act::Add(_)) => self.added.push((Instant::now(), self.wall.now() as i64)),
+            Some(Act::Add(_)) => {
+                self.added.push((Instant::now(), self.wall.now() as i64));
+                let code = self.dice.code(24);
+                self.codes.push(code);
+            }
             Some(Act::Thing(n)) if status == 200 => lines.push(format!("since {}", self.added[n].1)),
             _ => {}
         }
         if let Some(at) = lines.iter().position(|l| l == FRAME) {
             lines.remove(at);
             headers.push(("X-Frame-Options".into(), b"DENY".to_vec()));
+        }
+        for line in &mut lines {
+            if let Some(n) = line.strip_prefix(LEADS).and_then(|n| n.parse::<usize>().ok()) {
+                *line = format!("<a href=\"/by-code/{}\">look</a>", self.codes[n]);
+            }
         }
         if self.patch == Patch::Rolls && matches!(lines.first(), Some(l) if l == "any things") {
             lines[0] = format!("{} things", 100 + self.dice.roll(900));
@@ -388,9 +417,12 @@ impl Shop {
         let mut icons = ["<i class=star>* 3</i>", "<i class=box># 12</i>"];
         icons.rotate_left(self.dice.roll(2));
         let version = if matches!(self.patch, Patch::Renames | Patch::Repaints) { "1.1" } else { "1.0" };
+        // A form's code in a link, behind the time, as real applications have it.
+        let way_out =
+            format!("<a href=\"/bye?at={}&amp;leave={}\">out</a>", self.wall.now() as i64, self.dice.code(32));
         let body = format!(
             "<html><h1>shop {version}</h1><p>{}</p><ul>{}</ul><input name=slip value={slip}><p>Page: <b>{}ms</b></p>\
-             <p>Lucky number: <b>{}</b></p></html>",
+             <p>Lucky number: <b>{}</b></p>{way_out}</html>",
             icons.concat(),
             lines.iter().map(|l| format!("<li>{l}</li>")).collect::<String>(),
             3 + self.dice.roll(90),
@@ -469,7 +501,8 @@ async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
         let res = gate.pass(&req).await;
         let page = String::from_utf8_lossy(&res.body).into_owned();
         let given = res.headers.iter().find(|(k, _)| k == "Set-Cookie").map(|(_, v)| String::from_utf8_lossy(v));
-        let sid = given.map_or(sid, |c| c.trim_start_matches("sid=").to_string());
+        let given = given.and_then(|c| Some(c.strip_prefix("sid=")?.split(';').next()?.to_string()));
+        let sid = given.unwrap_or(sid);
         let slip = page.split("value=").nth(1).and_then(|s| s.split('>').next()).unwrap_or_default().to_string();
         held.insert(*who, (sid, slip));
     }
@@ -517,6 +550,8 @@ async fn history(seed: u64) -> Outcome {
     let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing).await;
+    // Some programs draw their codes from memory, and every copy of a running one goes on drawing the same.
+    let alike = dice.roll(2) == 0;
     let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
     let (journal, _) = Journal::open(&dir, "shop", &up().is(), &addr.to_string()).unwrap();
     let gate = Gate::new(up(), journal, 0, 1 << 20);
@@ -538,7 +573,8 @@ async fn history(seed: u64) -> Outcome {
     };
     let (late, shown) = (Arc::<Late>::default(), Shown::from(0));
     let twin = async |role, n: u64, patch| {
-        let (addr, clock) = Shop::open(seed ^ n, patch).await;
+        let drawn = if alike && role != "candidate" { 0xa1 } else { n };
+        let (addr, clock) = Shop::open(seed ^ drawn, patch).await;
         Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
     };
     let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, false);
@@ -555,12 +591,13 @@ async fn history(seed: u64) -> Outcome {
         let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
         assert!(agreed.is_empty(), "every visitor gave the shop its time");
         unpatched.know(&ask, &mut candidate).await;
-        let doubt = unpatched.doubt(&ask, &mut candidate).await.unwrap();
+        let doubt = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
         if let Some(doubt) = &doubt {
             let second = twin("second", 0xe5, Patch::Nothing).await;
             let mut second = unpatched.listening(&ask, &candidate, doubt, second);
             second.catch_up(&tail, doubt.until).await.unwrap();
-            unpatched.agree(&ask, &mut candidate, doubt, &second.heard());
+            unpatched.agree(&ask, &mut candidate, &doubt.told, &second.heard());
+            unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
             heard = true;
         }
         let judged = verdict(&ask, &unpatched, &candidate);
@@ -581,7 +618,11 @@ async fn history(seed: u64) -> Outcome {
     if judged.against.is_empty() != fine && !(by_chance && fine) {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
-    let told = |no: &u64| format!("{no} {:?} {:?}", acts[*no as usize], candidate.changed.get(no).map(|c| &c.diffs));
+    let told = |no: &u64| {
+        let (changed, unsteady) = (candidate.changed.get(no), candidate.unsteady.get(no));
+        let [changed, unsteady] = [changed, unsteady].map(|c| c.map(|c| &c.diffs));
+        format!("{no} {:?} changed {changed:?} unsteady {unsteady:?}", acts[*no as usize])
+    };
     // News that came too early are looked into only when they alone speak against the patch.
     let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
     let extra: Vec<String> = blamed.difference(&wrong).filter(|no| !moot(no)).map(told).collect();

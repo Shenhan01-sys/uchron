@@ -214,6 +214,12 @@ mod tests {
         dir
     }
 
+    /// Opens it once more. A program that another test starts holds every open file for a moment, and so the lock.
+    fn again(dir: &Path, name: &str, is: &str) -> (Journal, Tail) {
+        let open = |_| Journal::open(dir, name, is, "ip").map_err(|_| sleep(Duration::from_millis(10))).ok();
+        (0..100).find_map(open).unwrap()
+    }
+
     fn get(target: &str) -> Request {
         let headers = vec![("Host".into(), b"t".to_vec())];
         Request { method: "GET".into(), target: target.into(), version: 1, headers, body: Vec::new(), framed: false }
@@ -241,10 +247,7 @@ mod tests {
         drop(journal); // it broke off: request 1 has no answer, and a line is half written
         let mut file = OpenOptions::new().append(true).open(dir.join("journal.jsonl")).unwrap();
         file.write_all(br#"{"k":"q","no":3,"t0"#).unwrap();
-        // A program that another test starts holds every open file for a moment, and so the lock.
-        let again = || Journal::open(&dir, "shop", "mch_1", "ip");
-        let (journal, mut tail) =
-            (0..100).find_map(|_| again().map_err(|_| sleep(Duration::from_millis(10))).ok()).unwrap();
+        let (journal, mut tail) = again(&dir, "shop", "mch_1");
         assert_eq!((tail.next, tail.complete), (3, 3), "no number is given twice");
         whole(&journal, 3);
         tail.poll().unwrap();
@@ -262,20 +265,20 @@ mod tests {
                 .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("journal"))
                 .count()
         };
-        let (journal, _) = Journal::open(&dir, "shop", "mch_1", "ip").unwrap();
+        let (journal, _) = again(&dir, "shop", "mch_1");
         whole(&journal, 0);
         drop(journal);
-        let (journal, tail) = Journal::open(&dir, "shop", "mch_2", "ip").unwrap();
+        let (journal, tail) = again(&dir, "shop", "mch_2");
         assert_eq!((tail.next, journals()), (0, 2));
         whole(&journal, 0);
         journal.swap(1, "shop-candidate-1", "mch_3", &Tokens::from([(b"hers\xff".to_vec(), b"its".to_vec())]));
         drop(journal);
-        let (journal, tail) = Journal::open(&dir, "shop-candidate-1", "mch_3", "ip").unwrap();
+        let (journal, tail) = again(&dir, "shop-candidate-1", "mch_3");
         assert_eq!((tail.next, tail.swapped, journals()), (1, Some(1), 2), "a swap carries the journal on");
         assert_eq!(tail.tokens["mch_3"][&b"hers\xff"[..]], b"its", "and what became of visitors' tokens");
         drop(journal);
         fs::write(dir.join("journal.jsonl"), b"{\"k\":\n{\"k\":\"start\"}\n").unwrap();
-        let (_, tail) = Journal::open(&dir, "shop", "mch_3", "ip").unwrap();
+        let (_, tail) = again(&dir, "shop", "mch_3");
         assert_eq!((tail.next, journals()), (0, 3));
         fs::remove_dir_all(&dir).unwrap();
     }

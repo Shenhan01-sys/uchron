@@ -13,8 +13,9 @@ pub use exam::Exam;
 
 use crate::{
     Res,
-    compare::Window,
+    compare::{Diff, Window},
     gate::{self, Gate, Held, Upstream},
+    http1::Request,
     judge::{Judged, Without, judge, numbers},
     names::Tokens,
     points::{self, Plan},
@@ -22,8 +23,9 @@ use crate::{
     report,
     rules::Rule,
     serving::Serving,
-    twin::{Change, Early, Hearing, Late, QUESTIONS, Shown, Sways, Twin, marks},
+    twin::{AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
+    ways::{Sways, Unrest},
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -59,8 +61,13 @@ const BUSY: &str = "another flow is running";
 const LAST_MOMENTS: usize = 4;
 const AGAIN_SLOWLY: &str = "this application works on after it answered, and a twin was asked too early: once more, with \
      more time after each write";
+/// How long the last requests may take to replay while every visitor waits.
+const LAST_LOOK: Duration = Duration::from_secs(20);
+const TOO_LONG: &str = "the last requests took too long to replay while visitors waited: nothing swapped";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
+/// How much of what a patch says is kept: the end of it.
+const SAID: usize = 800;
 /// How much of the journal must have become useless before it is let go of.
 const WORTH: u64 = 64 << 20;
 /// How many requests `uchron requests` lists at most, the newest of them.
@@ -192,6 +199,12 @@ impl Unpatched {
         candidate.learn_from(&self.control);
         self.steady(candidate).await;
         self.know_its_ways(ask, candidate).await;
+        candidate.cleared = self.swayed();
+    }
+
+    /// What the witness does not explain when it is asked the same again and again.
+    async fn unlike(&self, question: &Request, still: impl Fn(&Sways) -> Unrest) -> Unrest {
+        self.control.sways(question, &self.sways, &self.window, still).await
     }
 
     /// Holds against the patch what the patched twin told now one way and then another, where the witness does not. An
@@ -199,35 +212,60 @@ impl Unpatched {
     /// stays right, and an unpatched twin told the same too early. When none did, the first answer stands against the
     /// patch until another unpatched twin gives the same ([`Flow::hear_another`]).
     async fn steady(&self, candidate: &mut Twin) {
-        let (early, mut calm) = (self.control.told_early(), BTreeSet::new());
-        for (no, (change, mut own)) in std::mem::take(&mut candidate.wavered) {
-            let Some(question) = &change.question else { continue };
-            let page = report::kind(&change.target);
-            if !calm.contains(&page) {
-                own.extend(candidate.wavers(question, &self.window).await);
+        let mut calm = BTreeSet::new();
+        for (no, (change, mut steps)) in std::mem::take(&mut candidate.wavered) {
+            let Some(question) = change.question.clone() else { continue };
+            if !calm.contains(&report::kind(&change.target)) {
+                steps.extend(candidate.wavers(&question, &self.window).await);
             }
-            if self.control.sways(question, &own, &self.sways, &self.window).await.is_empty() {
-                calm.insert(page);
-            } else {
-                candidate.changed.insert(no, change);
-            }
+            self.hold_against(candidate, no, change, &question, &steps, &mut calm).await;
         }
-        for (no, Early { change, gone, .. }) in std::mem::take(&mut candidate.again) {
-            let Some(question) = &change.question else { continue };
-            let page = report::kind(&change.target);
-            if !calm.contains(&page) {
-                let own = candidate.wavers(question, &self.window).await;
-                if self.control.sways(question, &own, &self.sways, &self.window).await.is_empty() {
-                    calm.insert(page.clone());
+        for (no, Early { change, first, later, .. }) in std::mem::take(&mut candidate.again) {
+            let Some(question) = change.question.clone() else { continue };
+            if !calm.contains(&report::kind(&change.target)) {
+                let steps = candidate.wavers(&question, &self.window).await;
+                if !self.hold_against(candidate, no, change.clone(), &question, &steps, &mut calm).await {
+                    continue;
                 }
             }
-            let left = self.control.sways(question, &gone, &self.sways, &self.window).await;
-            if calm.contains(&page) && left.iter().all(|d| early.covers(&change.target, d)) {
-                candidate.cleared.learn(&change.target, gone);
-            } else {
+            let still = |sways: &Sways| {
+                let mut left = sways.left_of_gone(&change.target, &first, &later);
+                left.changed.retain(|d| !self.control.momentary(d));
+                left
+            };
+            if !self.unlike(&question, still).await.is_empty() {
                 candidate.changed.insert(no, change);
             }
         }
+    }
+
+    /// Gives whether this kind of page is calm: whether the witness shows all of that unrest as well.
+    async fn hold_against(
+        &self,
+        candidate: &mut Twin,
+        no: u64,
+        mut change: Change,
+        question: &Request,
+        steps: &[Vec<Diff>],
+        calm: &mut BTreeSet<String>,
+    ) -> bool {
+        let left = self.unlike(question, |sways| sways.left_within(&change.target, steps)).await;
+        if left.is_empty() {
+            calm.insert(report::kind(&change.target));
+            return true;
+        }
+        // An order that is lost shows in the answer, and every other unrest in itself.
+        if !left.changed.is_empty() {
+            change.diffs = left.changed;
+        }
+        candidate.unsteady.insert(no, change);
+        false
+    }
+
+    /// What is left of these differences between two whole pages.
+    async fn left(&self, question: &Request, diffs: &[Diff]) -> Vec<Diff> {
+        let still = |s: &Sways| Unrest { changed: s.left(&question.target, diffs.to_vec()), ..Unrest::default() };
+        self.unlike(question, still).await.changed
     }
 
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine.
@@ -237,7 +275,7 @@ impl Unpatched {
         }
         for (no, mut change) in std::mem::take(&mut self.control.changed) {
             if let Some(question) = &change.question {
-                change.diffs = self.control.sways(question, &change.diffs, &self.sways, &self.window).await;
+                change.diffs = self.left(question, &change.diffs).await;
             }
             if !change.diffs.is_empty() {
                 self.control.changed.insert(no, change);
@@ -245,23 +283,36 @@ impl Unpatched {
         }
     }
 
-    /// The same for the few answers that speak against the patch.
+    /// The same for what speaks against the patch, once for each kind of page.
     async fn know_its_ways(&self, ask: &PatchAsk, candidate: &Twin) {
-        let judged = verdict(ask, self, candidate);
-        if judged.unexpected.len() + judged.shows.len() > QUESTIONS {
-            return;
-        }
-        let shows = judged.shows.iter().filter_map(|no| self.without.as_ref()?.changed.get(no));
-        for change in judged.unexpected.values().chain(shows) {
-            if let Some(question) = &change.question {
-                self.control.sways(question, &change.diffs, &self.sways, &self.window).await;
+        let mut asked = BTreeSet::new();
+        while asked.len() < QUESTIONS {
+            let judged = verdict(ask, self, candidate);
+            let shows = judged.shows.iter().filter_map(|no| self.without.as_ref()?.changed.get(no));
+            let mut next: Vec<(&Request, &[Diff])> = Vec::new();
+            for c in judged.unexpected.values().chain(shows) {
+                if let Some(question) = &c.question
+                    && asked.insert(report::kind(&c.target))
+                {
+                    next.push((question, &c.diffs));
+                }
+            }
+            if next.is_empty() {
+                return;
+            }
+            for (question, diffs) in next {
+                self.left(question, diffs).await;
             }
         }
     }
 
     /// The answers that speak against the patch, when it could be a matter of moments: they are few, nothing else speaks
-    /// against it, and the patched twin tells what an unpatched one does when it is asked now.
-    async fn doubt(&self, ask: &PatchAsk, candidate: &mut Twin) -> Res<Option<Doubt>> {
+    /// against it, and the patched twin tells what an unpatched one does when it is asked now. Those that differ only in
+    /// what unpatched twins are known to tell at another moment are taken back at once, and the rest are given.
+    async fn doubt(&self, ask: &PatchAsk, candidate: &mut Twin, pauses: &[Duration]) -> Res<Option<Doubt>> {
+        if !candidate.unsteady.is_empty() {
+            return Ok(None); // another moment would tell another thing once more
+        }
         let judged = verdict(ask, self, candidate);
         let doubtful: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
         let other_reasons =
@@ -273,12 +324,24 @@ impl Unpatched {
             return Ok(None);
         }
         let (up, names, sways) = (other.upstream(), other.theirs(), self.swayed());
-        let same = candidate.same_now(&up, &names, &questions, &self.window, &ask.accept, &sways).await?;
+        let same = candidate.same_now(pauses, &up, &names, &questions, &self.window, &ask.accept, &sways).await?;
         if same.len() < questions.len() {
             return Ok(None); // it still answers otherwise, and an unpatched machine does not
         }
-        let told = doubtful.iter().map(|no| (*no, candidate.changed.get(no).cloned())).collect();
-        Ok(Some(Doubt { told, until: doubtful.last().map_or(0, |no| no + 1) }))
+        let told: BTreeMap<u64, Option<Change>> =
+            doubtful.iter().map(|no| (*no, candidate.changed.get(no).cloned())).collect();
+        let known = |no: u64, c: &Change| self.beyond(ask, no, c, &sways).iter().all(|d| self.control.momentary(d));
+        let (known, rest): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            told.into_iter().partition(|(no, c)| c.as_ref().is_some_and(|c| known(*no, c)));
+        self.agree(ask, candidate, &known, &known.keys().copied().collect());
+        let until = rest.keys().last().map_or(0, |no| no + 1);
+        Ok((!rest.is_empty()).then_some(Doubt { told: rest, until }))
+    }
+
+    /// What of a change nobody expects, and is none of the application's ways.
+    fn beyond(&self, ask: &PatchAsk, no: u64, c: &Change, sways: &Sways) -> Vec<Diff> {
+        let expected = |d: &&Diff| ask.accept.iter().any(|r| r.covers(no, &c.target, &c.marks, d));
+        sways.left(&c.target, c.diffs.iter().filter(|d| !expected(d)).cloned().collect())
     }
 
     /// A newborn unpatched twin that will listen at those requests for what the patched one told.
@@ -289,14 +352,15 @@ impl Unpatched {
     }
 
     /// Takes back what it told as well.
-    fn agree(&self, ask: &PatchAsk, candidate: &mut Twin, doubt: &Doubt, heard: &BTreeSet<u64>) {
+    fn agree(&self, ask: &PatchAsk, candidate: &mut Twin, told: &BTreeMap<u64, Option<Change>>, heard: &BTreeSet<u64>) {
+        let sways = self.swayed();
         for no in heard {
             candidate.moments += 1;
             if let Some(c) = candidate.changed.get(no) {
-                candidate.cleared.learn(&c.target, c.diffs.iter().cloned());
+                self.control.learn_moments(&self.beyond(ask, *no, c, &sways));
             }
             match &self.without {
-                Some(_) => drop(candidate.explained.insert(*no, doubt.told.get(no).cloned().flatten())),
+                Some(_) => drop(candidate.explained.insert(*no, told.get(no).cloned().flatten())),
                 None => candidate.keep_expected(*no, &ask.accept),
             }
         }
@@ -359,14 +423,28 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     let sways = unpatched.swayed();
     // What the witness tells one way as well as another says nothing, whoever told it.
     let still = |all: &BTreeMap<u64, Change>| -> BTreeMap<u64, Change> {
-        let left = all.iter().map(|(no, c)| {
-            let diffs = c.diffs.iter().filter(|d| !sways.covers(&c.target, d)).cloned().collect();
-            (*no, Change { diffs, ..c.clone() })
-        });
+        let left =
+            all.iter().map(|(no, c)| (*no, Change { diffs: sways.left(&c.target, c.diffs.clone()), ..c.clone() }));
         left.filter(|(_, c)| !c.diffs.is_empty()).collect()
     };
-    let changed = still(&candidate.changed);
-    let Some(w) = &unpatched.without else { return judge(&changed, None, &ask.attack, &ask.accept) };
+    // What the patched twin tells now one way and then another stands against the patch, whatever else it told there.
+    let unsteady = |changed: &mut BTreeMap<u64, Change>, apart: &mut BTreeMap<u64, Vec<Diff>>| {
+        for (no, c) in &candidate.unsteady {
+            changed
+                .entry(*no)
+                .or_insert_with(|| Change { diffs: Vec::new(), ..c.clone() })
+                .diffs
+                .extend(c.diffs.clone());
+            if let Some(apart) = apart.get_mut(no) {
+                apart.extend(c.diffs.clone());
+            }
+        }
+    };
+    let mut changed = still(&candidate.changed);
+    let Some(w) = &unpatched.without else {
+        unsteady(&mut changed, &mut BTreeMap::new());
+        return judge(&changed, None, &ask.attack, &ask.accept);
+    };
     let mut clean = still(&w.changed);
     for (no, told) in &candidate.explained {
         match told {
@@ -381,11 +459,11 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
         } else if let Some(theirs) = clean.get(no).and_then(|w| w.response.as_ref())
             && let Some(mine) = &c.response
         {
-            let mut diffs = candidate.apart(theirs, &names, mine, &unpatched.window);
-            diffs.retain(|d| !sways.covers(&c.target, d));
-            apart.insert(*no, diffs);
+            let diffs = candidate.apart(c.page().as_deref(), theirs, &names, mine, &unpatched.window);
+            apart.insert(*no, sways.left(&c.target, diffs));
         }
     }
+    unsteady(&mut changed, &mut apart);
     let without = Without { changed: &clean, spared: &w.spared, apart };
     judge(&changed, Some(without), &ask.attack, &ask.accept)
 }
@@ -720,7 +798,7 @@ impl Flow {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         let started = Instant::now();
-        let mut slowly = false;
+        let (mut slowly, mut left_behind): (bool, Vec<String>) = (false, Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
             let birth = self.prepare(&ask, slowly, to).await?;
             let run = self.next_run();
@@ -748,8 +826,8 @@ impl Flow {
                 say(to, AGAIN_SLOWLY.to_string());
                 (slowly, ask.from) = (true, Start::Id(birth.point));
                 let twins = [&unpatched.control.id, &candidate.id];
-                join_all(twins.into_iter().chain(unpatched.without.as_ref().map(|w| &w.id)).map(|id| self.remove(id)))
-                    .await;
+                let gone = twins.into_iter().chain(unpatched.without.as_ref().map(|w| &w.id)).map(|id| self.remove(id));
+                left_behind.extend(join_all(gone).await.into_iter().flatten());
                 continue;
             }
             break (birth, unpatched, candidate, ran, run);
@@ -759,8 +837,7 @@ impl Flow {
         if !matches!(&ran, Ok(v) if v.swapped) {
             gone.push(&candidate.id);
         }
-        let left_behind: Vec<String> =
-            join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten().collect();
+        left_behind.extend(join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten());
         say(to, "the twins that are not needed are cleared away".to_string());
         let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
@@ -916,7 +993,9 @@ impl Flow {
 
     /// Carries the patch into a twin and runs it there: what it was, how it ended, and what it said.
     async fn put_in(&self, ask: &PatchAsk, twin: &Twin) -> Res<Value> {
-        self.carry_in(&ask.command, &ask.with, twin).await
+        let mut patch = self.carry_in(&ask.command, &ask.with, twin).await?;
+        patch["said"] = json!(last_chars(patch["said"].as_str().unwrap_or(""), SAID));
+        Ok(patch)
     }
 
     async fn carry_in(&self, command: &str, with: &[PathBuf], twin: &Twin) -> Res<Value> {
@@ -929,7 +1008,7 @@ impl Flow {
         let (code, said) = tokio::time::timeout(LONGEST, self.virt.exec(&twin.id, command, folder))
             .await
             .map_err(|_| "the patch did not end within 15 minutes; it cannot be asked anything while it runs")??;
-        Ok(json!({"command": command, "exit": code, "said": last_chars(&said, 800)}))
+        Ok(json!({"command": command, "exit": code, "said": said}))
     }
 
     async fn run(
@@ -1108,7 +1187,11 @@ impl Flow {
         if finally {
             unpatched.steady(candidate).await;
         }
-        let judged = verdict(ask, unpatched, candidate);
+        let mut judged = verdict(ask, unpatched, candidate);
+        if !judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
+            unpatched.doubt(ask, candidate, &AT_LAST[..2]).await?;
+            judged = verdict(ask, unpatched, candidate);
+        }
         match judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
             true => {}
             false if finally => {
@@ -1163,7 +1246,7 @@ impl Flow {
         candidate: &mut Twin,
         to: &Say,
     ) -> Res<bool> {
-        let Some(doubt) = unpatched.doubt(ask, candidate).await? else { return Ok(false) };
+        let Some(doubt) = unpatched.doubt(ask, candidate, &AT_LAST).await? else { return Ok(false) };
         let n = doubt.told.len();
         say(to, format!("the patched twin answers {n} requests otherwise no more: another unpatched one is heard"));
         let second = match self.full().await? {
@@ -1180,14 +1263,25 @@ impl Flow {
         lived?;
         let heard = second.heard();
         say(to, format!("it answered {} of them just as the patched one did", heard.len()));
-        unpatched.agree(ask, candidate, &doubt, &heard);
-        Ok(true)
+        unpatched.agree(ask, candidate, &doubt.told, &heard);
+        // What it told at one request may explain what the patched one told at another.
+        Ok(heard.is_empty() || unpatched.doubt(ask, candidate, &AT_LAST).await?.is_some())
     }
 
     /// Called only while the gate is held, so that every request there will be until it opens is in the journal. The
     /// twins get the last of them, and where the witness still tells something else than the machine told, both are
     /// asked the same now. Gives the number of the next request, or why nothing can be said.
     async fn last_look(
+        &self,
+        up: &Upstream,
+        unpatched: &mut Unpatched,
+        candidate: Option<&mut Twin>,
+    ) -> Res<Result<u64, String>> {
+        let looked = tokio::time::timeout(LAST_LOOK, self.look_at_last(up, unpatched, candidate)).await;
+        looked.unwrap_or_else(|_| Ok(Err(TOO_LONG.to_string())))
+    }
+
+    async fn look_at_last(
         &self,
         up: &Upstream,
         unpatched: &mut Unpatched,
@@ -1206,6 +1300,9 @@ impl Flow {
         let window = self.tail.lock().await.window.clone();
         let sways = unpatched.swayed();
         let agreed = unpatched.control.ask_both(up, &window, &sways).await?;
+        for (_, c) in &agreed {
+            unpatched.control.learn_moments(&sways.left(&c.target, c.diffs.clone()));
+        }
         let names = unpatched.control.theirs();
         if let Some(candidate) = candidate {
             candidate.forgive(&agreed, &names, &window);
@@ -1253,13 +1350,17 @@ impl Flow {
             }
         };
         *self.kept.lock().await = None;
-        let missed = old.missed.clone();
-        let (removed, left) = match missed.is_empty() {
+        let (missed, otherwise) = (old.missed.clone(), old.otherwise.clone());
+        let (removed, left) = match missed.is_empty() && otherwise.is_empty() {
             true => (Some(&current.name), self.remove(&current.id).await),
             false => {
                 let shut_in = self.virt.let_out(&current.id, shut(&self.virt.ways_out(&current.id).await?)).await;
-                let numbers = numbers(&missed);
-                say(to, format!("{} did not take {numbers}: {} holds them, and is kept", old.name, current.name));
+                for (all, how) in [(&missed, "did not take"), (&otherwise, "took, but answered otherwise,")] {
+                    if !all.is_empty() {
+                        say(to, format!("{} {how} {}", old.name, numbers(all)));
+                    }
+                }
+                say(to, format!("{} holds what visitors were told of them, and is kept, shut in", current.name));
                 (None, shut_in.err().map(|e| e.to_string()))
             }
         };
@@ -1269,6 +1370,7 @@ impl Flow {
             say(to, format!("{name} answered {n} requests otherwise than visitors were told since the swap"));
         }
         Ok(json!({"undone": true, "machine": old.name, "removed": removed, "left_behind": left, "missed": missed,
+                  "otherwise": otherwise,
                   "visitors_waited_ms": held.whole().as_secs_f64() * 1e3, "old": old.summary()}))
     }
 
