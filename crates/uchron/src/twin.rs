@@ -154,6 +154,9 @@ pub struct Twin {
     pub spared: BTreeMap<u64, Blow>,
     times: u64,
     asked_again: u64,
+    /// Where this patched twin told something that another unpatched one told too, given a moment: what that was, or none
+    /// for what the machine told.
+    pub explained: BTreeMap<u64, Option<Change>>,
     /// How many answers differed only for a moment, as an unpatched machine showed when it was asked again.
     pub moments: u64,
     hearing: Hearing,
@@ -209,6 +212,7 @@ impl Twin {
             spared: BTreeMap::new(),
             times: 0,
             asked_again: 0,
+            explained: BTreeMap::new(),
             moments: 0,
             hearing: Hearing::default(),
             side_by_side: 0,

@@ -20,6 +20,8 @@ use tokio::{
 };
 
 const LONGEST_HOLD_MS: u64 = 60_000;
+/// How many patches are tried side by side at most, each in a twin of its own.
+pub const ABREAST: usize = 3;
 
 pub fn listen(gate: Arc<Gate>, flow: Option<Arc<Flow>>, path: &Path) -> io::Result<()> {
     if path.exists() {
@@ -132,7 +134,7 @@ async fn attended<T>(lines: &mut Lines, wr: &mut OwnedWriteHalf, work: impl Asyn
 }
 
 /// An exam lasts for as long as its client stays. After the brief, each line is a `look` with a command or an `attempt`
-/// with a patch, both as JSON texts, and each gets an answer.
+/// with patches to try side by side, both as a JSON list of texts, and each gets an answer.
 async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
     let ask = patch_ask(rest)?;
     let turn = flow.turn_for(&ask)?;
@@ -154,13 +156,16 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
     send(wr, &brief).await?;
     while let Some(line) = lines.next_line().await? {
         let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
-        let text: String = serde_json::from_str(text).unwrap_or_default();
-        let answer = match word {
-            "look" => attended(lines, wr, async |_| exam.look(&text).await).await?,
-            "attempt" => attended(lines, wr, async |to| exam.attempt(&text, to).await)
-                .await?
-                .unwrap_or_else(|e| json!({"error": e.to_string()})),
-            _ => json!({"error": format!("an exam knows look and attempt, not {word:?}")}),
+        let texts: Vec<String> = serde_json::from_str(text).unwrap_or_default();
+        let answer = match (word, texts.as_slice()) {
+            ("look", [command]) => attended(lines, wr, async |_| exam.look(command).await).await?,
+            ("attempt", patches @ [_, ..]) if patches.len() <= ABREAST => {
+                match attended(lines, wr, async |to| exam.attempt(patches, to).await).await? {
+                    Ok(tried) => json!({"tried": tried}),
+                    Err(e) => json!({"error": e.to_string()}),
+                }
+            }
+            _ => json!({"error": format!("an exam knows look [\"COMMAND\"] and attempt [\"PATCH\", …], not {word:?}")}),
         };
         send(wr, &answer).await?;
     }

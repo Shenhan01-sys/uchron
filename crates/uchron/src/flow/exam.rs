@@ -4,10 +4,15 @@
 //!
 //! Everything it tells has been through [`Secrets`].
 
-use super::{BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, refused, say};
+use super::{BUSY, Birth, Flow, PatchAsk, Say, UNTRUSTED, Unpatched, broken, refused, say};
 use crate::{Res, judge::numbers, record::Record, report, secrets::Secrets, twin::Twin};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::OwnedMutexGuard;
 
 /// How long a look may take, and how much of what it says is told: the beginning and the end.
@@ -30,8 +35,6 @@ pub struct Exam {
     secrets: Secrets,
     /// The first run of the exam: every one since is its own, for nothing else can run.
     first: u64,
-    /// The files whoever opened the exam gives to every patch.
-    with: Vec<PathBuf>,
     _one: OwnedMutexGuard<()>,
 }
 
@@ -97,9 +100,9 @@ impl Flow {
             window: self.tail.lock().await.window.clone(),
         };
         let until = self.complete().await?;
-        let (secrets, with) = (Secrets::default(), ask.with.clone());
+        let secrets = Secrets::default();
         let mut exam =
-            Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first: run, with, _one: one };
+            Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first: run, _one: one };
         let brief = exam.begin(to).await?;
         Ok((exam, brief))
     }
@@ -169,37 +172,50 @@ impl Exam {
         json!({"exit": exit, "said": self.secrets.clean(&told(&said))})
     }
 
-    /// Runs a patch in a new twin and holds it against the unpatched ones. The report is kept like any other; what
-    /// this gives is what may be told to whoever wrote the patch.
-    pub async fn attempt(&mut self, script: &str, to: &Say) -> Res<Value> {
-        let flow = self.flow.clone();
-        let run = flow.next_run();
+    /// Runs each patch in a new twin of its own, all side by side, and holds them against the unpatched ones. The
+    /// reports are kept like any other; what this gives is what may be told to whoever wrote the patches.
+    pub async fn attempt(&mut self, scripts: &[String], to: &Say) -> Res<Vec<Value>> {
+        let (flow, exam) = (self.flow.clone(), &*self);
+        let runs: Vec<(u64, &String)> = scripts.iter().map(|script| (flow.next_run(), script)).collect();
+        let _points = flow.points.lock().await;
+        let tried = join_all(runs.iter().map(|(run, script)| exam.one(*run, script, to))).await;
+        let mut answers = tried.into_iter().collect::<Res<Vec<Value>>>()?;
+        for answer in &mut answers {
+            let report = answer["report"].take();
+            self.secrets.clean_all(answer);
+            answer["report"] = report;
+        }
+        Ok(answers)
+    }
+
+    async fn one(&self, run: u64, script: &str, to: &Say) -> Res<Value> {
+        let (flow, birth, ask) = (&self.flow, &self.birth, &self.ask);
         // Beside its report, so that the same file can be put in for good afterwards.
         std::fs::create_dir_all(&flow.reports)?;
         let file = flow.reports.join(format!("run-{run}.sh"));
         std::fs::write(&file, script)?;
-        self.ask.command = format!("sh run-{run}.sh");
-        self.ask.with = self.with.iter().cloned().chain([file.clone()]).collect();
-        let mut candidate = {
-            let _points = flow.points.lock().await;
-            flow.bear(&self.birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?
-        };
-        // What a second witness explains is true for this patch only.
-        let explained = self.unpatched.without.as_ref().map(|w| w.changed.clone());
+        let command = format!("sh run-{run}.sh");
+        let with: Vec<PathBuf> = ask.with.iter().cloned().chain([file.clone()]).collect();
+        let mut candidate = flow.bear(birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?;
+        let began = Instant::now();
         let ran = async {
             candidate.ready().await?;
-            let until = Some(self.until);
-            flow.examine(&self.ask, &self.birth, until, &mut self.unpatched, &mut candidate, to).await
+            let patch = flow.carry_in(&command, &with, &candidate).await?;
+            if patch["exit"] != 0 {
+                return broken(patch);
+            }
+            candidate.ready().await?;
+            candidate.catch_up(&flow.tail, self.until).await?;
+            flow.weigh(ask, birth, &self.unpatched, &mut candidate, patch, to).await
         }
         .await;
         flow.virt.remove(&candidate.id).await;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
-        let mut report = flow.write_up(&self.ask, &self.birth, &self.unpatched, &candidate, &ran, to);
+        let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
+        report["patch"]["command"] = json!(script);
+        report["seconds"] = json!(began.elapsed().as_secs_f64());
         flow.file(&mut report)?;
-        if let (Some(w), Some(changed)) = (&mut self.unpatched.without, explained) {
-            w.changed = changed;
-        }
         let of = |v: &Value| -> Vec<u64> { v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect() };
         let mut examples: Vec<Value> = Vec::new();
         let groups = report["candidate"]["groups"].as_array().cloned().unwrap_or_default();
@@ -216,14 +232,11 @@ impl Exam {
             e["still_shows_the_attack"] = json!(true);
             examples.push(e);
         }
-        let mut answer = json!({
-            "fine": report["fine"], "run": run, "point": self.birth.point, "against": report["against"], "why": report["why"],
+        Ok(json!({
+            "fine": report["fine"], "run": run, "point": birth.point, "against": report["against"], "why": report["why"],
             "patch": {"exit": report["patch"]["exit"], "said": report["patch"]["said"]}, "examples": examples,
-        });
-        self.secrets.clean_all(&mut answer);
-        answer["report"] = json!(report::text(&report));
-        answer["script"] = json!(file.display().to_string());
-        Ok(answer)
+            "script": file.display().to_string(), "report": report::text(&report),
+        }))
     }
 
     /// Clears every twin of the exam away. `broken_off` tells that one may just be being born.

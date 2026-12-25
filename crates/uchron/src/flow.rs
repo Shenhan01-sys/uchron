@@ -160,6 +160,11 @@ impl Unpatched {
         self.without.as_ref().map_or(self.control.next, |w| w.next.min(self.control.next))
     }
 
+    /// The first request none of them has seen.
+    fn last(&self) -> u64 {
+        self.without.as_ref().map_or(self.control.next, |w| w.next.max(self.control.next))
+    }
+
     /// What an unpatched twin makes anew for every answer, the others may as well.
     fn teach(&mut self, candidate: &mut Twin) {
         self.teach_each_other();
@@ -195,14 +200,26 @@ impl Birth {
 }
 
 fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
-    let without = unpatched.without.as_ref().map(|w| {
-        let both = w.changed.iter().filter_map(|(no, w)| Some((no, w.response.as_ref()?, candidate.changed.get(no)?)));
-        let names = w.theirs();
-        let apart = both
-            .filter_map(|(no, w, c)| Some((*no, candidate.apart(w, &names, c.response.as_ref()?, &unpatched.window))));
-        Without { changed: &w.changed, spared: &w.spared, apart: apart.collect() }
-    });
-    judge(&candidate.changed, without, &ask.attack, &ask.accept)
+    let Some(w) = &unpatched.without else { return judge(&candidate.changed, None, &ask.attack, &ask.accept) };
+    let mut clean = w.changed.clone();
+    for (no, told) in &candidate.explained {
+        match told {
+            Some(c) => drop(clean.insert(*no, c.clone())),
+            None => drop(clean.remove(no)),
+        }
+    }
+    let (mut apart, names) = (BTreeMap::new(), w.theirs());
+    for (no, c) in &candidate.changed {
+        if candidate.explained.contains_key(no) {
+            apart.insert(*no, Vec::new());
+        } else if let Some(theirs) = clean.get(no).and_then(|w| w.response.as_ref())
+            && let Some(mine) = &c.response
+        {
+            apart.insert(*no, candidate.apart(theirs, &names, mine, &unpatched.window));
+        }
+    }
+    let without = Without { changed: &clean, spared: &w.spared, apart };
+    judge(&candidate.changed, Some(without), &ask.attack, &ask.accept)
 }
 
 struct Verdict {
@@ -216,6 +233,12 @@ struct Verdict {
 
 fn refused(patch: Value, why: impl Into<String>) -> Res<Verdict> {
     Ok(Verdict { patch, clear: false, swapped: false, why: why.into(), held: None })
+}
+
+/// The verdict on a patch that could not even be put in.
+fn broken(patch: Value) -> Res<Verdict> {
+    let why = format!("the patch failed inside the candidate (exit {}), nothing swapped", patch["exit"]);
+    refused(patch, why)
 }
 
 fn ms(held: &Option<Held>) -> Value {
@@ -679,16 +702,20 @@ impl Flow {
 
     /// Carries the patch into a twin and runs it there: what it was, how it ended, and what it said.
     async fn put_in(&self, ask: &PatchAsk, twin: &Twin) -> Res<Value> {
-        for file in &ask.with {
+        self.carry_in(&ask.command, &ask.with, twin).await
+    }
+
+    async fn carry_in(&self, command: &str, with: &[PathBuf], twin: &Twin) -> Res<Value> {
+        for file in with {
             let name = file.file_name().and_then(|n| n.to_str()).ok_or("--with needs the name of a file")?;
             let bytes = tokio::fs::read(file).await.map_err(|e| format!("{}: {e}", file.display()))?;
             self.virt.put(&twin.id, PATCH_FOLDER, name, &bytes).await?;
         }
-        let folder = (!ask.with.is_empty()).then_some(PATCH_FOLDER);
-        let (code, said) = tokio::time::timeout(LONGEST, self.virt.exec(&twin.id, &ask.command, folder))
+        let folder = (!with.is_empty()).then_some(PATCH_FOLDER);
+        let (code, said) = tokio::time::timeout(LONGEST, self.virt.exec(&twin.id, command, folder))
             .await
             .map_err(|_| "the patch did not end within 15 minutes; it cannot be asked anything while it runs")??;
-        Ok(json!({"command": ask.command, "exit": code, "said": last_chars(&said, 800)}))
+        Ok(json!({"command": command, "exit": code, "said": last_chars(&said, 800)}))
     }
 
     async fn run(
@@ -701,7 +728,7 @@ impl Flow {
     ) -> Res<Verdict> {
         tokio::try_join!(unpatched.ready(), candidate.ready())?;
         say(to, format!("all twins answer; the patch runs in {}", candidate.name));
-        let v = self.examine(ask, birth, None, unpatched, candidate, to).await?;
+        let v = self.examine(ask, birth, unpatched, candidate, to).await?;
         if !v.clear || !ask.swap {
             return Ok(v);
         }
@@ -709,52 +736,62 @@ impl Flow {
     }
 
     /// Patches the candidate, replays into every twin, and holds the candidate's answers against the unpatched ones'.
-    /// `until` is the last request of an exam whose unpatched twins have seen it all and are known to be right.
     async fn examine(
         &self,
         ask: &PatchAsk,
         birth: &Birth,
-        until: Option<u64>,
         unpatched: &mut Unpatched,
         candidate: &mut Twin,
         to: &Say,
     ) -> Res<Verdict> {
         // The others need not wait for the patch.
-        let ahead = self.complete().await?.min(until.unwrap_or(u64::MAX));
+        let ahead = self.complete().await?;
         let (ahead, patch) = tokio::join!(unpatched.catch_up(&self.tail, ahead), self.put_in(ask, candidate));
         let patch = patch?;
         ahead?;
         if patch["exit"] != 0 {
-            let why = format!("the patch failed inside the candidate (exit {}), nothing swapped", patch["exit"]);
-            return refused(patch, why);
+            return broken(patch);
         }
         candidate.ready().await?;
         say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
         // A rehearsal has seen enough with what had come when the patch was in. Only a swap must overtake visitors.
-        let end = match until {
-            Some(until) => until,
-            None => self.complete().await?,
-        };
-        tokio::try_join!(unpatched.catch_up(&self.tail, end), candidate.catch_up(&self.tail, end))?;
+        let end = self.complete().await?;
+        self.all_to(end, unpatched, Some(candidate)).await?;
         if ask.swap {
             self.overtake(unpatched, Some(candidate)).await?;
         }
         unpatched.teach(candidate);
+        let (doubt, held) = self.trust(&birth.up, unpatched, Some(candidate)).await?;
+        if let Some(why) = doubt {
+            return Ok(Verdict { patch, clear: false, swapped: false, why, held });
+        }
+        let end = unpatched.last().max(candidate.next);
+        self.all_to(end, unpatched, Some(candidate)).await?;
+        let weighed = self.weigh(ask, birth, unpatched, candidate, patch, to).await?;
+        Ok(Verdict { held, ..weighed })
+    }
+
+    /// The verdict on a candidate that has seen the same requests as the unpatched twins, which are known to be right.
+    async fn weigh(
+        &self,
+        ask: &PatchAsk,
+        birth: &Birth,
+        unpatched: &Unpatched,
+        candidate: &mut Twin,
+        patch: Value,
+        to: &Say,
+    ) -> Res<Verdict> {
+        candidate.learn_from(&unpatched.control);
         let without = match &unpatched.without {
-            Some(w) => format!(", and {} without the {} of the attack", w.changed.len(), w.spared.len()),
+            Some(w) => format!(", and without the attack {} are other", w.changed.len()),
             None => String::new(),
         };
-        let (changed_c, changed_k) = (unpatched.control.changed.len(), candidate.changed.len());
-        let counts = format!("control changed {changed_c}, candidate {changed_k}{without}");
-        say(to, format!("caught up: {} requests replayed, {counts}", candidate.replayed));
+        let (n, name, changed) = (candidate.replayed, &candidate.name, candidate.changed.len());
+        say(to, format!("{n} requests replayed: {changed} answers of {name} are other than the machine's{without}"));
         if unseen(candidate, &ask.accept) {
             let why = "no request came since the point, so nothing shows what the patch changes: nothing swapped. Give \
                        --from an earlier point, or accept all";
             return refused(patch, why);
-        }
-        let (doubt, held) = self.trust(&birth.up, unpatched, Some(candidate)).await?;
-        if let Some(why) = doubt {
-            return Ok(Verdict { patch, clear: false, swapped: false, why, held });
         }
         self.hear_another(ask, birth, unpatched, candidate, to).await?;
         let judged = verdict(ask, unpatched, candidate);
@@ -763,7 +800,7 @@ impl Flow {
             true => "nothing speaks against the patch; not asked to swap it in".to_string(),
             false => format!("{}: nothing swapped", judged.against.join("; ")),
         };
-        Ok(Verdict { patch, clear, swapped: false, why, held })
+        Ok(Verdict { patch, clear, swapped: false, why, held: None })
     }
 
     /// Why the replay cannot be trusted, if it cannot. A few answers in which the witness differs are looked into while
@@ -879,7 +916,7 @@ impl Flow {
         &self,
         ask: &PatchAsk,
         birth: &Birth,
-        unpatched: &mut Unpatched,
+        unpatched: &Unpatched,
         candidate: &mut Twin,
         to: &Say,
     ) -> Res<()> {
@@ -887,15 +924,13 @@ impl Flow {
         let doubtful: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
         let other_reasons =
             judged.against.len() > usize::from(!judged.unexpected.is_empty()) + usize::from(!judged.shows.is_empty());
-        let other = unpatched.without.as_mut().unwrap_or(&mut unpatched.control);
+        let other = unpatched.without.as_ref().unwrap_or(&unpatched.control);
         let question = |no: &u64| Some((*no, candidate.question(*no).or_else(|| other.question(*no))?));
         let Some(questions) = doubtful.iter().map(question).collect::<Option<Vec<_>>>() else { return Ok(()) };
         if questions.is_empty() || questions.len() > QUESTIONS || other_reasons {
             return Ok(());
         }
-        let until = other.next.max(candidate.next);
-        tokio::try_join!(other.catch_up(&self.tail, until), candidate.catch_up(&self.tail, until))?;
-        let window = self.tail.lock().await.window.clone();
+        let window = unpatched.window.clone();
         let same = candidate.same_now(&other.upstream(), &other.theirs(), &questions, &window, &ask.accept).await?;
         if same.len() < questions.len() {
             return Ok(()); // it still answers otherwise, and an unpatched machine does not
@@ -927,11 +962,8 @@ impl Flow {
         say(to, format!("it answered {} of them just as the patched one did", heard.len()));
         for no in &heard {
             candidate.moments += 1;
-            match &mut unpatched.without {
-                Some(w) => match told.get(no).cloned().flatten() {
-                    Some(c) => drop(w.changed.insert(*no, c)),
-                    None => drop(w.changed.remove(no)),
-                },
+            match &unpatched.without {
+                Some(_) => drop(candidate.explained.insert(*no, told.get(no).cloned().flatten())),
                 None => candidate.keep_expected(*no, &ask.accept),
             }
         }

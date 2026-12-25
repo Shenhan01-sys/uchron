@@ -5,7 +5,10 @@
 //! or with a patch to put to the test. It has no hold on anything: its words run only inside twins that cannot reach
 //! anybody, for as long as it works nothing can be swapped, and in the end there is a file and a command for a person.
 
-use crate::{Res, control::Line};
+use crate::{
+    Res,
+    control::{ABREAST, Line},
+};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -47,7 +50,7 @@ struct Step {
 #[derive(Debug, PartialEq)]
 enum Wish {
     Looks(Vec<String>),
-    Patch(String),
+    Patches(Vec<String>),
     Nothing,
 }
 
@@ -74,12 +77,10 @@ fn blocks(answer: &str, name: &str) -> Vec<String> {
 }
 
 fn wish(answer: &str) -> Wish {
-    if let Some(patch) = blocks(answer, "patch").pop() {
-        return Wish::Patch(patch);
-    }
-    match blocks(answer, "look") {
-        looks if looks.is_empty() => Wish::Nothing,
-        looks => Wish::Looks(looks.into_iter().take(AT_ONCE).collect()),
+    match (blocks(answer, "patch"), blocks(answer, "look")) {
+        (patches, _) if !patches.is_empty() => Wish::Patches(patches.into_iter().take(ABREAST).collect()),
+        (_, looks) if !looks.is_empty() => Wish::Looks(looks.into_iter().take(AT_ONCE).collect()),
+        _ => Wish::Nothing,
     }
 }
 
@@ -126,7 +127,8 @@ a shell script, run by sh as root
 It runs on a fresh copy. uchron then replays every request since into it, the attack included, and compares each
 answer with a history in which the attack never came. The patch passes when the attack no longer works, nothing it
 did still shows, and every honest visitor is told what they were told. The copy goes on running after the script: make
-whatever has read a file you changed read it again, and end the script with an error when a step fails.
+whatever has read a file you changed read it again, and end the script with an error when a step fails. When you see
+more than one way, hand in up to {ABREAST} such blocks: they are tried side by side.
 
 «secret 3» stands for a value you are not told; the same number is the same value everywhere. Never write one into a
 patch: let the server read the value where it keeps it.
@@ -269,7 +271,7 @@ pub async fn mend(line: &mut Line, plan: &Plan) -> Res<Value> {
                 for command in commands.into_iter().take(looks) {
                     looks -= 1;
                     eprintln!("uchron: the agent looks: {}", first_line(&command));
-                    let r = line.ask(&format!("look {}", json!(command)), heard).await?;
+                    let r = line.ask(&format!("look {}", json!([command])), heard).await?;
                     let mut came = evidence(&mark, r["said"].as_str().unwrap_or(""));
                     if r["exit"] != 0 {
                         came.push_str(&format!("It ended with {}.\n", r["exit"]));
@@ -278,15 +280,22 @@ pub async fn mend(line: &mut Line, plan: &Plan) -> Res<Value> {
                 }
                 None
             }
-            Wish::Patch(script) => {
-                tries -= 1;
-                eprintln!("uchron: the agent tries a patch, {tries} more after this");
-                let r = line.ask(&format!("attempt {}", json!(script)), heard).await?;
-                if r["fine"] == true {
-                    return Ok(r);
+            Wish::Patches(mut scripts) => {
+                scripts.truncate(tries);
+                tries -= scripts.len();
+                eprintln!("uchron: the agent tries {}, and {tries} more after this", scripts.len());
+                let r = line.ask(&format!("attempt {}", json!(scripts)), heard).await?;
+                if let Some(e) = r["error"].as_str() {
+                    return Err(e.into());
                 }
-                let came = verdict(&r, &mark);
-                steps.push(Step { asked: format!("You tried:\n```patch\n{script}```\n"), came, look: false });
+                let tried = r["tried"].as_array().cloned().unwrap_or_default();
+                if let Some(passed) = tried.iter().find(|r| r["fine"] == true) {
+                    return Ok(passed.clone());
+                }
+                for (script, r) in scripts.iter().zip(&tried) {
+                    let asked = format!("You tried:\n```patch\n{script}```\n");
+                    steps.push(Step { asked, came: verdict(r, &mark), look: false });
+                }
                 None
             }
             Wish::Looks(_) => Some("You may not look any more: write a patch.\n"),
@@ -323,7 +332,9 @@ mod tests {
         let look = "I look first.\n```look\ngrep -r rename /var/www\n```\nand\n```look\ncat x\n```\n";
         assert_eq!(wish(look), Wish::Looks(vec!["grep -r rename /var/www\n".into(), "cat x\n".into()]));
         let both = format!("{look}```sh\necho not this\n```\n```patch\nset -e\nrm x\n```\n");
-        assert_eq!(wish(&both), Wish::Patch("set -e\nrm x\n".into()));
+        assert_eq!(wish(&both), Wish::Patches(vec!["set -e\nrm x\n".into()]));
+        let four = (1..=4).map(|n| format!("```patch\necho {n}\n```\n")).collect::<String>();
+        assert_eq!(wish(&four), Wish::Patches(["echo 1\n", "echo 2\n", "echo 3\n"].map(String::from).to_vec()));
         for nothing in ["", "Run uchron patch --swap.", "```sh\nrm x\n```", "```patch\n```", "```patch\nrm x"] {
             assert_eq!(wish(nothing), Wish::Nothing, "{nothing:?}");
         }
