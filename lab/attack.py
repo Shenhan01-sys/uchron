@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from box import SHOP, clear, log, loose_disks, machines, promises, tasks
+from box import SHOP, address, cannot_reach, clear, log, loose_disks, machines, promises, tasks, twin_networks
 from round import CLOSE_HOLE, DATA, FILE, HOLE, PORT, UCHRON, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
 
@@ -40,7 +40,7 @@ def rename(new):
 
 
 def play(seed):
-    shop, _ = begin()
+    shop, ip = begin()
     disks, seen, stop, tried = loose_disks(), {}, threading.Event(), {}
     ours = lambda: [m for m in machines() if m["name"].startswith(tuple(f"{SHOP}-{role}-" for role in ROLES))]
     gate = open_gate()
@@ -57,7 +57,8 @@ def play(seed):
         nothing = uchron("patch", "--json", "--from", point, "--attack", "path:/nobody/asked/this", "--", "true")
         born_for_nothing = ours()
         threading.Thread(target=watch_nets, args=(seen, stop, ROLES), daemon=True).start()
-        for name, patch in PATCHES.items():
+        # The empty patch looks around on the way: the shop that answers visitors must be out of its reach.
+        for name, patch in (PATCHES | {"empty": cannot_reach(ip)}).items():
             swap = ["--swap"] if name == "right" else []
             tried[name] = uchron("patch", "--json", "--from", point, "--attack", str(found[-1].get("no")), *swap, "--", patch)
             if name == "breaks the pages":
@@ -67,12 +68,14 @@ def play(seed):
         go_home()
         right = tried["right"]
         new = next((m["id"] for m in machines() if m["name"] == (right.get("candidate") or {}).get("machine")), None)
+        # And a twin that is born later must not reach the machine that was one itself, and answers now.
+        later = uchron("patch", "--json", "--", cannot_reach(address(new or shop)))
         titles = [title(m) for m in (shop, new) if m]
         after = promises(ledger.promised, new or shop)
         again = rename("an intruder came back")
         asked, answered = journal()
         left = [m["name"] for m in ours()]
-        disks_left = loose_disks() - disks
+        disks_left, nets_left = loose_disks() - disks, twin_networks()
     finally:
         close_gate(gate)
         clear()
@@ -94,7 +97,8 @@ def play(seed):
         "J4 every promise is kept, once": whole(after),
         "the control twin answered exactly like the shop, four times": all(r["control"]["changed"] == 0 and r["control"]["replayed"] > 0 for r in tried.values()),
         "J5 no twin had a way out": len(seen) == 12 and all(out and not any(out) for _, out in seen.values()),
-        "J5 only the machine that answers is left": len(left) == 1 and len(disks_left) == 1,
+        "J5 no twin reached the machine that answers": [(r.get("patch") or {}).get("exit") for r in (tried["empty"], later)] == [0, 0],
+        "J5 only the machine that answers is left": len(left) == 1 and len(disks_left) == 1 and len(nets_left) == 1,
         "J6 an attack nobody made is an error, and nothing is born for it": nothing["exit"] == 1 and "no request" in nothing.get("error", "") and not born_for_nothing,
     }, {"kind": "attack", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after,
         "why": {name: r.get("why") or r.get("error") for name, r in tried.items()}, "seconds": [r.get("seconds") for r in tried.values()],

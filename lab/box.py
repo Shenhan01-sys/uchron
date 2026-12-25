@@ -68,6 +68,17 @@ def network(name):
     return found[0] if found else vx("network", "create", "--name", name)["id"]
 
 
+def twin_networks():
+    """The networks uchron made, one for each twin: a twin that is cleared away must take its own with it."""
+    return [n for n in vx("network", "list").get("networks", []) if n["name"].startswith(f"{TWINS_NET}-")]
+
+
+def cannot_reach(ip, port=80):
+    """A command that fails when it reaches that address, and also when it does not even reach its own server."""
+    knock = "timeout 3 bash -c 'exec 3<>/dev/tcp/{}/{}'".format
+    return f"{knock('127.0.0.1', port)} && ! {knock(ip, port)}"
+
+
 def wait_port(ip, port, seconds=60):
     until = time.time() + seconds
     while time.time() < until:
@@ -80,7 +91,7 @@ def wait_port(ip, port, seconds=60):
 
 
 def clear(prefix="lab-"):
-    """Clears away the machines, points and disks this lab made, by their names."""
+    """Clears away the machines, points, disks and networks this lab made, by their names."""
     for m in [m for m in machines() if m["name"].startswith(prefix)]:
         subprocess.run(["vx", "machine", "stop", m["id"], "--force", "--wait"], capture_output=True)
         subprocess.run(["vx", "machine", "remove", m["id"], "--disks", "all"], capture_output=True)
@@ -88,6 +99,8 @@ def clear(prefix="lab-"):
         subprocess.run(["vx", "point", "remove", p["id"]], capture_output=True)
     for d in [d for d in vx("disk", "list").get("disks", []) if (d.get("name") or "").startswith(prefix)]:
         subprocess.run(["vx", "disk", "remove", d["id"]], capture_output=True)
+    for n in [n for n in twin_networks() if n["name"].startswith(f"{TWINS_NET}-{prefix}")]:
+        subprocess.run(["vx", "network", "remove", n["id"]], capture_output=True)
 
 
 def new_machine(parts, setup, *ports):

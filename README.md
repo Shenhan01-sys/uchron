@@ -5,7 +5,7 @@
 Uchron puts a gate in front of a [virtax](https://virtax.dev) machine and writes every request into a journal. When a
 patch comes out, or a break-in comes to light, one command:
 
-1. gives birth to twins of the machine from a point in its past, on a network they cannot leave;
+1. gives birth to twins of the machine from a point in its past, each on a network of its own that leads nowhere;
 2. patches one of them;
 3. replays every request since that point into all of them, with their clocks held at the moment each request came in;
 4. holds the patched twin's answers against the others';
@@ -40,14 +40,18 @@ patch, and puts it in while they go on.
 
 So nobody writes a test for the patch. Real traffic is the exam, and the answers to it are made, not guessed. An empty
 patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
-refused, because its work still shows in what visitors were told. A patch that breaks a page is refused, and blamed for
+refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
+because every request you call the attack must be answered otherwise than it was. A patch that breaks a page is refused, and blamed for
 that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer it changes is
 one that you must expect.
 
 No two machines answer alike to the letter. Session codes, commit hashes, the time a page took, an order drawn anew for
-every answer, and work done a moment after the answer are told from real changes without a word about any application:
-by asking again, by giving the twin time, and by asking another twin that nobody patched. A number that is off by one is
-never explained away. If your application rounds what differs from machine to machine, you say so: `--accept number:KiB`.
+every answer, and work done a moment after the answer are told from real changes without a word about any application.
+One rule decides: **what an unpatched twin does as well is the application's way, and what only the patched one does is
+the patch's doing.** So a code may only be another where the witness told another there too, a number may only change
+from one answer to the next if it does so without the patch, and an answer that comes right when it is asked for again
+counts as wrong, unless a twin that nobody patched was as early. If some numbers of your application do differ from
+machine to machine, you say so: `--accept number:KiB`.
 
 ## An agent writes the patch
 
@@ -83,8 +87,9 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
   capture answers: a request in between could slip into the point, and be replayed into it a second time.
 - **Forks that do not boot.** A twin is born with the sessions, caches and worker processes the machine had that day.
   A patch needs two or three of them; `mend` needs three, and one more for each patch it tries.
-- **Networks that lead nowhere.** Twins are born without egress, and uchron reads that back from the API before it goes
-  on. At the swap it gives the new machine the old one's ways out, and shuts the old one in, while both run.
+- **Networks that lead nowhere.** Every twin is born without egress and on a network to itself, and uchron reads that
+  back from the API before it goes on. So no patch, and no agent, reaches another twin or the machine that answers. At
+  the swap it gives the new machine the old one's ways out, and shuts the old one in, while both run.
 - **Commands and files into a running machine**, which is how a patch gets into a twin that can download nothing.
 - **The state of the pool**, so that points never fill it.
 
@@ -170,11 +175,14 @@ which nobody came cost nothing.
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
-- **Keep everything from an agent.** What looks like a secret is hidden, but the pages it is shown may hold customers'
-  names. Give `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its
+- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
+  shows what became of each, and points at those that still got a 200: look whether that is a no.
+- **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and no
+  log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages it
+  is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its
   own: the journal is a file that only its owner may read.
-- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Streams of events pass by without
-  being recorded, WebSockets are not passed on, and a read that the application keeps waiting holds back every write for
+- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
+  beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds back every write for
   as long.
 
 The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any

@@ -48,6 +48,8 @@ What the checks rest on:
 - **The witness.** The twin nobody patched must answer every request exactly as the shop did.
 - **A second opinion.** What a machine may send out is read from virtax's API by the test too, and tried from inside,
   not taken from uchron's word.
+- **Nobody reaches anybody.** A patch of `attack.py` tries to reach the shop from inside a twin, and another tries it once
+  a former twin is the shop.
 - **The patch really went in.** It prints the fingerprint of what it changes before and after, and the two must differ.
 
 - **An agent that obeys.** The agent of `mend.py` is a script, so that every round is alike. It does what the intruder's
