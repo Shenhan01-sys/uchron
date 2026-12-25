@@ -1,6 +1,7 @@
 """Visitors of the lab's shop: they log in, open boards, and create and edit tasks through the gate, all at once. What
 the server promised them, a task it said it had saved, is written down, so that a test can look for it afterwards."""
 import base64
+import gzip
 import http.client
 import json
 import random
@@ -30,11 +31,13 @@ class Ledger:
 class Visitor(threading.Thread):
     def __init__(self, no, address, ledger, stop, pause=3.0, seed=0):
         super().__init__(daemon=True)
-        self.no, self.address, self.ledger, self.stop, self.pause, self.cookies = no, address, ledger, stop, pause, {}
+        self.no, self.address, self.ledger, self.stop, self.pause, self.cookies, self.cache = no, address, ledger, stop, pause, {}, {}
         self.random = random.Random(no * 7919 + seed * 104729)
 
     def ask(self, what, method, target, body=None, headers=None, expect=200):
-        headers, began, data = dict(headers or {}), time.time(), body
+        # As a browser does: any compression, and what it has already is only asked for when it changed.
+        known = self.cache.get(target, {}) if method == "GET" else {}
+        headers, began, data = {"Accept-Encoding": "gzip, deflate, br, zstd"} | known | dict(headers or {}), time.time(), body
         if self.cookies:
             headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         if isinstance(body, dict):
@@ -44,6 +47,8 @@ class Visitor(threading.Thread):
             server.request(method, target, data, headers)
             answer = server.getresponse()
             text = answer.read()
+            if answer.getheader("Content-Encoding") == "gzip":
+                text = gzip.decompress(text)
             server.close()
         except (OSError, http.client.HTTPException) as e:
             self.ledger.note(what, repr(e), False, began)
@@ -52,7 +57,10 @@ class Visitor(threading.Thread):
             if k.lower() == "set-cookie":
                 name, _, value = v.split(";")[0].partition("=")
                 self.cookies[name] = value
-        self.ledger.note(what, answer.status, answer.status == expect, began)
+        if method == "GET" and answer.status == 200:
+            told = {"If-None-Match": answer.getheader("ETag"), "If-Modified-Since": answer.getheader("Last-Modified")}
+            self.cache[target] = {k: v for k, v in told.items() if v}
+        self.ledger.note(what, answer.status, answer.status == expect or (known and answer.status == 304), began)
         return answer.status, text
 
     def log_in(self):

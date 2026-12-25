@@ -4,7 +4,11 @@
 //! connection are set by the gate itself (RFC 9110 section 7.6.1), and a body always goes on with a Content-Length,
 //! so the journal holds each message exactly as the other side got it.
 
-use std::io;
+use flate2::read::MultiGzDecoder;
+use std::{
+    borrow::Cow,
+    io::{self, Read},
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Headers about one connection rather than the message: a proxy sets these itself.
@@ -21,6 +25,8 @@ const HOP_BY_HOP: [&str; 9] = [
 ];
 const MAX_HEAD: usize = 64 * 1024;
 const READ: usize = 64 * 1024;
+/// How large a body may be out of its compression to be compared.
+const LARGEST: usize = 256 << 20;
 
 pub type Headers = Vec<(String, Vec<u8>)>;
 
@@ -114,6 +120,28 @@ impl Request {
         if self.version == 0 { said.iter().any(|t| t == "keep-alive") } else { !said.iter().any(|t| t == "close") }
     }
 
+    /// Every browser asks for answers in whichever compression it knows. Two compressed answers cannot be compared word
+    /// by word, so the server is asked for the one compression uchron reads, by visitors that know it, or for none.
+    pub fn readable(&mut self) {
+        let knows = |v: &[u8]| {
+            tokens(v).any(|t| {
+                let (name, weight) = t.split_once(';').unwrap_or((&t, ""));
+                matches!(name.trim(), "gzip" | "x-gzip" | "*") && !matches!(weight.trim(), "q=0" | "q=0.0" | "q=0.00")
+            })
+        };
+        let gzip = named(&self.headers, "accept-encoding").any(knows);
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
+        if gzip {
+            self.headers.push(("Accept-Encoding".into(), b"gzip".to_vec()));
+        }
+    }
+
+    /// Whether this asks for a stream of events, which lasts for as long as somebody looks at the page.
+    pub fn streams(&self) -> bool {
+        self.method == "GET"
+            && named(&self.headers, "accept").flat_map(tokens).any(|t| t.starts_with("text/event-stream"))
+    }
+
     /// The headers the server behind the gate gets, as the journal keeps them: all but those of the connection.
     pub fn forwarded_headers(&self) -> Vec<&(String, Vec<u8>)> {
         let listed = listed_in_connection(&self.headers);
@@ -159,6 +187,17 @@ impl Response {
             reason: reason.into(),
             headers: vec![("Content-Type".into(), b"text/plain; charset=utf-8".to_vec())],
             body: format!("uchron: {why}\n").into_bytes(),
+        }
+    }
+
+    /// The body as somebody reads it: out of its compression, when it is in the one uchron reads.
+    pub fn plain(&self) -> Cow<'_, [u8]> {
+        let mut out = Vec::new();
+        let gzip = named(&self.headers, "content-encoding").flat_map(tokens).eq(["gzip".to_string()]);
+        let room = LARGEST as u64 + 1;
+        match gzip && MultiGzDecoder::new(self.body.as_slice()).take(room).read_to_end(&mut out).is_ok() {
+            true if out.len() <= LARGEST => Cow::Owned(out),
+            _ => Cow::Borrowed(&self.body),
         }
     }
 
@@ -419,6 +458,22 @@ mod tests {
             req.encode(),
             b"POST /a?b=1 HTTP/1.1\r\nHost: x\r\nX-MiXed: 1\r\nx-mixed: 2\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
         );
+    }
+
+    #[test]
+    fn a_server_is_asked_only_for_a_compression_uchron_reads() {
+        let asked = |accept: Option<&str>| {
+            let headers = accept.map(|a| ("accept-encoding".to_string(), a.as_bytes().to_vec())).into_iter().collect();
+            let mut req =
+                Request { method: "GET".into(), target: "/".into(), version: 1, headers, body: vec![], framed: false };
+            req.readable();
+            req.headers.first().map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+        };
+        assert_eq!(asked(Some("gzip, deflate, br, zstd")).as_deref(), Some("gzip"));
+        assert_eq!(asked(Some("br;q=1.0, *;q=0.5")).as_deref(), Some("gzip"));
+        for none in [None, Some("br"), Some("identity"), Some("br, gzip;q=0")] {
+            assert_eq!(asked(none), None, "{none:?}");
+        }
     }
 
     #[tokio::test]

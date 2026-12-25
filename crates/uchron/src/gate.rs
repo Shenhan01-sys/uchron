@@ -21,8 +21,8 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::{TcpListener, TcpStream},
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, watch},
     time::timeout,
 };
 
@@ -77,6 +77,8 @@ pub struct Gate {
     max_body: usize,
     in_flight: AtomicU64,
     holds: AtomicU64,
+    /// Tells the streams that another machine answers now.
+    moved: watch::Sender<()>,
     started: Instant,
 }
 
@@ -122,6 +124,7 @@ impl Gate {
             max_body,
             in_flight: AtomicU64::new(0),
             holds: AtomicU64::new(0),
+            moved: watch::Sender::new(()),
             started: Instant::now(),
         }
     }
@@ -158,13 +161,19 @@ impl Gate {
                 wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             }
             let req = match rd.request_body(head, self.max_body).await {
-                Ok(req) => req,
+                Ok(mut req) => {
+                    req.readable();
+                    req
+                }
                 Err(e) => {
                     let refused = Response::own(400, "Bad Request", &e.to_string());
                     wr.write_all(&refused.encode(false, true)).await?;
                     break;
                 }
             };
+            if req.streams() {
+                return self.stream(&req, &mut wr).await;
+            }
             let close = !req.keep_alive();
             let res = self.pass(&req).await;
             wr.write_all(&res.encode(req.is_head(), close)).await?;
@@ -174,6 +183,25 @@ impl Gate {
         }
         let _ = wr.shutdown().await;
         Ok(())
+    }
+
+    /// A stream of events goes past the order and the journal: kept inside, it would hold back every write for as long
+    /// as somebody looks at the page. It ends when another machine takes over, and browsers then ask for a new one.
+    async fn stream(&self, req: &Request, wr: &mut OwnedWriteHalf) -> io::Result<()> {
+        let mut moved = self.moved.subscribe();
+        let up = self.upstream();
+        let mut sock = match connect(up.addr).await {
+            Ok(sock) => sock,
+            Err(e) => {
+                let why = format!("{} did not answer: {e}", up.name);
+                return wr.write_all(&Response::own(502, "Bad Gateway", &why).encode(false, true)).await;
+            }
+        };
+        sock.write_all(&up.translate(req).as_ref().unwrap_or(req).encode()).await?;
+        tokio::select! {
+            copied = tokio::io::copy(&mut sock, wr) => copied.map(drop),
+            _ = moved.changed() => Ok(()),
+        }
     }
 
     /// One request: its turn, its number, the server's clock before and after, and both halves in the journal. The
@@ -259,7 +287,9 @@ impl Gate {
     pub fn set_upstream(&self, up: Arc<Upstream>) -> Arc<Upstream> {
         let next = self.next.load(SeqCst);
         self.journal.swap(next, &up.name, &up.is(), &up.tokens.lock().unwrap_or_else(|e| e.into_inner()));
-        std::mem::replace(&mut *self.upstream.write().unwrap_or_else(|e| e.into_inner()), up)
+        let old = std::mem::replace(&mut *self.upstream.write().unwrap_or_else(|e| e.into_inner()), up);
+        self.moved.send_replace(());
+        old
     }
 
     pub fn journal(&self) -> &Journal {
@@ -419,6 +449,42 @@ mod tests {
         assert!(others.unwrap().starts_with("HTTP/1.1 200"), "nobody waits behind it any more");
         drop(long);
         assert!(gate.hold_if_quiet(Duration::from_secs(2), || async {}).await.is_some());
+    }
+
+    /// A server that sends an event, then nothing more for as long as it is listened to.
+    async fn event_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0; 2048]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n").await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_of_events_holds_nobody_back_and_ends_with_a_swap() {
+        let (gate, addr, _) = gate("stream", event_server().await).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /events HTTP/1.1\r\nHost: t\r\nAccept: text/event-stream\r\n\r\n").await.unwrap();
+        let mut told = [0; 2048];
+        let mut seen = String::new();
+        while !seen.ends_with("data: 1\n\n") {
+            let n = timeout(Duration::from_secs(2), s.read(&mut told)).await.unwrap().unwrap();
+            seen.push_str(std::str::from_utf8(&told[..n]).unwrap());
+        }
+        let server = counting_server(Arc::new(AtomicI64::new(0)), Arc::new(Mutex::new(Vec::new()))).await;
+        let other = Upstream::new("other".into(), String::new(), server, Clock::new(still_clock().await, 2));
+        let held = timeout(Duration::from_secs(2), gate.hold(|| async { gate.set_upstream(Arc::new(other)) })).await;
+        assert!(held.is_ok(), "the gate closes although somebody listens");
+        assert_eq!(timeout(Duration::from_secs(2), s.read(&mut told)).await.unwrap().unwrap(), 0, "the stream ends");
+        assert_eq!(gate.requests(), 0, "a stream is not in the journal");
+        assert!(visit(addr, true, 1).await.starts_with("HTTP/1.1 200 OK"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -288,7 +288,7 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
         return out;
     }
     out.add(bytes(&compared_headers(orig), &compared_headers(twin), window));
-    out.add(bytes(&orig.body, &twin.body, window));
+    out.add(bytes(&orig.plain(), &twin.plain(), window));
     out
 }
 
@@ -317,6 +317,20 @@ mod tests {
         let out = bytes(orig, twin, &w);
         assert_eq!(out.tokens, vec![(b"a1b2c3d4e5f6g7h8".to_vec(), b"z9y8x7w6v5u4t3s2".to_vec())]);
         assert_eq!((out.times, out.diffs.len()), (1, 0));
+    }
+
+    #[test]
+    fn compressed_answers_are_compared_as_somebody_reads_them() {
+        let pack = |page: &str| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut gz, page.as_bytes()).unwrap();
+            let headers = vec![("Content-Encoding".into(), b"gzip".to_vec())];
+            Response { status: 200, reason: "OK".into(), headers, body: gz.finish().unwrap() }
+        };
+        let page = |code: &str, tasks: u8| pack(&format!("<input value=\"{code}\"> {tasks} tasks"));
+        let out = answers(&page("a1b2c3d4e5f6g7h8", 3), &page("z9y8x7w6v5u4t3s2", 4), &Window::default());
+        assert_eq!((out.tokens.len(), out.diffs.len()), (1, 1));
+        assert_eq!((out.diffs[0].was.as_str(), out.diffs[0].now.as_str()), ("3", "4"));
     }
 
     #[test]

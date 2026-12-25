@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
+flate2 = "1"
 httparse = "1"
 jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 parse_datetime = "0.18"
