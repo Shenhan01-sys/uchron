@@ -611,8 +611,10 @@ async fn history(seed: u64) -> Outcome {
     let alike = dice.roll(2) == 0;
     let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
     let (journal, _) = Journal::open(&dir, "shop", &up().is(), &addr.to_string()).unwrap();
-    let gate = Arc::new(Gate::new(up(), journal, 0, 1 << 20));
-    let known = visited(&gate, &acts, &mut Dice::of(seed ^ 0xf6)).await;
+    // In some of these shops a write waits until nobody reads any more.
+    let mut at_the_gate = Dice::of(seed ^ 0xf6);
+    let gate = Arc::new(Gate::new(up(), journal, 0, 1 << 20).beside(at_the_gate.roll(4) > 0));
+    let known = visited(&gate, &acts, &mut at_the_gate).await;
     let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
     tail.lock().await.poll().unwrap();
     // The key. The shop did what was asked in this order, which uchron does not know.

@@ -2,8 +2,9 @@
 //! into the journal, with the server's own clock read before and after it.
 //!
 //! Requests that may write run one after the other, so the order of the changes is certain. Requests that only read run
-//! beside them, and may see the data as it was before a write or after it. Which writes a read ran beside is written
-//! down with its answer, so that a replay can ask it in every place it may have had.
+//! side by side, and a write waits until they are out. That holds up everybody where many come, so a gate can be told to
+//! let them run beside a write as well. Then they may see the data as it was before it or after it. Which writes a read
+//! ran beside is written down with its answer, so that a replay can ask it in every place it may have had.
 
 use crate::{
     clock::Clock,
@@ -28,7 +29,7 @@ use tokio::{
         TcpListener, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::{Mutex, RwLock, RwLockWriteGuard, Semaphore, watch},
+    sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
     time::timeout,
 };
 
@@ -93,11 +94,19 @@ struct Writes {
     done: u64,
 }
 
+#[allow(dead_code)] // a turn is only ever held, for as long as its request runs
+enum Turn<'a> {
+    Shared(RwLockReadGuard<'a, ()>),
+    Alone(RwLockWriteGuard<'a, ()>),
+}
+
 pub struct Gate {
-    /// Every request inside has a share in it, and whoever closes the gate has it alone.
+    /// Every request inside has a share in it, and whoever closes the gate or may not have company has it alone.
     order: RwLock<()>,
     /// The one request inside that may write holds it.
     writing: Mutex<()>,
+    /// Whether reads run beside it.
+    beside: bool,
     progress: std::sync::Mutex<Writes>,
     next: AtomicU64,
     upstream: Slot<Arc<Upstream>>,
@@ -152,6 +161,7 @@ impl Gate {
         Gate {
             order: RwLock::new(()),
             writing: Mutex::new(()),
+            beside: false,
             progress: std::sync::Mutex::new(Writes { begun: next, done: next }),
             next: AtomicU64::new(next),
             upstream: Slot::new(Arc::new(upstream)),
@@ -169,6 +179,11 @@ impl Gate {
     /// Some applications write when they are only asked for a page. Those requests run alone as well.
     pub fn writing(mut self, also: Vec<Rule>) -> Self {
         self.also = also;
+        self
+    }
+
+    pub fn beside(mut self, beside: bool) -> Self {
+        self.beside = beside;
         self
     }
 
@@ -263,8 +278,11 @@ impl Gate {
     /// page.
     async fn answer(&self, req: &Request) -> (Response, Option<Stream>) {
         let write = self.writes(req);
-        let _alone = if write { Some(self.writing.lock().await) } else { None };
-        let _inside = self.order.read().await;
+        let _one_by_one = if write { Some(self.writing.lock().await) } else { None };
+        let _turn = match write && !self.beside {
+            true => Turn::Alone(self.order.write().await),
+            false => Turn::Shared(self.order.read().await),
+        };
         self.in_flight.fetch_add(1, SeqCst);
         let (no, since) = self.lets_in(write);
         let moved = self.moved.subscribe();
@@ -532,11 +550,15 @@ mod tests {
     }
 
     async fn gate(name: &str, server: SocketAddr) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
+        gate_that(name, server, false).await
+    }
+
+    async fn gate_that(name: &str, server: SocketAddr, beside: bool) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("uchron-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
         let (journal, tail) = Journal::open(&dir, name, &up.is(), &server.to_string()).unwrap();
-        let gate = Gate::new(up, journal, tail.next, 1 << 20).writing(vec![Rule::Path("/also".into())]);
+        let gate = Gate::new(up, journal, tail.next, 1 << 20).writing(vec![Rule::Path("/also".into())]).beside(beside);
         let gate = Arc::new(gate);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -560,9 +582,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn writes_come_one_after_the_other_and_a_read_tells_which_of_them_it_ran_beside() {
+        for beside in [false, true] {
+            one_after_the_other(beside).await;
+        }
+    }
+
+    async fn one_after_the_other(beside: bool) {
         let crowded = Arc::new(AtomicI64::new(0));
         let server = counting_server(crowded.clone(), Arc::new(Mutex::new(Vec::new()))).await;
-        let (gate, addr, dir) = gate("order", server).await;
+        let (gate, addr, dir) = gate_that(if beside { "beside" } else { "order" }, server, beside).await;
         let visits: Vec<_> = (0..60).map(|n| tokio::spawn(visit(addr, n % 3 == 0, n))).collect();
         for v in visits {
             assert!(v.await.unwrap().starts_with("HTTP/1.1 200 OK"));
@@ -591,7 +619,8 @@ mod tests {
                 }
             }
         }
-        assert!(all.iter().filter(|r| r.beside.is_some()).count() > 5, "reads do not wait for writes");
+        let company = all.iter().filter(|r| r.beside.is_some()).count();
+        assert!(if beside { company > 5 } else { company == 0 }, "{company} reads ran beside a write");
         let named = lines.iter().filter(|l| l["k"] == "q" && l["m"] == "GET" && l["w"] == true);
         assert_eq!(named.count(), 8, "a page that writes is written down as such");
     }

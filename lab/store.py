@@ -167,7 +167,7 @@ def rush(seed, shoppers=300, pause=14):
     shop, ip = begin(lambda: open_shop(STORE))
     fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
     ledger, gun_ledger = Ledger(), Ledger()
-    gate, reports = open_gate("--every", "never", "--writes", WRITES), {}
+    gate, reports = open_gate("--every", "never", "--writes", WRITES, "--beside"), {}
     ordered = lambda: len(ledger.promised)
     try:
         go_home = crowd(("127.0.0.1", PORT), shoppers, pause, seed, ledger)
@@ -260,7 +260,7 @@ def measured(name, address, shoppers, seconds, pause, seed):
 def load(shoppers, seconds, pause=3.0):
     shop, ip = begin(lambda: open_shop(STORE))
     straight, _ = measured("straight", (ip, 80), shoppers, seconds, pause, 1)
-    gate = open_gate("--every", "never", "--writes", WRITES)
+    gate = open_gate("--every", "never", "--writes", WRITES, "--beside")
     try:
         gated, ledger = measured("through the gate", ("127.0.0.1", PORT), shoppers, seconds, pause, 2)
         log("orders", kept(ledger.promised, shop))

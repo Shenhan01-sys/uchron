@@ -42,7 +42,7 @@ type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "\
 usage:
   uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
-                         [--twins-net uchron-twins] [--max-body MIB] [--writes RULES]
+                         [--twins-net uchron-twins] [--max-body MIB] [--writes RULES] [--beside]
                          [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
   uchron points <machine> [--json]
   uchron point <machine>
@@ -64,6 +64,11 @@ unless given. Every command but watch and report asks the running watch.
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
 It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
 the two weeks before that the first of each day. A point taken with uchron point is never let go of.
+
+Requests that may write pass the gate one at a time, and wait until nobody reads. Those are all but GET, HEAD and
+OPTIONS, and whatever --writes names: some applications write when they are only asked for a page. With --beside, reads
+run beside a write and do not hold it up, and a busy server gets far more done. It is for an application with a database
+server. With SQLite, a reader can make a writer fail.
 
 --from takes a time as GNU date does, such as 'yesterday 14:00' or 'last tuesday', and starts from the newest point
 from before it. uchron points shows them all.
@@ -111,10 +116,21 @@ const REFUSED: i32 = 3;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 4] = ["swap", "json", "anew", "anyway"];
+const SWITCHES: [&str; 5] = ["swap", "json", "anew", "anyway", "beside"];
 
-const WATCHING: [&str; 10] =
-    ["listen", "port", "clock-port", "address", "twins-net", "max-body", "writes", "every", "keep-all", "keep-daily"];
+const WATCHING: [&str; 11] = [
+    "listen",
+    "port",
+    "clock-port",
+    "address",
+    "twins-net",
+    "max-body",
+    "writes",
+    "beside",
+    "every",
+    "keep-all",
+    "keep-daily",
+];
 const MENDING: [&str; 9] = ["attack", "agent", "from", "accept", "with", "tries", "looks", "json", "at-once"];
 
 struct Args {
@@ -330,7 +346,8 @@ async fn watch(raw: &[String]) -> Res<()> {
         let (requests, points) = (tail.next, tail.points.len());
         eprintln!("uchron: the journal goes on after {requests} requests, and its {points} points can be used");
     }
-    let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body).writing(also));
+    let gate =
+        Arc::new(gate::Gate::new(up, journal, tail.next, max_body).writing(also).beside(a.flag("beside").is_some()));
     let flow = match (virt, &found) {
         (Ok(v), Ok(_)) => Some(Arc::new(flow::Flow::new(machine.clone(), gate.clone(), v, tail, &dir, kept))),
         (_, Err(e)) => {
