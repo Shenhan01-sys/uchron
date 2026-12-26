@@ -208,11 +208,49 @@ pub struct Shown {
     labels: Slot<HashSet<Vec<u8>>>,
     /// What an unpatched twin told a moment earlier or later than the original.
     moments: Slot<Moments>,
+    /// Where the reads stood that ran beside writes, and the first of them of which that is not known yet.
+    places: Slot<HashMap<u64, Place>>,
+    open: AtomicU64,
+}
+
+/// Where a read stood that ran beside writes: what the original told there is what the witness tells in that place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    /// Behind every write before this number, and no other.
+    Behind(u64),
+    /// In none alone. It read one part of its page before a write, and another after it.
+    Between,
+}
+
+/// A read that ran beside writes and may have stood further on than where this twin is, and what it told so far.
+struct Open {
+    rec: Record,
+    said: Vec<(u64, Told)>,
+}
+
+/// What to do with a read where a twin is now.
+enum Stand {
+    /// It stood here, so this answer counts.
+    Here,
+    /// It may have.
+    Perhaps,
+    /// It stood further on.
+    Later,
 }
 
 impl Shown {
     pub fn from(next: u64) -> Arc<Self> {
-        Arc::new(Shown { seen: AtomicU64::new(next), ..Shown::default() })
+        Arc::new(Shown { seen: AtomicU64::new(next), open: AtomicU64::new(u64::MAX), ..Shown::default() })
+    }
+
+    fn place(&self, no: u64) -> Option<Place> {
+        self.places.lock().unwrap_or_else(|e| e.into_inner()).get(&no).copied()
+    }
+
+    /// Whether the witness knows where every read before this number stood, or will not find out in this replay.
+    fn placed(&self, until: u64, whole: u64) -> bool {
+        self.seen.load(SeqCst) >= until.min(whole)
+            && (self.open.load(SeqCst) >= until || self.seen.load(SeqCst) >= whole)
     }
 
     fn has(all: &Slot<HashSet<Vec<u8>>>, one: &[u8]) -> bool {
@@ -337,6 +375,12 @@ pub struct Twin {
     in_vain: usize,
     /// Whether the application was seen to work on after it answered, by any of the twins that share this.
     late: Arc<Late>,
+    /// The number after that of the last write this twin has come past.
+    behind: u64,
+    /// Reads that were asked before their turn, because they ran beside a write with a lower number.
+    ahead: BTreeSet<u64>,
+    /// Reads of which it is not clear yet where they stood.
+    open: BTreeMap<u64, Open>,
     /// The requests before this one are replayed in step with the visitors, because an earlier replay was too fast.
     in_step: u64,
     /// When this twin and the original answered the last write.
@@ -410,8 +454,15 @@ fn visitor(req: &Request) -> Vec<&[u8]> {
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
 }
 
+/// Whether two differences are about the same part of the original's answer, as far as that can be told: either tells
+/// some of the other's words, or the original told nothing there.
+fn touch(a: &Diff, b: &Diff) -> bool {
+    let words: HashSet<&str> = a.was.split_whitespace().collect();
+    a.was == b.was || b.was.split_whitespace().any(|w| words.contains(w))
+}
+
 /// A turn as lanes to run side by side, one for each visitor; a request that names no visitor has its own.
-fn lanes(turn: &[Record]) -> Vec<Vec<&Record>> {
+fn lanes(turn: Vec<&Record>) -> Vec<Vec<&Record>> {
     let mut lanes: Vec<(Vec<&[u8]>, Vec<&Record>)> = Vec::new();
     for r in turn {
         let who = visitor(&r.request);
@@ -440,6 +491,9 @@ impl Twin {
             as_spared: Slot::default(),
             in_vain: 0,
             late: Arc::default(),
+            behind: next,
+            ahead: BTreeSet::new(),
+            open: BTreeMap::new(),
             in_step: 0,
             wrote: None,
             left_out: Arc::default(),
@@ -572,7 +626,6 @@ impl Twin {
             let marks = marks(&r.request);
             self.spare.iter().any(|rule| rule.names(r.no, &r.request.target, &marks))
         });
-        self.next += out.len() as u64;
         self.spared.extend(out.iter().map(|r| (r.no, Blow::of(r))));
         rest
     }
@@ -975,6 +1028,150 @@ impl Twin {
         self.changed = changed;
     }
 
+    /// Whether every write this read ran beside is behind this twin. A twin that only passes on what a machine missed
+    /// takes everything as it comes.
+    fn past_all(&self, rec: &Record) -> bool {
+        self.passes_on.is_some() || rec.beside.is_none_or(|(_, until)| until <= self.behind)
+    }
+
+    fn stand(&self, rec: &Record) -> Stand {
+        match self.believes().filter(|_| rec.beside.is_some()).and_then(|w| w.place(rec.no)) {
+            Some(Place::Behind(at)) if at > self.behind => Stand::Later,
+            Some(Place::Behind(_)) => Stand::Here,
+            _ if self.past_all(rec) => Stand::Here,
+            _ => Stand::Perhaps,
+        }
+    }
+
+    /// The witness tells the others where a read stood.
+    fn stood(&self, no: u64, place: Place) {
+        if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
+            shown.places.lock().unwrap_or_else(|e| e.into_inner()).insert(no, place);
+        }
+    }
+
+    /// Whether nothing differs but what somebody expects, or what such a page went on telling however often it was asked
+    /// for.
+    fn fits(&self, rec: &Record, told: &Told) -> bool {
+        let known = |d: &Diff| {
+            self.stubborn_on.contains(&(report::kind(&rec.request.target), pair(d)))
+                || self.as_expected(rec, std::slice::from_ref(d))
+        };
+        told.out.diffs.is_empty() || rec.fate != Fate::Unknown && told.out.diffs.iter().all(known)
+    }
+
+    /// This is what it told at that request.
+    fn take(&mut self, rec: &Record, told: Told) {
+        self.times += told.out.times;
+        if !told.out.diffs.is_empty() {
+            let change = self.change(rec, told.out.diffs, told.res);
+            self.changed.insert(rec.no, change);
+        }
+    }
+
+    /// Whether nobody tells this twin where the reads stood, so that it has to find out.
+    fn leads(&self) -> bool {
+        self.believes().is_none()
+    }
+
+    /// Asks again in a row a read that may have stood here and whose answer differs, with no less time after the last
+    /// write than the original had. Gives the answer that comes closest, without what is made anew for every one, and
+    /// whether nothing else differs: then it stood here.
+    async fn at_this_place(&mut self, rec: &Record, window: &Window, told: Told) -> (Told, bool) {
+        let (always, first) = (told.out.diffs.iter().map(pair).collect(), told.raw.clone());
+        let mut best = Best { always, last: told.res.clone(), told, stale: true };
+        tokio::time::sleep(self.time_left(rec)).await;
+        let mut anew: HashSet<Habit> = HashSet::new();
+        for _ in 0..IN_A_ROW {
+            if self.fits(rec, &best.told) {
+                break;
+            }
+            let own = self.try_again(rec, window, &mut best).await;
+            anew.extend(Unrest::of(own.diffs).changed.into_iter().filter_map(|d| d.habit));
+        }
+        let mut told = best.told;
+        let drawn = |d: &Diff| d.habit.as_ref().is_some_and(|h| anew.contains(h));
+        let here = self.fits(rec, &told) || told.out.diffs.iter().all(drawn);
+        match here {
+            true => self.was_hasty(rec, &first, &told.raw),
+            false => told.out.diffs.retain(|d| !drawn(d)),
+        }
+        (told, here)
+    }
+
+    /// Takes the answer to a read that stood here, or asks it again until it is sure what differs.
+    async fn stood_here(&mut self, rec: &Record, window: &Window, told: Option<Told>) -> io::Result<()> {
+        if let Some(told) = told.as_ref().filter(|_| self.hearing.told.contains_key(&rec.no)) {
+            self.heed(rec, &told.res);
+        }
+        match told {
+            Some(told) if self.fits(rec, &told) => self.take(rec, told),
+            told => self.alone(rec, window, told).await?,
+        }
+        self.stood(rec.no, Place::Behind(self.behind));
+        self.listen(rec).await
+    }
+
+    /// Before the next write the witness has told where the reads stood that this twin has asked already. What it told
+    /// to those that stood here counts.
+    async fn stood_before(&mut self, window: &Window) -> io::Result<()> {
+        let here = |no: &u64| self.believes().and_then(|w| w.place(*no)) == Some(Place::Behind(self.behind));
+        for no in self.open.keys().copied().filter(here).collect::<Vec<_>>() {
+            let Some(Open { rec, mut said }) = self.open.remove(&no) else { continue };
+            let told = said.pop().filter(|(there, _)| *there == self.behind).map(|(_, told)| told);
+            self.stood_here(&rec, window, told).await?;
+        }
+        Ok(())
+    }
+
+    /// Behind a write, the reads that ran beside it are asked again when nothing before explains what the original told.
+    /// What differs in every place they may have had is a difference, and nothing else is.
+    async fn look_again(&mut self, window: &Window) -> io::Result<()> {
+        for no in self.open.keys().copied().collect::<Vec<_>>() {
+            let Some(Open { rec, mut said }) = self.open.remove(&no) else { continue };
+            match self.stand(&rec) {
+                Stand::Later => {
+                    self.open.insert(no, Open { rec, said });
+                    continue;
+                }
+                Stand::Here if self.believes().and_then(|w| w.place(no)).is_some_and(|p| p != Place::Between) => {
+                    self.stood_here(&rec, window, None).await?;
+                    continue;
+                }
+                _ => {}
+            }
+            self.set_clock(held(&rec)).await?;
+            let told = self.ask(&rec, window).await;
+            self.count(no, &told);
+            let (told, here) = match self.leads() && !self.fits(&rec, &told) {
+                true => self.at_this_place(&rec, window, told).await,
+                false => (told, self.leads()),
+            };
+            if here {
+                self.stood_here(&rec, window, Some(told)).await?;
+                continue;
+            }
+            if !self.past_all(&rec) {
+                said.push((self.behind, told));
+                self.open.insert(no, Open { rec, said });
+                continue;
+            }
+            let nowhere = |d: &Diff| said.iter().all(|(_, t)| t.out.diffs.iter().any(|o| touch(o, d)));
+            if told.out.diffs.iter().any(nowhere) {
+                self.alone(&rec, window, Some(told)).await?;
+                if let Some(c) = self.changed.get_mut(&no) {
+                    c.diffs.retain(nowhere);
+                    if c.diffs.is_empty() {
+                        self.changed.remove(&no);
+                    }
+                }
+            }
+            self.stood(no, Place::Between);
+            self.listen(&rec).await?;
+        }
+        Ok(())
+    }
+
     /// One visitor's reads, in their order.
     async fn lane<'a>(&self, lane: Vec<&'a Record>, window: &Window) -> Vec<(&'a Record, Told)> {
         let mut told = Vec::with_capacity(lane.len());
@@ -988,9 +1185,16 @@ impl Twin {
     /// Waits until as much time went by since the last write as the original had before this request. Somebody may read
     /// one page at once and stop to think before the next.
     async fn breathe(&self, rec: &Record) {
-        let Some((mine, theirs)) = self.wrote.filter(|_| self.late.breathes() || self.in_step > 0) else { return };
+        if self.late.breathes() || self.in_step > 0 {
+            tokio::time::sleep(self.time_left(rec)).await;
+        }
+    }
+
+    /// What is left of the time the original had, between its last write and this request, to finish its work.
+    fn time_left(&self, rec: &Record) -> Duration {
+        let Some((mine, theirs)) = self.wrote else { return Duration::ZERO };
         let gap = Duration::try_from_secs_f64(rec.t0 - theirs).unwrap_or_default();
-        tokio::time::sleep(gap.min(self.breath(rec.no)).saturating_sub(mine.elapsed())).await;
+        gap.min(self.breath(rec.no)).saturating_sub(mine.elapsed())
     }
 
     /// Behind what the earlier replay had seen, a twin is as fast as ever, or it never overtakes a busy machine.
@@ -1370,58 +1574,88 @@ impl Twin {
             self.set_clock(first.t0).await?;
             self.draw_apart(&first.request).await;
         }
-        if let [only] = turn {
-            self.breathe(only).await;
-            self.alone(only, window, None).await?;
-            if only.writes {
-                self.wrote = Some((Instant::now(), only.t1));
-            }
-        } else {
-            self.set_clock(turn.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min)).await?;
-            let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
-            for lane in lanes(turn) {
-                at_work.push(Box::pin(self.lane(lane, window)));
-            }
-            let told: Vec<Vec<(&Record, Told)>> = stream::iter(at_work).buffer_unordered(self.at_once).collect().await;
-            let mut told: Vec<(&Record, Told)> = told.into_iter().flatten().collect();
-            told.sort_by_key(|(rec, _)| rec.no);
-            for (rec, told) in told {
-                self.count(rec.no, &told);
-                if self.hearing.told.contains_key(&rec.no) {
-                    self.heed(rec, &told.res);
+        match turn {
+            [only] if only.beside.is_none() || self.passes_on.is_some() => {
+                self.breathe(only).await;
+                self.alone(only, window, None).await?;
+                if only.writes {
+                    self.wrote = Some((Instant::now(), only.t1));
                 }
-                let known = |d: &Diff| {
-                    self.stubborn_on.contains(&(report::kind(&rec.request.target), pair(d)))
-                        || self.as_expected(rec, std::slice::from_ref(d))
-                };
-                if told.out.diffs.is_empty() || rec.fate != Fate::Unknown && told.out.diffs.iter().all(known) {
-                    self.times += told.out.times;
-                    self.side_by_side += 1;
-                    if !told.out.diffs.is_empty() {
-                        let change = self.change(rec, told.out.diffs, told.res);
-                        self.changed.insert(rec.no, change);
-                    }
-                } else {
-                    self.alone(rec, window, Some(told)).await?;
-                }
+                self.listen(only).await?;
             }
-        }
-        for rec in turn {
-            self.listen(rec).await?;
+            _ => self.side_by_side(turn, window).await?,
         }
         self.spent.original += turn.iter().map(|r| r.t1 - r.t0).sum::<f64>();
-        self.next += turn.len() as u64;
-        self.showed();
         self.replayed += turn.len() as u64;
         self.busy += began.elapsed();
+        Ok(())
+    }
+
+    async fn side_by_side(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
+        let (now, later): (Vec<&Record>, Vec<&Record>) =
+            turn.iter().partition(|rec| !matches!(self.stand(rec), Stand::Later));
+        for rec in later {
+            self.open.insert(rec.no, Open { rec: rec.clone(), said: Vec::new() });
+        }
+        if now.is_empty() {
+            return Ok(());
+        }
+        self.set_clock(now.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min)).await?;
+        let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
+        for lane in lanes(now) {
+            at_work.push(Box::pin(self.lane(lane, window)));
+        }
+        let told: Vec<Vec<(&Record, Told)>> = stream::iter(at_work).buffer_unordered(self.at_once).collect().await;
+        let mut told: Vec<(&Record, Told)> = told.into_iter().flatten().collect();
+        told.sort_by_key(|(rec, _)| rec.no);
+        for (rec, told) in told {
+            self.count(rec.no, &told);
+            self.side_by_side += u64::from(self.fits(rec, &told));
+            let (told, here) = match self.stand(rec) {
+                Stand::Perhaps if !self.leads() => (told, false),
+                Stand::Perhaps if !self.fits(rec, &told) => {
+                    self.set_clock(held(rec)).await?;
+                    self.at_this_place(rec, window, told).await
+                }
+                _ => (told, true),
+            };
+            match here {
+                true => self.stood_here(rec, window, Some(told)).await?,
+                false => _ = self.open.insert(rec.no, Open { rec: rec.clone(), said: vec![(self.behind, told)] }),
+            }
+        }
         Ok(())
     }
 
     /// Tells the others how far the witness is.
     fn showed(&self) {
         if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
+            shown.open.store(self.open.keys().next().copied().unwrap_or(u64::MAX), SeqCst);
             shown.seen.store(self.next, SeqCst);
         }
+    }
+
+    /// What comes before the write `no`: the reads that were let in before it was answered are asked while its work is
+    /// not there yet. The others wait until the witness knows where all of these stood, and is some requests ahead.
+    async fn before(&mut self, no: u64, tail: &Mutex<Tail>, window: &Window, whole: u64) -> io::Result<()> {
+        let beside = if self.passes_on.is_some() { Vec::new() } else { tail.lock().await.beside(no)? };
+        let last = beside.last().map(|r| r.no).into_iter().chain(self.open.keys().next_back().copied()).max();
+        let (until, began) = (last.map_or(0, |no| no + 1), Instant::now());
+        let ahead = |w: &Shown| w.seen.load(SeqCst) >= whole.min(self.next + AHEAD) && w.placed(until, whole);
+        while !self.believes().is_none_or(ahead) && began.elapsed() < gate::ANSWER * 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        self.stood_before(window).await?;
+        self.ahead.extend(beside.iter().map(|r| r.no));
+        let mut beside = self.unspared(beside);
+        while !beside.is_empty() {
+            // One second of a held clock is right for those that came in it, and no other.
+            let second = beside[0].t0.floor();
+            let rest = beside.split_off(beside.iter().take_while(|r| r.t0.floor() == second).count());
+            self.replay(&beside, window).await?;
+            beside = rest;
+        }
+        Ok(())
     }
 
     /// Replays every request the journal holds that this machine has not seen, as far as `until`. A request whose
@@ -1448,24 +1682,24 @@ impl Twin {
                 t.poll()?;
                 t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })?
             };
-            if let [Record { fate, no, .. }] = turn.as_slice()
-                && (*fate == Fate::Never || self.left_out.contains(no))
-            {
-                self.next += 1;
-                self.showed();
-                self.never += 1;
-            } else if !turn.is_empty() {
-                let turn = self.unspared(turn);
-                let ahead = |w: &Shown| w.seen.load(SeqCst) >= whole.min(self.next + AHEAD);
-                while matches!(turn.as_slice(), [one] if one.writes)
-                    && !self.believes().is_none_or(ahead)
-                    && behind.elapsed() < gate::ANSWER * 2
-                {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+            if let Some(first) = turn.first() {
+                let (numbers, no) = (turn.len() as u64, first.no);
+                let gone = first.fate == Fate::Never || self.left_out.contains(&no);
+                if first.writes {
+                    self.before(no, tail, &window, whole).await?;
                 }
+                let turn: Vec<Record> = turn.into_iter().filter(|r| !self.ahead.remove(&r.no)).collect();
+                let turn = if gone { Vec::new() } else { self.unspared(turn) };
+                self.never += u64::from(gone);
                 if !turn.is_empty() {
                     self.replay(&turn, &window).await?;
                 }
+                self.next = no + numbers;
+                if self.behind < self.next && tail.lock().await.is_write(no) {
+                    self.behind = self.next;
+                    self.look_again(&window).await?;
+                }
+                self.showed();
                 if self.lost() {
                     self.settle();
                 }
@@ -1486,6 +1720,10 @@ impl Twin {
             } else {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+        // Whoever ran beside a write that is not among these stands behind all of them.
+        for (_, Open { rec, .. }) in std::mem::take(&mut self.open) {
+            self.alone(&rec, &window, None).await?;
         }
         self.settle();
         Ok(())
@@ -1900,6 +2138,7 @@ mod tests {
             response: Response { status: 200, reason: String::new(), headers: vec![], body: vec![] },
             fate: Fate::Answered,
             writes: false,
+            beside: None,
         };
         assert_eq!(held(&rec(16.5, 17.2)), 16.5);
         assert_eq!(held(&rec(16.992, 17.582)), 17.0, "it was answered in the next one, and so written then");
@@ -1947,8 +2186,16 @@ mod tests {
         let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0);
         let (t0, body) = (1_798_226_086.7, week_page("1.0", 1_798_226_087).into_bytes());
         let response = Response { status: 200, reason: "OK".into(), headers: vec![], body };
-        let rec =
-            Record { no: 0, t0, t1: t0 + 0.6, request: ask("GET", "/"), response, fate: Fate::Answered, writes: false };
+        let rec = Record {
+            no: 0,
+            t0,
+            t1: t0 + 0.6,
+            request: ask("GET", "/"),
+            response,
+            fate: Fate::Answered,
+            writes: false,
+            beside: None,
+        };
         let window = Window::default();
         window.add(rec.t0, rec.t1);
         twin.replay(&[rec], &window).await.unwrap();
@@ -1981,6 +2228,7 @@ mod tests {
             response: Response { status: 200, reason: "OK".into(), headers: vec![], body: body.into() },
             fate: Fate::Answered,
             writes: false,
+            beside: None,
         };
         let turn = [rec(0, "<p><b>saved</b></p><p>shop 1.0</p>"), rec(1, "<p></p><p>shop 1.0</p>")];
         let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0).at_once(4);
@@ -2107,7 +2355,8 @@ mod tests {
             let method = if target == "/sell" { "POST" } else { "GET" };
             let (req, at) = (ask(method, target), 1767225600.0 + (no / 3) as f64 + after);
             journal.request(no as u64, Some(at), 0.0, method == "POST", &req, "breath").unwrap();
-            journal.answer(no as u64, Some(at + 0.01), 0.0, &gate::forward(from.addr, &req, 1 << 20).await.unwrap());
+            let res = gate::forward(from.addr, &req, 1 << 20).await.unwrap();
+            journal.answer(no as u64, Some(at + 0.01), 0.0, &res, None);
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
         let tail = Mutex::new(Tail::open(journal.path()).unwrap());

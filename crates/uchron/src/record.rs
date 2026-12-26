@@ -43,6 +43,9 @@ pub struct Record {
     pub fate: Fate,
     /// Whether it may have changed something, as the gate judged it.
     pub writes: bool,
+    /// For a read that ran beside writes: it saw every write before the first number, and none from the second on. What
+    /// it saw of those between, nobody knows.
+    pub beside: Option<(u64, u64)>,
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
@@ -112,6 +115,7 @@ struct Half {
     never: bool,
     silent: bool,
     writes: bool,
+    beside: Option<(u64, u64)>,
 }
 
 /// What is known of a whole request without reading it.
@@ -123,6 +127,8 @@ struct Entry {
     t1: f64,
     fate: Fate,
     writes: bool,
+    /// As the gate wrote it down: for a read as in [`Record`], for a write the numbers given while it was inside.
+    beside: Option<(u64, u64)>,
 }
 
 pub struct Tail {
@@ -137,6 +143,8 @@ pub struct Tail {
     early: BTreeMap<u64, Entry>,
     /// How many requests have both halves written, counted from 0 without a gap.
     pub complete: u64,
+    /// The same, as far as everything that ran beside them is whole, too.
+    pub settled: u64,
     /// The number after the highest one seen.
     pub next: u64,
     /// The machine that answers since the newest `start` or `swap` line.
@@ -182,7 +190,7 @@ fn whole(q: Half, a: Half, latest: f64) -> Entry {
     let t0 = q.time.unwrap_or(latest);
     // A clock that jumps while a request is inside tells nothing of how long it took.
     let t1 = a.time.filter(|t1| (0.0..LONGEST).contains(&(t1 - t0))).unwrap_or(t0);
-    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes }
+    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes, beside: a.beside }
 }
 
 impl Tail {
@@ -196,6 +204,7 @@ impl Tail {
             entries: Vec::new(),
             early: BTreeMap::new(),
             complete: 0,
+            settled: 0,
             next: 0,
             machine: None,
             points: Vec::new(),
@@ -211,7 +220,7 @@ impl Tail {
                 let base: Value = serde_json::from_slice(&base).map_err(|e| bad(format!("where it begins: {e}")))?;
                 let number = |k: &str| base[k].as_u64().ok_or_else(|| bad(format!("where it begins: no {k}")));
                 (tail.whole, tail.first) = (number("line")?, number("next")?);
-                (tail.complete, tail.next) = (tail.first, tail.first);
+                (tail.complete, tail.settled, tail.next) = (tail.first, tail.first, tail.first);
                 (tail.swapped, tail.latest) = (base["swapped"].as_u64(), base["at"].as_f64().unwrap_or(0.0));
                 tail.machine = base["is"].as_str().map(String::from);
                 tail.tokens.insert(tail.machine.clone().unwrap_or_default(), Arc::new(pairs(&base["tokens"])?));
@@ -279,6 +288,7 @@ impl Tail {
                         never: v["never"] == true,
                         silent: !v["e"].is_null() || matches!(v["s"].as_u64(), None | Some(502..=504)),
                         writes: v["w"] == true || v["m"].as_str().is_some_and(gate::writes),
+                        beside: v["beside"][0].as_u64().zip(v["beside"][1].as_u64()),
                     };
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
@@ -324,6 +334,10 @@ impl Tail {
                 self.entries.push(e);
                 self.complete += 1;
             }
+            let ready = |e: &Entry| e.beside.is_none_or(|(_, next)| next <= self.complete);
+            while self.settled < self.complete && self.entry(self.settled).is_some_and(ready) {
+                self.settled += 1;
+            }
         }
     }
 
@@ -350,13 +364,31 @@ impl Tail {
             body: body(&q["b"])?,
             framed: q["f"].as_bool().unwrap_or(false),
         };
+        let beside = e.beside.filter(|_| !e.writes && e.fate == Fate::Answered);
         let response = Response {
             status: a["s"].as_u64().unwrap_or(0) as u16,
             reason: a["r"].as_str().unwrap_or_default().to_string(),
             headers: headers(&a["h"]),
             body: body(&a["b"])?,
         };
-        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, writes: e.writes, request, response }))
+        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, writes: e.writes, beside, request, response }))
+    }
+
+    pub fn is_write(&self, no: u64) -> bool {
+        self.entry(no).is_some_and(|e| e.writes)
+    }
+
+    /// The reads numbered after the write `no` that were let in before it was answered, and may have seen the data as it
+    /// was before.
+    pub fn beside(&self, no: u64) -> io::Result<Vec<Record>> {
+        // A gate that was killed did not write down how far that goes: no further than the next write.
+        let told = self.entry(no).and_then(|e| e.beside).map(|(_, next)| next);
+        let until = told.unwrap_or_else(|| {
+            (no + 1..self.complete).find(|n| self.entry(*n).is_some_and(|e| e.writes)).unwrap_or(self.complete)
+        });
+        let early = |e: &Entry| !e.writes && e.fate == Fate::Answered && e.beside.is_some_and(|(since, _)| since <= no);
+        let numbers = (no + 1..until).filter(|n| self.entry(*n).is_some_and(early));
+        numbers.filter_map(|n| self.record(n).transpose()).collect()
     }
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.
@@ -408,7 +440,8 @@ mod tests {
     #[test]
     fn a_clock_that_jumps_while_a_request_is_inside_explains_no_time() {
         for (t1, told) in [(6.5, 6.5), (4.0, 5.0), (5e9, 5.0)] {
-            let half = |time| Half { time: Some(time), place: None, never: false, silent: false, writes: false };
+            let half =
+                |time| Half { time: Some(time), place: None, never: false, silent: false, writes: false, beside: None };
             let e = whole(half(5.0), half(t1), 0.0);
             assert_eq!((e.t0, e.t1), (5.0, told), "answered at {t1}");
         }

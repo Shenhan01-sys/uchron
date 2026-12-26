@@ -600,7 +600,7 @@ impl Flow {
     async fn complete(&self) -> Res<u64> {
         let mut t = self.tail.lock().await;
         t.poll()?;
-        Ok(t.complete)
+        Ok(t.settled)
     }
 
     /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is

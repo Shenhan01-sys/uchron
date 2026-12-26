@@ -128,17 +128,21 @@ impl Journal {
     }
 
     /// The answer as the server gave it, every header included.
-    pub fn answer(&self, no: u64, t1: Option<f64>, g1: f64, res: &Response) {
-        let line = json!({
+    /// `beside` is what ran beside it, as the gate tells it.
+    pub fn answer(&self, no: u64, t1: Option<f64>, g1: f64, res: &Response, beside: Option<(u64, u64)>) {
+        let mut line = json!({
             "k": "a", "no": no, "t1": t1, "g1": g1,
             "s": res.status, "r": res.reason, "h": headers(&res.headers), "b": STANDARD.encode(&res.body), "e": null,
         });
+        line.as_object_mut().into_iter().for_each(|l| l.extend(beside.map(|b| ("beside".to_string(), json!(b)))));
         self.end(no, line);
     }
 
     /// The server gave no answer: `reached` tells whether the request may have got there.
-    pub fn silence(&self, no: u64, reached: bool, why: &str) {
-        self.end(no, if reached { lost(no, why) } else { never(no) });
+    pub fn silence(&self, no: u64, reached: bool, why: &str, beside: Option<(u64, u64)>) {
+        let mut line = if reached { lost(no, why) } else { never(no) };
+        line.as_object_mut().into_iter().for_each(|l| l.extend(beside.map(|b| ("beside".to_string(), json!(b)))));
+        self.end(no, line);
     }
 
     fn end(&self, no: u64, line: Value) {
@@ -227,7 +231,7 @@ mod tests {
 
     fn whole(journal: &Journal, no: u64) {
         journal.request(no, Some(5.0 + no as f64), 0.0, false, &get("/"), "shop").unwrap();
-        journal.answer(no, Some(5.5 + no as f64), 0.0, &Response::own(200, "OK", "ok"));
+        journal.answer(no, Some(5.5 + no as f64), 0.0, &Response::own(200, "OK", "ok"), None);
     }
 
     fn fates(tail: &Tail) -> Vec<Fate> {
@@ -291,7 +295,7 @@ mod tests {
         journal.request(1, Some(6.0), 0.0, true, &get("/"), "shop").unwrap();
         let shut = File::open(dir.join("journal.jsonl")).unwrap(); // not open for writing, so every write fails
         let good = std::mem::replace(&mut journal.out.lock().unwrap().file, shut);
-        journal.answer(1, Some(6.5), 0.0, &Response::own(200, "OK", "ok"));
+        journal.answer(1, Some(6.5), 0.0, &Response::own(200, "OK", "ok"), None);
         assert!(journal.request(2, Some(7.0), 0.0, true, &get("/"), "shop").is_err());
         journal.out.lock().unwrap().file = good;
         whole(&journal, 3);

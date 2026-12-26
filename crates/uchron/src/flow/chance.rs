@@ -3,9 +3,10 @@
 //! Dice decide who does what in a small shop, when an intruder comes, and which patch is tried. The shop is as awkward
 //! as real ones: session codes, form codes, page times, a number and icons drawn anew for every answer, times of day,
 //! account codes that somebody can change, receipts made of the second and of the receipt before, as a commit's hash is,
-//! and news that are only there a moment after the answer. The key comes from the same shop's rules with none of that
-//! and no network: which answers the patch gets wrong, and so whether it may go in. Uchron has to come to the same,
-//! through a gate, a journal, three twins and the judge. Only virtax is left out.
+//! and news that are only there a moment after the answer. Its visitors do not wait for each other: people read while
+//! somebody else writes. The key comes from the same shop's rules with none of that and no network: which answers the
+//! patch gets wrong, and so whether it may go in. It is told in which order the shop did its work, and uchron is not.
+//! Uchron has to come to the same, through a gate, a journal, three twins and the judge. Only virtax is left out.
 //!
 //! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
 
@@ -226,13 +227,16 @@ impl Things {
 
 type Page = (u16, Vec<String>);
 
-/// What every request is answered when the attack does or does not come, without anything that is drawn anew. Somebody
-/// whose last page failed, and had not failed in `was`, has no slip to send the next form with.
-fn played(acts: &[(usize, Act)], patch: Patch, attack: bool, was: Option<&[Page]>) -> Vec<Page> {
+/// What every request is answered when the attack does or does not come, without anything that is drawn anew, and when
+/// the shop does them in this order. Somebody whose last page failed, and had not failed in `was`, has no slip to send
+/// the next form with.
+fn played(acts: &[(usize, Act)], order: &[usize], patch: Patch, attack: bool, was: Option<&[Page]>) -> Vec<Page> {
     let (mut things, mut without_slip) = (Things::default(), HashSet::new());
-    let turn = |(i, (who, act)): (usize, &(usize, Act))| {
+    let mut pages = vec![(0, Vec::new()); acts.len()];
+    for &i in order {
+        let (who, act) = &acts[i];
         if !attack && act.of_the_attack() {
-            return (0, Vec::new());
+            continue;
         }
         let seen = things.all.len();
         let page = match act {
@@ -244,9 +248,9 @@ fn played(acts: &[(usize, Act)], patch: Patch, attack: bool, was: Option<&[Page]
         } else {
             without_slip.remove(who);
         }
-        page
-    };
-    acts.iter().enumerate().map(turn).collect()
+        pages[i] = page;
+    }
+    pages
 }
 
 /// A machine's clock: it runs, or is held, and set back to where it is held again and again.
@@ -309,11 +313,22 @@ struct Shop {
     patch: Patch,
     wall: Arc<Wall>,
     inside: usize,
+    /// What it did, one after the other, in the shop that visitors go to. That one takes its time for everything.
+    did: Option<Did>,
+}
+
+type Did = Arc<Slot<Vec<String>>>;
+
+/// A request by which it is known again. Nobody asks for two things at a time, so the first of two alike came first.
+fn known_by(req: &Request) -> String {
+    let named = |name: &str| req.headers.iter().find(|(k, _)| k == name).map(|(_, v)| String::from_utf8_lossy(v));
+    let who = [named("Cookie"), named("X-Key"), named("X-Guest")];
+    format!("{who:?} {} {} {}", req.method, req.target, String::from_utf8_lossy(&req.body))
 }
 
 impl Shop {
     /// Opens one: where it answers, and its clock.
-    async fn open(seed: u64, patch: Patch) -> (SocketAddr, SocketAddr) {
+    async fn open(seed: u64, patch: Patch, did: Option<Did>) -> (SocketAddr, SocketAddr) {
         let (wall, listener) = (Arc::new(Wall::default()), TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (addr, clock) = (listener.local_addr().unwrap(), wall.clone().helper().await);
         let shop = Arc::new(Slot::new(Shop {
@@ -328,6 +343,7 @@ impl Shop {
             patch,
             wall,
             inside: 0,
+            did,
         }));
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
@@ -347,8 +363,16 @@ impl Shop {
             shop.lock().unwrap().inside += 1;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let busy = {
+            let mut shop = shop.lock().unwrap();
+            if shop.did.is_some() { shop.dice.roll(10) as u64 } else { 0 }
+        };
+        tokio::time::sleep(Duration::from_millis(busy)).await;
         let answer = {
             let mut shop = shop.lock().unwrap();
+            if let Some(did) = &shop.did {
+                did.lock().unwrap().push(known_by(&req));
+            }
             let alone = shop.inside < 2;
             shop.inside = shop.inside.saturating_sub(1);
             match alone && (shop.patch == Patch::Nothing || shop.began.elapsed() >= STARTS) {
@@ -505,10 +529,24 @@ fn drawn(dice: &mut Dice) -> Vec<(usize, Act)> {
     acts
 }
 
-/// Does what was drawn at the gate, as browsers do: with the cookie they were given, and the slip of the last page.
-async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
+/// Does what was drawn at the gate, as browsers do: with the cookie they were given, and the slip of the last page. Not
+/// everybody waits until the others are done. Tells by what each request is known.
+async fn visited(gate: &Arc<Gate>, acts: &[(usize, Act)], dice: &mut Dice) -> Vec<String> {
     let mut held: HashMap<usize, (String, String)> = HashMap::new();
-    for (who, act) in acts {
+    let mut inside: HashMap<usize, tokio::task::JoinHandle<Response>> = HashMap::new();
+    let mut known = Vec::with_capacity(acts.len());
+    for (no, (who, act)) in acts.iter().enumerate() {
+        // Who looks for news has let everybody finish, and some time go by.
+        let waits = matches!(act, Act::News) || dice.roll(3) == 0;
+        for other in inside.keys().copied().filter(|other| waits || other == who).collect::<Vec<_>>() {
+            let res = inside.remove(&other).unwrap().await.unwrap();
+            let page = String::from_utf8_lossy(&res.body).into_owned();
+            let given = res.headers.iter().find(|(k, _)| k == "Set-Cookie").map(|(_, v)| String::from_utf8_lossy(v));
+            let given = given.and_then(|c| Some(c.strip_prefix("sid=")?.split(';').next()?.to_string()));
+            let slip = page.split("value=").nth(1).and_then(|s| s.split('>').next()).unwrap_or_default().to_string();
+            let had = held.remove(&other).unwrap_or_default().0;
+            held.insert(other, (given.unwrap_or(had), slip));
+        }
         let (sid, slip) = held.get(who).cloned().unwrap_or_default();
         let (method, target, body) = match act {
             Act::LogIn => ("POST", "/login".to_string(), format!("user={who}")),
@@ -533,14 +571,15 @@ async fn visited(gate: &Gate, acts: &[(usize, Act)]) {
         }
         let framed = method == "POST";
         let req = Request { method: method.into(), target, version: 1, headers, body: body.into_bytes(), framed };
-        let res = gate.pass(&req).await;
-        let page = String::from_utf8_lossy(&res.body).into_owned();
-        let given = res.headers.iter().find(|(k, _)| k == "Set-Cookie").map(|(_, v)| String::from_utf8_lossy(v));
-        let given = given.and_then(|c| Some(c.strip_prefix("sid=")?.split(';').next()?.to_string()));
-        let sid = given.unwrap_or(sid);
-        let slip = page.split("value=").nth(1).and_then(|s| s.split('>').next()).unwrap_or_default().to_string();
-        held.insert(*who, (sid, slip));
+        known.push(known_by(&req));
+        let at = gate.clone();
+        inside.insert(*who, tokio::spawn(async move { at.pass(&req).await }));
+        while gate.requests() <= no as u64 {
+            tokio::time::sleep(Duration::from_micros(100)).await;
+        }
     }
+    join_all(inside.into_values()).await;
+    known
 }
 
 struct Outcome {
@@ -549,6 +588,9 @@ struct Outcome {
     /// Whether another unpatched twin had to be heard, and whether the patched one got a second try after that.
     heard: bool,
     slowly: bool,
+    /// How many pages were read while somebody wrote, how many came after a write and saw nothing of it, and how many
+    /// came before one and saw it.
+    beside: [usize; 3],
     /// Where uchron and the key disagree, in words.
     wrong: Vec<String>,
 }
@@ -560,9 +602,39 @@ async fn history(seed: u64) -> Outcome {
     let acts = drawn(&mut dice);
     let attack: Vec<usize> = (0..acts.len()).filter(|i| acts[*i].1.of_the_attack()).collect();
 
-    // The key.
-    let (was, without) = (played(&acts, Patch::Nothing, true, None), played(&acts, Patch::Nothing, false, None));
-    let now = played(&acts, patch, true, Some(&was));
+    // The visitors.
+    let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let did = Did::default();
+    let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing, Some(did.clone())).await;
+    // Some programs draw their codes from memory, and every copy of a running one goes on drawing the same.
+    let alike = dice.roll(2) == 0;
+    let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
+    let (journal, _) = Journal::open(&dir, "shop", &up().is(), &addr.to_string()).unwrap();
+    let gate = Arc::new(Gate::new(up(), journal, 0, 1 << 20));
+    let known = visited(&gate, &acts, &mut Dice::of(seed ^ 0xf6)).await;
+    let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+    tail.lock().await.poll().unwrap();
+    // The key. The shop did what was asked in this order, which uchron does not know.
+    let did = std::mem::take(&mut *did.lock().unwrap());
+    let mut left: Vec<Option<String>> = known.into_iter().map(Some).collect();
+    let order: Vec<usize> = did
+        .into_iter()
+        .map(|one| left.iter().position(|k| k.as_ref() == Some(&one)).inspect(|i| left[*i] = None).unwrap())
+        .collect();
+    assert_eq!(order.len(), acts.len());
+    let key = |patch, attack, was| played(&acts, &order, patch, attack, was);
+    let crowd: Vec<_> = tail.lock().await.since(0, f64::MIN).map(|r| r.unwrap().beside).collect();
+    let company = |i: usize| crowd[i].is_some();
+    let turned = |read: &usize, late: bool| {
+        let place = |i: usize| order.iter().position(|o| *o == i).unwrap();
+        let mut writes = (0..acts.len()).filter(|i| !acts[*i].1.reads());
+        acts[*read].1.reads() && writes.any(|w| (*read > w) != late && (place(*read) > place(w)) == late)
+    };
+    let count = |of: &dyn Fn(&usize) -> bool| (0..acts.len()).filter(of).count();
+    let beside = [count(&|i| company(*i)), count(&|i| turned(i, false)), count(&|i| turned(i, true))];
+    let (was, without) = (key(Patch::Nothing, true, None), key(Patch::Nothing, false, None));
+    let now = key(patch, true, Some(&was));
     let renamed = patch == Patch::Renames && !expected;
     let wrong: BTreeSet<u64> = (0..acts.len())
         .filter(|i| !attack.contains(i) && (renamed || now[*i] != without[*i]))
@@ -571,28 +643,19 @@ async fn history(seed: u64) -> Outcome {
     // Which answers of these are wrong is a matter of luck, but some are.
     let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Rolls | Patch::Jams | Patch::Stale);
     let several = without.iter().zip(&acts).any(|((_, lines), (_, act))| matches!(act, Act::Front) && lines.len() > 2);
-    let crowded = acts.windows(2).any(|two| two[0].0 != two[1].0 && two.iter().all(|(_, act)| act.reads()));
+    // A page that was read beside a write is asked for before it or behind it, and there it may be alone.
+    let pairs = || acts.windows(2).zip(1..).filter(|(_, i)| !company(*i)).map(|(two, i)| (two, company(i - 1)));
+    let crowded = pairs().any(|(two, c)| !c && two[0].0 != two[1].0 && two.iter().all(|(_, act)| act.reads()));
     let spoilt = match patch {
         Patch::Wavers => true,
         Patch::Shuffles => several,
         Patch::Jams => crowded,
-        Patch::Lags => acts.windows(2).any(|two| matches!(two, [(_, Act::Add(_)), (_, Act::Count)])),
+        Patch::Lags => pairs().any(|(two, _)| matches!(two, [(_, Act::Add(_)), (_, Act::Count)])),
         _ => !wrong.is_empty(),
     };
     let fine = !spoilt && attack.iter().all(|i| now[*i] != was[*i]);
 
     // And uchron.
-    let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing).await;
-    // Some programs draw their codes from memory, and every copy of a running one goes on drawing the same.
-    let alike = dice.roll(2) == 0;
-    let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
-    let (journal, _) = Journal::open(&dir, "shop", &up().is(), &addr.to_string()).unwrap();
-    let gate = Gate::new(up(), journal, 0, 1 << 20);
-    visited(&gate, &acts).await;
-    let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
-    tail.lock().await.poll().unwrap();
     let until = acts.len() as u64;
     let ask = PatchAsk {
         from: Start::Now,
@@ -609,14 +672,14 @@ async fn history(seed: u64) -> Outcome {
     let (late, shown) = (Arc::<Late>::default(), Shown::from(0));
     let twin = async |role, n: u64, patch| {
         let drawn = if alike && role != "candidate" { 0xa1 } else { n };
-        let (addr, clock) = Shop::open(seed ^ drawn, patch).await;
+        let (addr, clock) = Shop::open(seed ^ drawn, patch, None).await;
         Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
     };
     let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, 0);
     let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, 0).sparing(ask.spared());
     let window = tail.lock().await.window.clone();
     let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
-    let (mut heard, mut slowly) = (false, false);
+    let (mut heard, mut slowly, mut early) = (false, false, Vec::new());
     let (candidate, judged) = loop {
         let mut candidate =
             twin("candidate", 0xd4, patch).await.sharing(&late, if slowly { until } else { 0 }).expecting(&ask.accept);
@@ -625,7 +688,11 @@ async fn history(seed: u64) -> Outcome {
         unpatched.know_itself().await;
         let sways = unpatched.swayed();
         let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
-        assert!(agreed.is_empty(), "every visitor gave the shop its time");
+        early.extend(
+            agreed.iter().map(|(no, c)| {
+                format!("{no} {:?} beside {:?}: {:?}", acts[*no as usize], crowd[*no as usize], c.diffs)
+            }),
+        );
         unpatched.know(&ask, &mut candidate).await;
         let doubt = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
         if let Some(doubt) = &doubt {
@@ -637,8 +704,8 @@ async fn history(seed: u64) -> Outcome {
             heard = true;
         }
         let judged = verdict(&ask, &unpatched, &candidate);
-        let early = doubt.is_some() && late.unpatched();
-        if slowly || judged.against.is_empty() || !early && hurried(&ask, &unpatched, &candidate).is_empty() {
+        let known = doubt.is_some() && late.unpatched();
+        if slowly || judged.against.is_empty() || !known && hurried(&ask, &unpatched, &candidate).is_empty() {
             break (candidate, judged);
         }
         slowly = true;
@@ -646,7 +713,11 @@ async fn history(seed: u64) -> Outcome {
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, heard, slowly, wrong: Vec::new() };
+    let mut out = Outcome { patch, fine, heard, slowly, beside, wrong: Vec::new() };
+    if !early.is_empty() {
+        out.wrong
+            .push(format!("every visitor gave the shop its time, and the witness differed for a moment: {early:?}"));
+    }
     if !unpatched.control.changed.is_empty() {
         out.wrong.push(format!("the witness differs: {}", unpatched.control.summary()["changes"]));
     }
@@ -658,7 +729,16 @@ async fn history(seed: u64) -> Outcome {
     let told = |no: &u64| {
         let (changed, unsteady) = (candidate.changed.get(no), candidate.unsteady.get(no));
         let [changed, unsteady] = [changed, unsteady].map(|c| c.map(|c| &c.diffs));
-        format!("{no} {:?} changed {changed:?} unsteady {unsteady:?}", acts[*no as usize])
+        let spared = unpatched.without.as_ref().and_then(|w| w.changed.get(no)).map(|c| &c.diffs);
+        let i = *no as usize;
+        let after =
+            order.iter().position(|o| *o == i).and_then(|at| order[..at].iter().rfind(|o| !acts[**o].1.reads()));
+        let beside = crowd[i].map(|(from, until)| format!(" beside {from}..{until}, done after {after:?}"));
+        format!(
+            "{no} {:?}{} changed {changed:?} unsteady {unsteady:?} without the attack {spared:?}",
+            acts[i],
+            beside.unwrap_or_default()
+        )
     };
     // News that came too early are looked into only when they alone speak against the patch.
     let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
@@ -692,17 +772,21 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         })
     });
     let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
+    let mut beside = [0; 3];
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
         heard[0] += usize::from(o.heard);
         heard[1] += usize::from(o.slowly);
+        beside.iter_mut().zip(o.beside).for_each(|(all, one)| *all += one);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
     let took = began.elapsed().as_secs_f64();
     println!(
-        "{} histories in {took:.0} s, {heard:?} with a second witness and a second try; [refused, fine]: {kinds:?}",
+        "{} histories in {took:.0} s, {heard:?} with a second witness and a second try, {beside:?} pages read beside a \
+         write, before it although they came later, and behind it although they came earlier; [refused, fine]: {kinds:?}",
         seeds.len()
     );
+    assert!(beside[1].min(beside[2]) >= seeds.len() / 4, "too few pages were read beside a write: {beside:?}");
     assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
 }
