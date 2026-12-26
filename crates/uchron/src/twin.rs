@@ -100,6 +100,10 @@ const COOKIE: &[u8] = b"set-cookie";
 const IN_VAIN: usize = 50;
 /// And after so many, none is asked for again.
 const TIRED: usize = 200;
+/// On so many pages of a kind the same sort of difference has to stay, however long they are given, before it is taken
+/// as it is on the next ones. Somebody who sets three hundred prices changes every page of a store, and each of them
+/// otherwise.
+const SAME_SORT: usize = 3;
 
 /// A request whose answer from this machine differs from the original's in a way nothing explains.
 #[derive(Clone)]
@@ -420,6 +424,8 @@ pub struct Twin {
     stubborn: HashSet<(String, String)>,
     /// The same, with the kind of page it was found on.
     stubborn_on: HashSet<(String, Pair)>,
+    /// On how many pages of a kind such a sort of difference stayed.
+    stubborn_sorts: HashMap<(String, Pair), usize>,
     /// Answers in which this twin was found to tell what the one spared the attack told, so that large pages are held
     /// against each other once and not at every look.
     pub as_spared: Slot<HashMap<u64, Two>>,
@@ -506,6 +512,22 @@ fn visitor(req: &Request) -> Vec<&[u8]> {
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
 }
 
+/// What a difference looks like whatever the numbers are: one price for another.
+fn sort(d: &Diff) -> Pair {
+    let shape = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c.is_ascii_digit() {
+                true if out.ends_with('#') => {}
+                true => out.push('#'),
+                false => out.push(c),
+            }
+        }
+        out
+    };
+    (shape(&d.was), shape(&d.now))
+}
+
 /// Whether two differences are about the same part of the original's answer, as far as that can be told: either tells
 /// some of the other's words, or the original told nothing there.
 fn touch(a: &Diff, b: &Diff) -> bool {
@@ -540,6 +562,7 @@ impl Twin {
             moves: HashMap::new(),
             stubborn: HashSet::new(),
             stubborn_on: HashSet::new(),
+            stubborn_sorts: HashMap::new(),
             as_spared: Slot::default(),
             in_vain: 0,
             late: Arc::default(),
@@ -1134,8 +1157,12 @@ impl Twin {
     /// Whether nothing differs but what somebody expects, or what such a page went on telling however often it was asked
     /// for.
     fn fits(&self, rec: &Record, told: &Told) -> bool {
+        let kind = report::kind(&rec.request.target);
+        // The witness has to be sure of every single one.
+        let stays = |d: &Diff| self.stubborn_sorts.get(&(kind.clone(), sort(d))).is_some_and(|n| *n >= SAME_SORT);
         let known = |d: &Diff| {
-            self.stubborn_on.contains(&(report::kind(&rec.request.target), pair(d)))
+            self.stubborn_on.contains(&(kind.clone(), pair(d)))
+                || !self.leads() && stays(d)
                 || self.as_expected(rec, std::slice::from_ref(d))
         };
         told.out.diffs.is_empty() || rec.fate != Fate::Unknown && told.out.diffs.iter().all(known)
@@ -1702,6 +1729,9 @@ impl Twin {
             let stubborn: Vec<Pair> =
                 best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)).collect();
             self.stubborn_on.extend(stubborn.iter().map(|p| (page.clone(), p.clone())));
+            let sorts: HashSet<Pair> =
+                best.told.out.diffs.iter().filter(|d| best.always.contains(&pair(d))).map(sort).collect();
+            sorts.into_iter().for_each(|s| *self.stubborn_sorts.entry((page.clone(), s)).or_default() += 1);
             self.stubborn.extend(stubborn);
         }
         Ok(best.told)
