@@ -13,12 +13,12 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 /// What is known of how the server answered a request.
@@ -96,8 +96,6 @@ pub fn beginning(journal: &Path) -> PathBuf {
 
 /// No request is inside for longer: the server has five minutes to answer, and the clock is asked before and after.
 const LONGEST: f64 = 330.0;
-/// How many requests somebody who sets out on a replay looks back for what visitors wrote. That takes about a second.
-const RECALLED: u64 = 100_000;
 /// How many bytes of the journal one turn of a replay may take, unless a single request is larger.
 const TURN: usize = 64 << 20;
 
@@ -164,8 +162,30 @@ pub struct Tail {
     whole: u64,
     /// The latest time any machine told, for a request whose own time is not known.
     latest: f64,
-    /// What visitors had written before some request, for the next one who asks for the same.
-    written: (u64, Arc<HashSet<u64>>),
+    pub written: Written,
+}
+
+/// The codes that visitors wrote, as hashes, and in which request first. A clone sees the same.
+#[derive(Default, Clone)]
+pub struct Written(Arc<RwLock<HashMap<u64, u64>>>);
+
+impl Written {
+    fn add(&self, no: u64, part: &[u8]) {
+        let mut codes = names::codes(part).peekable();
+        if codes.peek().is_some() {
+            let mut all = self.0.write().unwrap_or_else(|e| e.into_inner());
+            codes.for_each(|code| _ = all.entry(names::hash(&code)).or_insert(no));
+        }
+    }
+
+    /// Whether somebody wrote this code before that request.
+    pub fn before(&self, no: u64, code: &[u8]) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&names::hash(code)).is_some_and(|first| *first < no)
+    }
+
+    fn forget_before(&self, no: u64) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).retain(|_, first| *first >= no);
+    }
 }
 
 fn bad(why: impl Into<String>) -> io::Error {
@@ -221,7 +241,7 @@ impl Tail {
             begun: 0,
             whole: 0,
             latest: 0.0,
-            written: (u64::MAX, Arc::default()),
+            written: Written::default(),
         };
         match std::fs::read(beginning(path)) {
             Ok(base) => {
@@ -260,6 +280,7 @@ impl Tail {
         self.begun = p.line;
         self.entries.drain(..(p.next - self.first) as usize);
         self.first = p.next;
+        self.written.forget_before(p.next);
         punch(&File::options().write(true).open(path)?, p.line)?;
         Ok(gone)
     }
@@ -307,7 +328,9 @@ impl Tail {
                     };
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
-                        halves.0 = Some(half)
+                        halves.0 = Some(half);
+                        self.written.add(no, v["u"].as_str().unwrap_or_default().as_bytes());
+                        self.written.add(no, &body(&v["b"])?);
                     } else {
                         halves.1 = Some(half)
                     }
@@ -464,20 +487,6 @@ impl Tail {
         let early =
             move |e: &Entry| !e.writes && e.fate == Fate::Answered && e.beside.is_some_and(|(since, _)| since <= no);
         (no + 1..until).filter(move |n| self.entry(*n).is_some_and(early))
-    }
-
-    /// The codes that visitors wrote in the last of the requests before `no`, as hashes.
-    pub fn written_before(&mut self, no: u64) -> io::Result<Arc<HashSet<u64>>> {
-        if self.written.0 != no {
-            let mut codes = HashSet::new();
-            for no in no.saturating_sub(RECALLED).max(self.first)..no.min(self.complete) {
-                let q = self.line(self.entry(no).and_then(|e| e.question))?;
-                let written = [q["u"].as_str().unwrap_or_default().as_bytes(), &body(&q["b"])?];
-                written.into_iter().for_each(|part| codes.extend(names::codes(part).map(|code| names::hash(&code))));
-            }
-            self.written = (no, Arc::new(codes));
-        }
-        Ok(self.written.1.clone())
     }
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.

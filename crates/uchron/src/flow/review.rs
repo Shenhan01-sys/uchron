@@ -252,6 +252,31 @@ async fn a_read_beside_a_write_that_is_not_whole_yet_is_not_held_against_the_wit
     assert!(witness.changed.is_empty(), "the shop told what it told then: {:?}", told(&witness));
 }
 
+/// Two lines that begin with the same word. Somebody reads the first before both of them are changed, and the second behind.
+#[tokio::test]
+async fn half_a_page_is_right_in_two_places_though_a_word_stands_in_both() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>{first}</p><p>{second}</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists("now a", "thing b"),
+        "/" if shop.changes == 1 => lists("thing c", "thing b"),
+        "/" => lists("thing c", "now d"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("two");
+    day.asks(0, "/note", "x", false);
+    day.asks(1, "/", "", false);
+    day.saved(0, Some((1, 2)));
+    day.asks(2, "/note", "x", false);
+    day.told(1, &lists("now a", "now d"), Some((0, 3)));
+    day.saved(2, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
 /// A shop that puts a page away when it is read, and throws it away with every order. Somebody reads while an order is
 /// taken, and is answered after it: their page is put away behind the order, and stays.
 #[tokio::test]
@@ -455,7 +480,7 @@ async fn a_page_that_is_stale_at_first_is_looked_into_when_its_second_turned_as_
     let stale: Rules = |shop, req| match req.method.as_str() {
         "GET" => {
             shop.asked += 1;
-            week(shop.changes - u64::from(shop.asked == 1), shop.now)
+            week(shop.changes.saturating_sub(u64::from(shop.asked == 1)), shop.now)
         }
         _ => plain(shop, req),
     };
@@ -681,3 +706,7 @@ async fn an_undo_that_goes_on_after_a_lost_answer_does_nothing_twice() {
     }
     assert_eq!(old.shop.lock().unwrap().changes, 1, "the visitor wrote one note");
 }
+
+mod held;
+mod numbers;
+mod second;

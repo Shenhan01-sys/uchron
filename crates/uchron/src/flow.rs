@@ -17,7 +17,7 @@ pub use exam::Exam;
 use crate::{
     Res,
     compare::{Diff, Window},
-    gate::{self, Gate, Held, Upstream},
+    gate::{self, AIR, Gate, Held, PATIENCE, Shut, TRIES, Upstream},
     http1::Request,
     judge::{Judged, Without, judge, numbers},
     names::Tokens,
@@ -666,6 +666,18 @@ pub struct Flow {
     trouble: std::sync::Mutex<Option<String>>,
 }
 
+/// What the old machine calls the things that visitors know by the names of the one that answers now. That had them in the
+/// place of the old one's.
+fn names_for_undo(up: &Upstream, current: &Upstream) -> Tokens {
+    let mut learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let since = current.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (first, now) in since {
+        let old = learned.get(&first).cloned().unwrap_or(first);
+        learned.entry(now).or_insert(old);
+    }
+    learned
+}
+
 impl Flow {
     /// `kept` is the machine that a swap of an earlier gate replaced, when it still waits.
     pub fn new(name: String, gate: Arc<Gate>, virt: Virt, tail: Tail, dir: &Path, kept: Option<Kept>) -> Self {
@@ -693,6 +705,13 @@ impl Flow {
         let mut t = self.tail.lock().await;
         t.poll()?;
         Ok(t.clean)
+    }
+
+    /// How many requests came by now, whole or not: whoever is as far as [`Flow::complete`] may still be far behind them.
+    async fn numbered(&self) -> Res<u64> {
+        let mut t = self.tail.lock().await;
+        t.poll()?;
+        Ok(t.next)
     }
 
     /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is
@@ -1371,8 +1390,8 @@ impl Flow {
         let mut held = None;
         unpatched.know_itself().await;
         if !unpatched.control.changed.is_empty() && unpatched.control.askable() {
-            self.overtake(unpatched, candidate.as_deref_mut()).await?;
-            let (looked, for_it) = self.gate.hold(|| self.last_look(up, unpatched, candidate)).await;
+            let closed = self.shut_behind(unpatched, candidate.as_deref_mut()).await?;
+            let (looked, for_it) = self.gate.held(closed, || self.last_look(up, unpatched, candidate)).await;
             held = Some(for_it);
             if let Err(why) = looked? {
                 return Ok((Some(why), held));
@@ -1403,9 +1422,9 @@ impl Flow {
                 .to_string();
         for _ in 0..LAST_MOMENTS {
             // While the patch was weighed, and another twin heard, people went on.
-            self.overtake(unpatched, Some(candidate)).await?;
+            let closed = self.shut_behind(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
-            let (came, held) = self.gate.hold(|| self.last_moment(ask, up, c, k, kept)).await;
+            let (came, held) = self.gate.held(closed, || self.last_moment(ask, up, c, k, kept)).await;
             if longest.as_ref().is_none_or(|l| l.whole() < held.whole()) {
                 longest = Some(held);
             }
@@ -1483,6 +1502,20 @@ impl Flow {
         Ok(Last::In)
     }
 
+    /// Shuts the gate as soon as the twins have caught up with live traffic. It is opened again while a request inside takes
+    /// long, as in `Gate::hold`, and the twins go on with the others then.
+    async fn shut_behind(&self, unpatched: &mut Unpatched, mut candidate: Option<&mut Twin>) -> Res<Shut<'_>> {
+        for _ in 0..TRIES {
+            self.overtake(unpatched, candidate.as_deref_mut()).await?;
+            if let Some(shut) = self.gate.shut_within(PATIENCE).await {
+                return Ok(shut);
+            }
+            tokio::time::sleep(AIR).await;
+        }
+        self.overtake(unpatched, candidate).await?;
+        Ok(self.gate.shut().await)
+    }
+
     /// Replays until the twins are as good as up to date with live traffic.
     async fn overtake(&self, unpatched: &mut Unpatched, candidate: Option<&mut Twin>) -> Res<()> {
         let patched = candidate.as_ref().map_or(u64::MAX, |c| c.next);
@@ -1509,6 +1542,10 @@ impl Flow {
         if race.live { self.complete().await } else { Ok(race.end.load(SeqCst)) }
     }
 
+    async fn is_over(&self, race: &Race) -> Res<bool> {
+        Ok(race.over(if race.live { self.numbered().await? } else { race.end.load(SeqCst) }))
+    }
+
     /// Replays into one twin until all of them have caught up. The witness goes as far as visitors do, a stride at a
     /// time, and the others as far as the witness.
     async fn keep_up(&self, twin: &mut Twin, race: &Race, lane: usize) -> Res<()> {
@@ -1525,7 +1562,7 @@ impl Flow {
             } else {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            if race.over(self.end_of(race).await?) {
+            if self.is_over(race).await? {
                 return Ok(());
             }
             if race.longer_than(LONGEST) {
@@ -1653,13 +1690,7 @@ impl Flow {
             }
             None => return Err("nothing to undo: no swap waits".into()),
         };
-        // Visitors know the names of the machine that answers now, too, and it had them in the place of the old one's.
-        let mut learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let since = current.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for (first, now) in since {
-            let old = learned.get(&first).cloned().unwrap_or(first);
-            learned.entry(now).or_insert(old);
-        }
+        let learned = names_for_undo(&up, &current);
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, up.clock.port(), from)
             .knowing(learned)
             .reading(self.gate.max_body())
@@ -1703,20 +1734,29 @@ impl Flow {
     }
 
     async fn bring_back(&self, old: &mut Twin, current: &Upstream, ways: &WaysOut) -> Res<Held> {
-        let deadline = Instant::now() + LONGEST;
-        loop {
+        let (deadline, mut tries) = (Instant::now() + LONGEST, 0);
+        let closed = loop {
             let (until, began) = (self.complete().await?, Instant::now());
             old.catch_up(&self.tail, until).await?;
-            if began.elapsed() <= LAP || self.complete().await?.saturating_sub(old.next) <= CAUGHT_UP {
-                break;
+            let behind = self.numbered().await?.saturating_sub(old.next);
+            if began.elapsed() <= LAP && behind < STRIDE || behind <= CAUGHT_UP {
+                // As in `shut_behind`.
+                match tries < TRIES {
+                    true => match self.gate.shut_within(PATIENCE).await {
+                        Some(closed) => break closed,
+                        None => tokio::time::sleep(AIR).await,
+                    },
+                    false => break self.gate.shut().await,
+                }
+                tries += 1;
             }
             if Instant::now() > deadline {
                 return Err("the old machine did not catch up with live traffic within 15 minutes".into());
             }
-        }
+        };
         let (done, held) = self
             .gate
-            .hold(|| async move {
+            .held(closed, || async move {
                 let until = self.complete().await?;
                 match tokio::time::timeout(LAST_LOOK, old.catch_up(&self.tail, until)).await {
                     Ok(done) => done?,

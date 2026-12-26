@@ -4,9 +4,11 @@
 //! as real ones: session codes, form codes, page times, a number and icons drawn anew for every answer, times of day,
 //! account codes that somebody can change, receipts made of the second and of the receipt before, as a commit's hash is,
 //! and news that are only there a moment after the answer. Its visitors do not wait for each other: people read while
-//! somebody else writes. The key comes from the same shop's rules with none of that and no network: which answers the
-//! patch gets wrong, and so whether it may go in. It is told in which order the shop did its work, and uchron is not.
-//! Uchron has to come to the same, through a gate, a journal, three twins and the judge. Only virtax is left out.
+//! somebody else writes, and some of them see a page half as it was before that and half as it was after.
+//!
+//! The key comes from the same shop's rules with none of that and no network: which answers the patch gets wrong, and so
+//! whether it may go in. It is told in which order the shop did its work, and uchron is not. Uchron has to come to the
+//! same, through a gate, a journal, three twins and the judge. Only virtax is left out.
 //!
 //! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
 
@@ -226,6 +228,8 @@ impl Things {
 }
 
 type Page = (u16, Vec<String>);
+/// What one request is answered: a page, or two when it was read half before a write and half behind it.
+type Pages = Vec<Page>;
 
 /// What every request is answered when the attack does or does not come, without anything that is drawn anew, and when
 /// the shop does them in this order. Somebody whose last page failed, and had not failed in `was`, has no slip to send
@@ -235,10 +239,10 @@ fn played(
     order: &[usize],
     patch: Patch,
     attack: bool,
-    was: Option<&[Page]>,
-) -> (Vec<Page>, Things) {
+    was: Option<&[Pages]>,
+) -> (Vec<Pages>, Things) {
     let (mut things, mut without_slip) = (Things::default(), HashSet::new());
-    let mut pages = vec![(0, Vec::new()); acts.len()];
+    let mut pages = vec![Vec::new(); acts.len()];
     for &i in order {
         let (who, act) = &acts[i];
         if !attack && act.of_the_attack() {
@@ -249,12 +253,12 @@ fn played(
             Act::Add(_) | Act::Rename(..) if without_slip.contains(who) => (403, vec!["who are you?".to_string()]),
             _ => things.turn(*who, act, patch, seen),
         };
-        if was.is_some_and(|was| was[i].0 != page.0) {
+        if was.is_some_and(|was| was[i].first().is_none_or(|was: &Page| was.0 != page.0)) {
             without_slip.insert(*who);
         } else {
             without_slip.remove(who);
         }
-        pages[i] = page;
+        pages[i].push(page);
     }
     (pages, things)
 }
@@ -319,11 +323,15 @@ struct Shop {
     patch: Patch,
     wall: Arc<Wall>,
     inside: usize,
+    /// What there was when somebody began to read the front page.
+    begun: Option<Things>,
     /// What it did, one after the other, in the shop that visitors go to. That one takes its time for everything.
     did: Option<Did>,
 }
 
 type Did = Arc<Slot<Vec<String>>>;
+/// How the second half of a page is written down that was read in two.
+const THEN: &str = "then ";
 
 /// A request by which it is known again. Nobody asks for two things at a time, so the first of two alike came first.
 fn known_by(req: &Request) -> String {
@@ -349,6 +357,7 @@ impl Shop {
             patch,
             wall,
             inside: 0,
+            begun: None,
             did,
         }));
         let inside = shop.clone();
@@ -375,11 +384,24 @@ impl Shop {
             if shop.did.is_some() { shop.dice.roll(10) as u64 } else { 0 }
         };
         tokio::time::sleep(Duration::from_millis(busy)).await;
+        let begun = {
+            let mut shop = shop.lock().unwrap();
+            let halves = shop.did.is_some() && req.method == "GET" && req.target == "/" && shop.dice.roll(2) == 0;
+            halves.then(|| {
+                shop.did.iter().for_each(|did| did.lock().unwrap().push(known_by(&req)));
+                (shop.things.clone(), 1 + shop.dice.roll(12) as u64)
+            })
+        };
+        if let Some((_, pause)) = &begun {
+            tokio::time::sleep(Duration::from_millis(*pause)).await;
+        }
         let answer = {
             let mut shop = shop.lock().unwrap();
             if let Some(did) = &shop.did {
-                did.lock().unwrap().push(known_by(&req));
+                let half = if begun.is_some() { THEN } else { "" };
+                did.lock().unwrap().push(format!("{half}{}", known_by(&req)));
             }
+            shop.begun = begun.map(|(things, _)| things);
             let alone = shop.inside < 2;
             shop.inside = shop.inside.saturating_sub(1);
             match alone && (shop.patch == Patch::Nothing || shop.began.elapsed() >= STARTS) {
@@ -427,6 +449,11 @@ impl Shop {
             }
             None => (403, vec!["who are you?".to_string()]),
         };
+        if let Some((mut begun, act)) = self.begun.take().zip(act.as_ref()) {
+            let (_, first) = begun.turn(who, act, self.patch, 0);
+            let half = 1 + first.len() / 2;
+            lines = first.into_iter().take(half).chain(lines.into_iter().skip(half)).collect();
+        }
         match act {
             Some(Act::LogIn) => {
                 // As a framework in PHP does it: in base 64, some of its signs written as three, and good for an hour.
@@ -631,11 +658,17 @@ async fn history(seed: u64) -> Outcome {
     // The key. The shop did what was asked in this order, which uchron does not know.
     let did = std::mem::take(&mut *did.lock().unwrap());
     let mut left: Vec<Option<String>> = known.into_iter().map(Some).collect();
-    let order: Vec<usize> = did
-        .into_iter()
-        .map(|one| left.iter().position(|k| k.as_ref() == Some(&one)).inspect(|i| left[*i] = None).unwrap())
-        .collect();
-    assert_eq!(order.len(), acts.len());
+    let mut halves: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    for one in did {
+        order.push(match one.strip_prefix(THEN) {
+            Some(then) => halves[then],
+            None => left.iter().position(|k| k.as_ref() == Some(&one)).unwrap(),
+        });
+        left[*order.last().unwrap()] = None;
+        halves.insert(one, *order.last().unwrap());
+    }
+    assert_eq!(order.iter().collect::<HashSet<_>>().len(), acts.len());
     let key = |patch, attack, was| played(&acts, &order, patch, attack, was);
     let crowd: Vec<_> = tail.lock().await.since(0, f64::MIN).map(|r| r.unwrap().beside).collect();
     let company = |i: usize| crowd[i].is_some();
@@ -649,13 +682,18 @@ async fn history(seed: u64) -> Outcome {
     let ((was, attacked), (without, unharmed)) = (key(Patch::Nothing, true, None), key(Patch::Nothing, false, None));
     let (now, _) = key(patch, true, Some(&was));
     let renamed = patch == Patch::Renames && !expected;
-    let wrong: BTreeSet<u64> = (0..acts.len())
-        .filter(|i| !attack.contains(i) && (renamed || now[*i] != without[*i]))
-        .map(|i| i as u64)
-        .collect();
+    let others = || (0..acts.len()).filter(|i| !attack.contains(i));
+    let differ = |i: &usize| now[*i].iter().zip(&without[*i]).filter(|(now, without)| now != without).count();
+    let numbers = |all: Vec<usize>| all.into_iter().map(|i| i as u64).collect::<BTreeSet<u64>>();
+    // Nobody saw of a half page what stands in its other half, and what is in the news a moment after it was written is a
+    // matter of luck.
+    let unsure = |i: &usize| matches!(acts[*i].1, Act::News) && company(*i);
+    let wrong = numbers(others().filter(|i| renamed || !unsure(i) && differ(i) == now[*i].len()).collect());
+    let maybe = numbers(others().filter(|i| renamed || unsure(i) || differ(i) > 0).collect());
     // Which answers of these are wrong is a matter of luck, but some are.
     let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Rolls | Patch::Jams | Patch::Stale);
-    let several = without.iter().zip(&acts).any(|((_, lines), (_, act))| matches!(act, Act::Front) && lines.len() > 2);
+    let several =
+        without.iter().zip(&acts).any(|(p, (_, act))| matches!(act, Act::Front) && p.iter().any(|(_, l)| l.len() > 2));
     // A page that was read beside a write is asked for before it or behind it, and there it may be alone.
     let pairs = || acts.windows(2).zip(1..).filter(|(_, i)| !company(*i)).map(|(two, i)| (two, company(i - 1)));
     let crowded = pairs().any(|(two, c)| !c && two[0].0 != two[1].0 && two.iter().all(|(_, act)| act.reads()));
@@ -664,8 +702,9 @@ async fn history(seed: u64) -> Outcome {
         Patch::Shuffles => several,
         Patch::Jams => crowded,
         Patch::Lags => pairs().any(|(two, _)| matches!(two, [(_, Act::Add(_)), (_, Act::Count)])),
-        _ => !wrong.is_empty(),
+        _ => renamed || others().any(|i| differ(&i) > 0),
     };
+    let unclear = spoilt && wrong.is_empty();
     let fine = !spoilt && attack.iter().all(|i| now[*i] != was[*i]);
 
     // And uchron.
@@ -756,7 +795,7 @@ async fn history(seed: u64) -> Outcome {
     }
     // These stand out where two came at once, or one right after the other. Elsewhere it is a matter of luck.
     let by_chance = matches!(patch, Patch::Jams | Patch::Lags);
-    if judged.against.is_empty() != fine && !(by_chance && fine) {
+    if judged.against.is_empty() != fine && !(by_chance && fine) && !(unclear && !lucky) {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
     let told = |no: &u64| {
@@ -775,7 +814,7 @@ async fn history(seed: u64) -> Outcome {
     };
     // News that came too early are looked into only when they alone speak against the patch.
     let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
-    let extra: Vec<String> = blamed.difference(&wrong).filter(|no| !moot(no)).map(told).collect();
+    let extra: Vec<String> = blamed.difference(&maybe).filter(|no| !moot(no)).map(told).collect();
     let missed: Vec<String> = wrong.difference(&blamed).map(told).collect();
     let by_luck = by_chance || matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Stale);
     if !extra.is_empty() && !by_luck || !missed.is_empty() && !lucky {

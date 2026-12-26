@@ -11,7 +11,7 @@ use crate::{
     secrets::unescaped,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -28,13 +28,16 @@ pub struct Names {
     since: HashMap<Vec<u8>, u64>,
     /// This twin's names, and the original's.
     theirs: Tokens,
+    /// Codes that the original and this twin told alike, as hashes: from before the point, or put there by a visitor. Each
+    /// is its own name, and never one for something else.
+    alike: HashSet<u64>,
 }
 
 impl Names {
     pub fn knowing(mine: Tokens) -> Self {
         let theirs = mine.iter().map(|(x, y)| (y.clone(), x.clone())).collect();
         let since = mine.keys().map(|x| (x.clone(), BEFORE)).collect();
-        Names { mine, since, theirs }
+        Names { mine, since, theirs, alike: HashSet::new() }
     }
 
     pub fn mine(&self) -> &Tokens {
@@ -58,10 +61,24 @@ impl Names {
     /// Where the original told `x` and this twin `y`, visitors will come with `x`, and the twin must get `y` if that is a
     /// name for the same thing. Whether it is, is not known, so in the twin's answers `y` stays what it is.
     pub fn lend(&mut self, x: Vec<u8>, y: Vec<u8>, no: u64) {
+        if self.is_itself(&x) || self.is_itself(&y) {
+            return;
+        }
         for (x, y) in beginnings(&x, &y).chain([(x.clone(), y.clone())]) {
             self.since.entry(x.clone()).or_insert(no);
             self.mine.entry(x).or_insert(y);
         }
+    }
+
+    /// Remembers what both told in their answers to one question.
+    pub fn told_alike(&mut self, theirs: &[u8], mine: &[u8]) {
+        let of_mine: HashSet<&[u8]> = if theirs == mine { HashSet::new() } else { long_words(mine).collect() };
+        let both = long_words(theirs).filter(|code| theirs == mine || of_mine.contains(code));
+        self.alike.extend(both.map(hash));
+    }
+
+    fn is_itself(&self, code: &[u8]) -> bool {
+        self.alike.contains(&hash(code))
     }
 
     /// Whether the original's name was known from the start.
@@ -89,6 +106,7 @@ impl Names {
         }
         match self.theirs.get(y) {
             Some(other) if other != x => Err(other.clone()),
+            _ if self.is_itself(x) || self.is_itself(y) => Err(y.to_vec()),
             _ if self.since.get(x).is_some_and(|since| *since != no) => Err(y.to_vec()),
             _ => Ok(true),
         }
@@ -104,6 +122,13 @@ pub fn codes(part: &[u8]) -> impl Iterator<Item = Vec<u8>> {
     let mut all = of(part);
     all.extend(plain.iter().flat_map(|plain| of(plain.as_bytes())));
     all.into_iter()
+}
+
+/// The words of an answer that may be codes, found in one go: letters and digits, long enough, and both of them in it.
+fn long_words(page: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mixed = |w: &&[u8]| w.iter().any(u8::is_ascii_digit) && w.iter().any(u8::is_ascii_alphabetic);
+    page.split(move |b| !word(b)).filter(|w| w.len() >= CODE).filter(mixed)
 }
 
 pub fn hash(code: &[u8]) -> u64 {
@@ -142,6 +167,19 @@ mod tests {
         assert_eq!(n.mine()[&fourth], mine_4, "and the names stay as they were");
         assert_eq!(n.mine()[&fifth[..10]], mine_5[..10], "short names are known as well");
         assert_eq!(n.learn(fourth, commit('e'), 9), Err(commit('e')), "a commit has one name");
+    }
+
+    #[test]
+    fn a_code_that_both_told_alike_is_no_name_for_another() {
+        let mut n = Names::default();
+        let (honest, fraud, drawn) =
+            (word("order00000000000001"), word("order00000000000002"), word("other0000000000000x"));
+        n.told_alike(b"<p>newest: order00000000000001</p>", b"<li>order00000000000001, other0000000000000y</li>");
+        assert_eq!(n.learn(fraud.clone(), honest.clone(), 3), Err(honest.clone()), "it is there, and is another order");
+        assert_eq!(n.learn(honest.clone(), drawn.clone(), 4), Err(drawn.clone()));
+        n.lend(fraud.clone(), honest, 5);
+        assert!(n.mine().is_empty());
+        assert_eq!(n.learn(fraud, drawn, 6), Ok(()));
     }
 
     #[test]

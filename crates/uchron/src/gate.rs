@@ -30,7 +30,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -130,10 +130,22 @@ struct Stream {
     moved: watch::Receiver<()>,
 }
 
+/// How long everybody waits for the requests inside before the gate is opened again, how long it is open then, and how
+/// often that is done.
+pub const PATIENCE: Duration = Duration::from_secs(3);
+pub const AIR: Duration = Duration::from_secs(6);
+pub const TRIES: usize = 7;
+
 /// How long a hold waited for the requests inside to finish, and how long it kept the gate closed.
 pub struct Held {
     pub waited: Duration,
     pub held: Duration,
+}
+
+/// The closed gate. It opens when this is dropped.
+pub struct Shut<'a> {
+    closed: RwLockWriteGuard<'a, ()>,
+    asked: Instant,
 }
 
 impl Held {
@@ -345,10 +357,19 @@ impl Gate {
     /// Closes the gate at a quiet moment: waits for every request inside to finish, lets no new one start, then
     /// starts `work` and opens again when it is done. Visitors only wait; none is turned away. The work is made only
     /// once the gate is closed, so a timer in it counts from then.
+    ///
+    /// While a request inside takes long, everybody who comes would wait for it, and that can be a report of half a minute
+    /// that one of them asked for. So the gate opens again after a while, and it is tried anew. The last time it stays
+    /// closed: in some places there is always one inside.
     pub async fn hold<F: Future>(&self, work: impl FnOnce() -> F) -> (F::Output, Held) {
-        let asked = Instant::now();
-        let closed = self.order.write().await;
-        self.held(closed, asked, work).await
+        for _ in 0..TRIES {
+            if let Some(shut) = self.shut_within(PATIENCE).await {
+                return self.held(shut, work).await;
+            }
+            sleep(AIR).await;
+        }
+        let shut = self.shut().await;
+        self.held(shut, work).await
     }
 
     /// The same for work nobody waits for: when the requests inside are not done within `patience`, it is left for
@@ -358,18 +379,25 @@ impl Gate {
         patience: Duration,
         work: impl FnOnce() -> F,
     ) -> Option<(F::Output, Held)> {
-        let asked = Instant::now();
-        let closed = timeout(patience, self.order.write()).await.ok()?;
-        Some(self.held(closed, asked, work).await)
+        let shut = self.shut_within(patience).await?;
+        Some(self.held(shut, work).await)
     }
 
-    async fn held<F: Future>(
-        &self,
-        closed: RwLockWriteGuard<'_, ()>,
-        asked: Instant,
-        work: impl FnOnce() -> F,
-    ) -> (F::Output, Held) {
-        let shut = Instant::now();
+    /// Closes the gate, however long the requests inside still take.
+    pub async fn shut(&self) -> Shut<'_> {
+        let asked = Instant::now();
+        Shut { closed: self.order.write().await, asked }
+    }
+
+    /// The same when they are done within `patience`; or else the gate is open again.
+    pub async fn shut_within(&self, patience: Duration) -> Option<Shut<'_>> {
+        let asked = Instant::now();
+        Some(Shut { closed: timeout(patience, self.order.write()).await.ok()?, asked })
+    }
+
+    /// Does the work behind the closed gate, and opens it.
+    pub async fn held<F: Future>(&self, shut: Shut<'_>, work: impl FnOnce() -> F) -> (F::Output, Held) {
+        let (Shut { closed, asked }, shut) = (shut, Instant::now());
         let g0 = self.since();
         let out = work().await;
         let held = shut.elapsed();

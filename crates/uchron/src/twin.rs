@@ -11,7 +11,7 @@ use crate::{
     http1::{Request, Response},
     judge::Blow,
     names::{self, Names, Tokens, hash, renamed},
-    record::{Fate, Record, Tail},
+    record::{Fate, Record, Tail, Written},
     report,
     rules::Rule,
     ways::{self, Moments, Pair, Sways, Unrest, pair},
@@ -96,8 +96,6 @@ const KNOCKS: u64 = 1000;
 const AHEAD: u64 = 8;
 /// How many codes the witness draws beforehand.
 const DRAWS: usize = 3;
-/// How the label of a cookie's value begins.
-const COOKIE: &[u8] = b"set-cookie";
 /// After so many answers that stayed different however long they were given, no other is given any time.
 const IN_VAIN: usize = 50;
 /// And after so many, none is asked for again.
@@ -134,6 +132,22 @@ impl Change {
 /// The kind of page a request asks for, when it only reads.
 fn page(req: &Request) -> Option<String> {
     (!gate::writes(&req.method)).then(|| report::kind(&req.target))
+}
+
+/// Whether an answer is a page, or data, and no part of how pages look.
+fn tells_things(res: &Response) -> bool {
+    let kind = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).to_ascii_lowercase()).unwrap_or_default();
+    let looks = ["image/", "font/", "video/", "audio/", "text/css", "javascript", "octet-stream"];
+    !looks.iter().any(|look| kind.contains(look))
+}
+
+/// The same question from somebody whom nobody knows. What an application puts away for everybody it puts away for them
+/// too, but a message that is told once, or a form's code that is good until the form is opened again, stays as it is.
+fn from_a_stranger(req: &Request) -> Request {
+    const WHOSE: [&str; 4] = ["cookie", "authorization", "if-none-match", "if-modified-since"];
+    let headers = req.headers.iter().filter(|(k, _)| !WHOSE.contains(&k.to_ascii_lowercase().as_str())).cloned();
+    Request { headers: headers.collect(), ..req.clone() }
 }
 
 /// A question for a page that is not there, at the same host.
@@ -273,7 +287,8 @@ struct Trying {
 
 /// A read that stood before a write it ran beside, and may still have been at work after it. Many an application puts away
 /// what it found for the next one who asks, and throws all of that away with a write. What was put away after that
-/// stays, and the next pages tell it. So the read is asked once more behind the write, and nobody looks at the answer.
+/// stays, and the next pages tell it. So the page is asked for once more behind the write, by a stranger, and nobody looks
+/// at the answer.
 struct Trace {
     no: u64,
     /// It ran beside the writes before this number, and was answered then.
@@ -341,6 +356,7 @@ impl Shown {
 }
 
 /// One answer of this machine, compared with the original's.
+#[derive(Clone)]
 struct Told {
     out: Outcome,
     /// The same differences before what is known to be none was left out.
@@ -415,6 +431,25 @@ fn much(told: &Told) -> (usize, usize) {
     (told.out.diffs.iter().map(words).sum(), told.out.diffs.len())
 }
 
+/// An answer, where the clock was held for it, and how it and those in the other seconds of the request differed.
+type Asked = (Told, f64, Vec<Vec<Diff>>);
+
+/// Leaves out what differs only because the second turned in the middle of the original's page. One part of it tells the
+/// second before then, and another the one after, and a clock that is held tells no page like that. But every part was
+/// told right in a second of its own.
+fn as_it_turned(rec: &Record, asked: &[Vec<Diff>], told: &mut Told) {
+    let turned = rec.t1.floor() - rec.t0.floor();
+    let there = |d: &Diff, diffs: &[Diff]| diffs.iter().any(|e| e.was == d.was && e.at.touches(d.at) != Some(false));
+    let wrong = |d: &Diff| {
+        let right = compare::as_time_goes(d, turned) && asked.iter().any(|diffs| !there(d, diffs));
+        !right && !compare::as_time_runs_out(d, turned)
+    };
+    let all = told.out.diffs.len();
+    told.out.diffs.retain(wrong);
+    told.raw.retain(wrong);
+    told.out.times += (all - told.out.diffs.len()) as u64;
+}
+
 /// Whether an answer differs as another did, but for parts that it lacks and the other had. "Task created", says a page
 /// once and never again, so a twin that is asked the same again does not say it any more. The visitor was told.
 fn said_once(before: &Told, again: &Told) -> bool {
@@ -466,7 +501,9 @@ pub struct Twin {
     /// mean the same to every machine, so none is another machine's name for anything.
     written: Slot<HashSet<u64>>,
     /// The same of what the journal holds from before this twin set out.
-    written_before: Arc<HashSet<u64>>,
+    written_before: Written,
+    /// The first request it was to replay.
+    set_out: u64,
     /// What this machine makes anew for every answer, so that it tells nothing, and the kinds of page where it does.
     restless: HashMap<Habit, HashSet<String>>,
     /// Words that changed places between two of its answers to one question, by the kind of page.
@@ -576,6 +613,12 @@ fn joined<'a>(told: impl IntoIterator<Item = &'a Response>) -> Response {
     all
 }
 
+/// Whether an answer gives this code as a cookie, whatever name that has.
+fn gives_as_cookie(res: &Response, code: &[u8]) -> bool {
+    let mut cookies = res.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+    cookies.any(|(_, v)| names::codes(v).any(|c| c == code))
+}
+
 /// Whose request it is, as far as the request tells: the same cookie and credentials mean the same visitor.
 fn visitor(req: &Request) -> Vec<&[u8]> {
     let named = |k: &str| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization");
@@ -598,9 +641,12 @@ fn sort(d: &Diff) -> Pair {
     (shape(&d.was), shape(&d.now))
 }
 
-/// Whether two differences are about the same part of the original's answer, as far as that can be told: either tells
+/// Whether two differences are about the same part of the original's answer. Where that is not known, whether either tells
 /// some of the other's words, or the original told nothing there.
 fn touch(a: &Diff, b: &Diff) -> bool {
+    if let Some(touches) = a.at.touches(b.at) {
+        return touches;
+    }
     let words: HashSet<&str> = a.was.split_whitespace().collect();
     a.was == b.was || b.was.split_whitespace().any(|w| words.contains(w))
 }
@@ -629,7 +675,8 @@ impl Twin {
             clock,
             names: Slot::new(Names::default()),
             written: Slot::default(),
-            written_before: Arc::default(),
+            written_before: Written::default(),
+            set_out: next,
             restless: HashMap::new(),
             moves: HashMap::new(),
             stubborn: HashSet::new(),
@@ -872,16 +919,19 @@ impl Twin {
 
     /// Before a machine that was just patched gets the write `no`, it is asked for a page until it is up: the last one that
     /// somebody asked for before, for that leaves nothing behind which is not there already, or one that is not there.
-    async fn knock(&self, no: u64, tail: &Mutex<Tail>) -> io::Result<()> {
+    async fn knock(&mut self, no: u64, tail: &Mutex<Tail>) -> io::Result<()> {
         let page = {
             let tail = tail.lock().await;
             let read = |no: &u64| tail.whether(*no, |writes, fate| !writes && fate == Fate::Answered);
-            match (no.saturating_sub(KNOCKS)..no).rev().find(read) {
-                Some(read) => tail.record(read)?,
-                None => tail.record(no)?.map(|like| Record { request: no_page(&like.request), writes: false, ..like }),
-            }
+            let page = (no.saturating_sub(KNOCKS)..no).rev().find(read).map(|read| tail.record(read)).transpose()?;
+            let page = page.flatten().map(|page| from_a_stranger(&page.request));
+            tail.record(no)?.map(|at| {
+                let request = page.unwrap_or_else(|| no_page(&at.request));
+                Record { request, writes: false, ..at }
+            })
         };
         if let Some(page) = page {
+            self.set_clock(held(&page)).await?;
             self.deliver(&page).await;
         }
         Ok(())
@@ -897,22 +947,26 @@ impl Twin {
     /// are only passed on to, one by one, is never sure of a read that ran beside a write.
     async fn ask_as(&self, rec: &Record, window: &Window, trial: bool) -> Told {
         let unsure = self.passes_on.is_some() && rec.beside.is_some();
+        self.heed_written(&rec.request);
         let sent = Instant::now();
         let (res, lost) = self.deliver(rec).await;
         let (answer, read) = (sent.elapsed(), Instant::now());
         let (mut out, mut unknown) = (compare::answers(&rec.response, &res, window), Vec::new());
         {
             let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            if tells_things(&rec.response) {
+                names.told_alike(&rec.response.plain(), &res.plain());
+            }
             let text = |code: &[u8]| String::from_utf8_lossy(code).into_owned();
             let mut others: Vec<Diff> = Vec::new();
             let mut short = Tokens::new();
             for code in out.codes.drain(..) {
-                let Code { was, now, label } = &code;
+                let Code { was, now, .. } = &code;
                 if names.mine().get(was) != Some(now) && (self.wrote(&names, was) || self.wrote(&names, now)) {
                     others.push(Diff::of_code(&code));
                     continue;
                 }
-                let cookie = label.as_ref().is_some_and(|l| l.starts_with(COOKIE));
+                let cookie = gives_as_cookie(&res, now);
                 if trial || unsure && !cookie {
                     match names.would_learn(was, now, rec.no) {
                         Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
@@ -966,7 +1020,7 @@ impl Twin {
     /// Whether a visitor wrote this code, before anybody told one of them a name for it.
     fn wrote(&self, names: &Names, code: &[u8]) -> bool {
         let here = || self.written.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash(code));
-        here() || self.written_before.contains(&hash(code)) && !names.knew(code)
+        here() || self.written_before.before(self.set_out, code) && !names.knew(code)
     }
 
     fn show(&self, code: Vec<u8>, label: Option<Vec<u8>>) {
@@ -1330,7 +1384,7 @@ impl Twin {
     /// Whoever stood here may have left something behind the writes that come next.
     fn leaves_a_trace(&mut self, rec: &Record) {
         if let Some((_, until)) = rec.beside.filter(|_| !self.past_all(rec)) {
-            self.traces.push(Trace { no: rec.no, until, t1: rec.t1, request: rec.request.clone() });
+            self.traces.push(Trace { no: rec.no, until, t1: rec.t1, request: from_a_stranger(&rec.request) });
         }
     }
 
@@ -1382,12 +1436,13 @@ impl Twin {
             !twin.fits(rec, told)
         };
         let mut wrong = differs(self, &mut told);
+        let first = (told.out.diffs.clone(), told.res.clone());
         if wrong {
             self.set_clock(held(rec)).await?;
         }
         for pause in &SETTLING[..if self.in_vain < IN_VAIN { USUAL } else { 0 }] {
             if !wrong {
-                return Ok(told);
+                break;
             }
             tokio::time::sleep(*pause).await;
             let mut again = self.ask_as(rec, window, true).await;
@@ -1398,6 +1453,13 @@ impl Twin {
             }
         }
         self.in_vain += usize::from(wrong);
+        let (diffs, res) = first;
+        if diffs.iter().any(|d| !told.out.diffs.contains(d)) {
+            // That is as good as a page that everybody saw: what was wrong at first has to be looked into.
+            let rec = Record { response: theirs, ..rec.clone() };
+            let now = Told { raw: told.out.diffs.clone(), ..told.clone() };
+            self.wrong_at_first(&rec, &now, diffs.clone(), diffs, res);
+        }
         Ok(told)
     }
 
@@ -1538,7 +1600,7 @@ impl Twin {
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
         for Code { was, now, label } in told.names.drain(..) {
             // As in any other answer: a code that the witness told as well is none that is drawn anew.
-            let cookie = label.as_ref().is_some_and(|l| l.starts_with(COOKIE));
+            let cookie = gives_as_cookie(&told.res, &now);
             if !cookie && self.believes().is_some_and(|w| !names.knew(&was) && !Shown::has(&w.codes, &was)) {
                 continue;
             }
@@ -1785,8 +1847,15 @@ impl Twin {
         self.at_write = None;
         self.count(rec.no, &told);
         if let Some(anyway) = self.passes_on {
-            // The one thing asked of it twice: a page that was made right as a second, and with it a minute, turned.
+            // Two things are asked of it twice: a page that was made right as a second, and with it a minute, turned, and one
+            // that tells codes and was read beside a write. A code that is another now was drawn for this page, as that of
+            // a form is, and visitors come back with it. One that is the same may be of something else than theirs.
             let told = if rec.writes { told } else { self.at_its_second(rec, window, told).await?.0 };
+            if !told.names.is_empty() {
+                let mut again = self.ask_as(rec, window, true).await;
+                again.names.retain(|c| told.names.iter().any(|t| t.was == c.was && t.now != c.now));
+                self.learn_names(rec, &mut again);
+            }
             return self.pass_on(rec, told, anyway);
         }
         if self.hearing.told.contains_key(&rec.no) {
@@ -1808,9 +1877,10 @@ impl Twin {
         let told = match self.as_expected(rec, &told.out.diffs) || !read || !self.hearing.told.is_empty() {
             true => told,
             false => {
-                let (told, at) = self.at_its_second(rec, window, told).await?;
+                let (told, at, asked) = self.at_its_second(rec, window, told).await?;
                 let (raw, wrong) = (told.raw.clone(), !told.out.diffs.is_empty());
-                let told = if wrong { self.once_more(rec, window, told, at).await? } else { told };
+                let mut told = if wrong { self.once_more(rec, window, told, at).await? } else { told };
+                as_it_turned(rec, &asked, &mut told);
                 self.was_hasty(rec, &raw, &told.raw);
                 told
             }
@@ -1941,10 +2011,11 @@ impl Twin {
     }
 
     /// Asks a read whose answer differs again in every second it may have been answered in, for the page may have been made
-    /// right as a second or a minute turned. Gives the answer that comes closest, and where the clock was held for it.
-    async fn at_its_second(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<(Told, f64)> {
+    /// right as a second or a minute turned. Gives the answer that comes closest, where the clock was held for it,
+    /// and how each of them differed.
+    async fn at_its_second(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Asked> {
         let first = rec.t0.floor();
-        let mut at = held(rec);
+        let (mut at, mut asked) = (held(rec), vec![told.out.diffs.clone()]);
         for second in 0..=(rec.t1.floor() - first) as u64 {
             let moment = if second == 0 { rec.t0.min(first + 1.0 - TURN) } else { first + second as f64 };
             if moment == at || told.out.diffs.is_empty() {
@@ -1953,11 +2024,13 @@ impl Twin {
             self.set_clock(moment).await?;
             let again = self.ask(rec, window).await;
             self.count(rec.no, &again);
+            asked.push(again.out.diffs.clone());
             if much(&again) < much(&told) {
                 (told, at) = (again, moment);
             }
         }
-        Ok((told, at))
+        as_it_turned(rec, &asked, &mut told);
+        Ok((told, at, asked))
     }
 
     /// Asks a read whose answer differs again, for it may have differed only because the application was still at work on what an earlier request set off, or because it
@@ -2162,7 +2235,6 @@ impl Twin {
     /// but what somebody expects, or what such a page went on telling however often it was asked for.
     async fn replay(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
         let began = Instant::now();
-        turn.iter().for_each(|r| self.heed_written(&r.request));
         if self.strict
             && self.replayed == 0
             && self.shown.is_some()
@@ -2268,10 +2340,8 @@ impl Twin {
     /// ([`Tail::cut`]). A request whose answer never reaches the journal ends it after 10 s instead of waiting for ever.
     pub async fn catch_up(&mut self, tail: &Mutex<Tail>, whole: u64) -> io::Result<()> {
         let window = {
-            let mut tail = tail.lock().await;
-            if self.replayed == 0 {
-                self.written_before = tail.written_before(self.next)?;
-            }
+            let tail = tail.lock().await;
+            self.written_before = tail.written.clone();
             tail.window.clone()
         };
         let (mut since, mut behind) = (Instant::now(), Instant::now());
@@ -2773,6 +2843,11 @@ mod tests {
 
     /// A page of version `version` that tells which second it was a week ago, by a clock that is held.
     async fn a_week_ago(version: &'static str) -> (SocketAddr, SocketAddr) {
+        by_the_clock(move |now| week_page(version, now)).await
+    }
+
+    /// An application whose page depends on nothing but the second it is made in, and the clock that is held for it.
+    async fn by_the_clock(page_of: impl Fn(u64) -> String + Send + 'static) -> (SocketAddr, SocketAddr) {
         let (at, page) = (Arc::new(AtomicU64::new(0)), TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (helper, wall) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), at.clone());
         let addrs = (page.local_addr().unwrap(), helper.local_addr().unwrap());
@@ -2793,7 +2868,7 @@ mod tests {
             while let Ok((s, _)) = page.accept().await {
                 let (rd, mut wr) = s.into_split();
                 let Ok(Some(_)) = Reader::new(rd).request_head().await else { continue };
-                let body = week_page(version, at.load(SeqCst));
+                let body = page_of(at.load(SeqCst));
                 let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                 let _ = wr.write_all(answer.as_bytes()).await;
             }
@@ -2828,6 +2903,51 @@ mod tests {
         let told: Vec<(&str, &str)> = twin.changed[&0].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
         assert_eq!(told, [("1.0", "1.1")], "a week ago is told by the second as well");
         assert!(twin.again.is_empty(), "that a second turned is nobody's doing");
+    }
+
+    /// What a page tells of a cookie that is good for a day and of one that is good for a month: each is settled in a
+    /// second of its own, and for how long the second one is good is said last.
+    fn cookies(day: u64, month: u64, said: u64, seats: u8) -> String {
+        let until =
+            |secs: u64| jiff::Timestamp::from_second(secs as i64).unwrap().strftime("%a, %d %b %Y %H:%M:%S GMT");
+        let (d, m) = (until(day + 86_400), until(month + 2_592_000));
+        let left = month + 2_592_000 - said;
+        format!("a=1; expires={d}; path=/\nb=2; expires={m}; Max-Age={left}; path=/\n<p>{seats} seats</p>")
+    }
+
+    /// What is held against a twin whose page is `cookies`, all of one second, when the original's was `body`.
+    async fn held_against(body: String, t0: f64, t1: f64) -> Vec<(String, String)> {
+        let (into, clock) = by_the_clock(|now| cookies(now, now, now, 4)).await;
+        let mut twin = Twin::new("control", "c".into(), String::new(), into, clock.port(), 0);
+        let response = Response { status: 200, reason: "OK".into(), headers: vec![], body: body.into_bytes() };
+        let request = ask("GET", "/");
+        let rec = Record { no: 0, t0, t1, request, response, fate: Fate::Answered, writes: false, beside: None };
+        let window = Window::default();
+        window.add(rec.t0, rec.t1);
+        twin.replay(&[rec], &window).await.unwrap();
+        twin.changed.get(&0).map_or(vec![], |c| c.diffs.iter().map(|d| (d.was.clone(), d.now.clone())).collect())
+    }
+
+    #[tokio::test]
+    async fn a_page_in_the_middle_of_which_the_second_turned_is_like_no_page_of_one_second_and_still_right() {
+        let s = 1_798_226_086;
+        let (t0, t1) = (s as f64 + 0.98, s as f64 + 1.05);
+        let nothing: Vec<(String, String)> = vec![];
+        assert_eq!(held_against(cookies(s, s + 1, s + 1, 4), t0, t1).await, nothing, "one cookie in each second");
+        assert_eq!(held_against(cookies(s, s, s + 1, 4), t0, t1).await, nothing, "a second lost before it was said");
+        let told = held_against(cookies(s, s + 1, s + 1, 3), t0, t1).await;
+        assert_eq!(told, [("3".to_string(), "4".to_string())], "what is no time is held against it as ever");
+    }
+
+    #[tokio::test]
+    async fn a_time_that_is_off_is_no_turn_of_a_second_where_none_turned() {
+        let s = 1_798_226_086;
+        let (t0, t1) = (s as f64 + 0.3, s as f64 + 0.6);
+        assert_eq!(held_against(cookies(s, s, s, 4), t0, t1).await.len(), 0);
+        assert_eq!(held_against(cookies(s, s + 1, s + 1, 4), t0, t1).await.len(), 1, "the cookie of the next second");
+        assert_eq!(held_against(cookies(s, s, s + 1, 4), t0, t1).await.len(), 1, "a month that lacks a second");
+        // And where one did, a time that neither of the two seconds gives.
+        assert_eq!(held_against(cookies(s, s + 3, s + 3, 4), t0, s as f64 + 1.1).await.len(), 1);
     }
 
     #[tokio::test]

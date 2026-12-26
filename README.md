@@ -144,6 +144,8 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
 - **Points of a machine at work.** Requests that write pass the gate one at a time, so there are instants in which none
   is half done. There the gate closes and virtax takes the point. The gate opens when the point is ready, not when the
   capture answers: a request in between could slip into the point, and be replayed into it a second time.
+  Should somebody's request take long, a report of half a minute, it opens again and tries later, so that the others do
+  not wait for it as well.
 - **Forks that do not boot.** A twin is born with the sessions, caches and worker processes the machine had that day.
   A patch needs two or three of them, and another when an answer calls for a second opinion; `mend` needs three, and one
   more for each patch it tries.
@@ -278,6 +280,10 @@ hour. Hours in which nobody came cost nothing.
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
+  honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
+  who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody
+  was told the number, it does not notice.
 - **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
   and is gone after a swap.
 - **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
