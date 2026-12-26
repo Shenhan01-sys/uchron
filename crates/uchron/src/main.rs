@@ -42,7 +42,7 @@ type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "\
 usage:
   uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
-                         [--twins-net uchron-twins] [--max-body MIB]
+                         [--twins-net uchron-twins] [--max-body MIB] [--writes RULES]
                          [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
   uchron points <machine> [--json]
   uchron point <machine>
@@ -113,8 +113,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Flags that take no value.
 const SWITCHES: [&str; 4] = ["swap", "json", "anew", "anyway"];
 
-const WATCHING: [&str; 9] =
-    ["listen", "port", "clock-port", "address", "twins-net", "max-body", "every", "keep-all", "keep-daily"];
+const WATCHING: [&str; 10] =
+    ["listen", "port", "clock-port", "address", "twins-net", "max-body", "writes", "every", "keep-all", "keep-daily"];
 const MENDING: [&str; 9] = ["attack", "agent", "from", "accept", "with", "tries", "looks", "json", "at-once"];
 
 struct Args {
@@ -250,6 +250,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     let port: u16 = a.flag("port").unwrap_or("80").parse()?;
     let clock_port: u16 = a.flag("clock-port").unwrap_or("9").parse()?;
     let max_body = a.flag("max-body").unwrap_or("64").parse::<usize>()? << 20;
+    let also = rules::Rule::requests("--writes", a.flag("writes").unwrap_or("none"))?;
     let twins_net = a.flag("twins-net").unwrap_or("uchron-twins").to_string();
     let plan = points::Plan {
         every: match a.flag("every").unwrap_or("1h") {
@@ -329,7 +330,7 @@ async fn watch(raw: &[String]) -> Res<()> {
         let (requests, points) = (tail.next, tail.points.len());
         eprintln!("uchron: the journal goes on after {requests} requests, and its {points} points can be used");
     }
-    let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body));
+    let gate = Arc::new(gate::Gate::new(up, journal, tail.next, max_body).writing(also));
     let flow = match (virt, &found) {
         (Ok(v), Ok(_)) => Some(Arc::new(flow::Flow::new(machine.clone(), gate.clone(), v, tail, &dir, kept))),
         (_, Err(e)) => {

@@ -900,7 +900,7 @@ impl Twin {
 
     /// Asks one request again and again, with more and more time between, until the answer is the one it listens for.
     async fn listen(&mut self, rec: &Record) -> io::Result<()> {
-        if !self.hearing.told.contains_key(&rec.no) || gate::writes(&rec.request.method) {
+        if !self.hearing.told.contains_key(&rec.no) || rec.writes {
             return Ok(());
         }
         self.set_clock(held(rec)).await?;
@@ -1032,7 +1032,7 @@ impl Twin {
         let first = before.as_ref().unwrap_or(&told);
         let first =
             (!first.out.diffs.is_empty()).then(|| (first.raw.clone(), first.out.diffs.clone(), first.res.clone()));
-        let read = !gate::writes(&rec.request.method);
+        let read = !rec.writes;
         let told = match before {
             Some(before) if said_once(&before, &told) => before,
             _ => told,
@@ -1064,10 +1064,10 @@ impl Twin {
     fn pass_on(&mut self, rec: &Record, told: Told, anyway: bool) -> io::Result<()> {
         let (then, now) = (rec.response.status, told.res.status);
         let taken = now < 400 || then >= 400 && (now < 500 || then >= 500) || rec.fate == Fate::Unknown;
-        if gate::writes(&rec.request.method) && taken && !told.out.diffs.is_empty() {
+        if rec.writes && taken && !told.out.diffs.is_empty() {
             self.otherwise.push(rec.no);
         }
-        if gate::writes(&rec.request.method) && !taken {
+        if rec.writes && !taken {
             if !anyway {
                 let (name, no, r) = (&self.name, rec.no, &rec.request);
                 let said = String::from_utf8_lossy(&told.res.body[..told.res.body.len().min(200)]).trim().to_string();
@@ -1148,7 +1148,7 @@ impl Twin {
             marks: marks(&rec.request),
             status: (rec.response.status, res.status),
             diffs,
-            question: (!gate::writes(&rec.request.method)).then(|| rec.request.clone()),
+            question: (!rec.writes).then(|| rec.request.clone()),
             response: (self.kept <= ROOM).then(|| Arc::new(res)),
             still: Vec::new(),
         }
@@ -1373,7 +1373,7 @@ impl Twin {
         if let [only] = turn {
             self.breathe(only).await;
             self.alone(only, window, None).await?;
-            if gate::writes(&only.request.method) {
+            if only.writes {
                 self.wrote = Some((Instant::now(), only.t1));
             }
         } else {
@@ -1457,7 +1457,7 @@ impl Twin {
             } else if !turn.is_empty() {
                 let turn = self.unspared(turn);
                 let ahead = |w: &Shown| w.seen.load(SeqCst) >= whole.min(self.next + AHEAD);
-                while matches!(turn.as_slice(), [one] if gate::writes(&one.request.method))
+                while matches!(turn.as_slice(), [one] if one.writes)
                     && !self.believes().is_none_or(ahead)
                     && behind.elapsed() < gate::ANSWER * 2
                 {
@@ -1899,6 +1899,7 @@ mod tests {
             request: ask("GET", "/"),
             response: Response { status: 200, reason: String::new(), headers: vec![], body: vec![] },
             fate: Fate::Answered,
+            writes: false,
         };
         assert_eq!(held(&rec(16.5, 17.2)), 16.5);
         assert_eq!(held(&rec(16.992, 17.582)), 17.0, "it was answered in the next one, and so written then");
@@ -1946,7 +1947,8 @@ mod tests {
         let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0);
         let (t0, body) = (1_798_226_086.7, week_page("1.0", 1_798_226_087).into_bytes());
         let response = Response { status: 200, reason: "OK".into(), headers: vec![], body };
-        let rec = Record { no: 0, t0, t1: t0 + 0.6, request: ask("GET", "/"), response, fate: Fate::Answered };
+        let rec =
+            Record { no: 0, t0, t1: t0 + 0.6, request: ask("GET", "/"), response, fate: Fate::Answered, writes: false };
         let window = Window::default();
         window.add(rec.t0, rec.t1);
         twin.replay(&[rec], &window).await.unwrap();
@@ -1978,6 +1980,7 @@ mod tests {
             request: ask("GET", "/list"),
             response: Response { status: 200, reason: "OK".into(), headers: vec![], body: body.into() },
             fate: Fate::Answered,
+            writes: false,
         };
         let turn = [rec(0, "<p><b>saved</b></p><p>shop 1.0</p>"), rec(1, "<p></p><p>shop 1.0</p>")];
         let mut twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0).at_once(4);

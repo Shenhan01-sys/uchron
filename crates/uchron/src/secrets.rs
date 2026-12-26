@@ -301,7 +301,7 @@ mod tests {
             headers: vec![("Set-Cookie".into(), b"sid=k3k3k3k3; Path=/".to_vec())],
             body: answer.into(),
         };
-        Record { no: 0, t0: 0.0, t1: 0.0, request, response, fate: Fate::Answered }
+        Record { no: 0, t0: 0.0, t1: 0.0, request, response, fate: Fate::Answered, writes: false }
     }
 
     #[test]

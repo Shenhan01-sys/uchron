@@ -8,6 +8,8 @@ use crate::{
     clock::Clock,
     http1::{Reader, Request, Response},
     journal::Journal,
+    rules::Rule,
+    twin::marks,
 };
 use serde_json::{Value, json};
 use std::{
@@ -89,6 +91,8 @@ pub struct Gate {
     upstream: Slot<Arc<Upstream>>,
     journal: Journal,
     max_body: usize,
+    /// The requests that write although their method says they only read.
+    also: Vec<Rule>,
     in_flight: AtomicU64,
     holds: AtomicU64,
     /// Tells the streams that another machine answers now.
@@ -145,12 +149,24 @@ impl Gate {
             upstream: Slot::new(Arc::new(upstream)),
             journal,
             max_body,
+            also: Vec::new(),
             in_flight: AtomicU64::new(0),
             holds: AtomicU64::new(0),
             moved: watch::Sender::new(()),
             large: Semaphore::new(LARGE_AT_ONCE),
             started: Instant::now(),
         }
+    }
+
+    /// Some applications write when they are only asked for a page. Those requests run alone as well.
+    pub fn writing(mut self, also: Vec<Rule>) -> Self {
+        self.also = also;
+        self
+    }
+
+    fn writes(&self, req: &Request) -> bool {
+        let named = || self.also.iter().any(|r| r.names(u64::MAX, &req.target, &marks(req)));
+        writes(&req.method) || !self.also.is_empty() && named()
     }
 
     /// Seconds since the gate started, by a clock that never jumps: the gate's times in the journal.
@@ -238,7 +254,7 @@ impl Gate {
     /// follows goes past the order: kept inside, it would hold back every write for as long as somebody looks at the
     /// page.
     async fn answer(&self, req: &Request) -> (Response, Option<Stream>) {
-        let write = writes(&req.method);
+        let write = self.writes(req);
         let _turn = if write { Turn::Write(self.order.write().await) } else { Turn::Read(self.order.read().await) };
         self.in_flight.fetch_add(1, SeqCst);
         let no = self.next.fetch_add(1, SeqCst);
@@ -461,7 +477,8 @@ mod tests {
                     arrived.lock().unwrap().push(Instant::now());
                     let others = inside.fetch_add(1, SeqCst);
                     tokio::time::sleep(Duration::from_millis(3)).await;
-                    if writes(&req.method) && (others > 0 || inside.load(SeqCst) > 1) {
+                    let alone = writes(&req.method) || req.target.starts_with("/also");
+                    if alone && (others > 0 || inside.load(SeqCst) > 1) {
                         crowded.fetch_add(1, SeqCst);
                     }
                     inside.fetch_sub(1, SeqCst);
@@ -477,7 +494,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
         let (journal, tail) = Journal::open(&dir, name, &up.is(), &server.to_string()).unwrap();
-        let gate = Arc::new(Gate::new(up, journal, tail.next, 1 << 20));
+        let gate = Gate::new(up, journal, tail.next, 1 << 20).writing(vec![Rule::Path("/also".into())]);
+        let gate = Arc::new(gate);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(gate.clone().serve(listener));
@@ -489,7 +507,8 @@ mod tests {
         let req = if write {
             format!("POST /{n} HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
         } else {
-            format!("GET /{n} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            let also = if n % 5 == 1 { "also/" } else { "" };
+            format!("GET /{also}{n} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
         };
         s.write_all(req.as_bytes()).await.unwrap();
         let mut answer = String::new();
@@ -516,6 +535,8 @@ mod tests {
             numbers.sort();
             assert_eq!(numbers, (0..60).collect::<Vec<u64>>());
         }
+        let named = lines.iter().filter(|l| l["k"] == "q" && l["m"] == "GET" && l["w"] == true);
+        assert_eq!(named.count(), 8, "a page that writes is written down as such");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -524,7 +545,7 @@ mod tests {
         let (gate, addr, _) = gate("quiet", server).await;
         let long = gate.order.read().await; // a request that takes its time
         assert!(gate.hold_if_quiet(Duration::from_millis(50), || async {}).await.is_none());
-        let others = tokio::time::timeout(Duration::from_secs(2), visit(addr, false, 1)).await;
+        let others = tokio::time::timeout(Duration::from_secs(2), visit(addr, false, 2)).await;
         assert!(others.unwrap().starts_with("HTTP/1.1 200"), "nobody waits behind it any more");
         drop(long);
         assert!(gate.hold_if_quiet(Duration::from_secs(2), || async {}).await.is_some());

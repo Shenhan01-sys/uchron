@@ -58,6 +58,15 @@ impl Rule {
         }
     }
 
+    /// The requests a flag names before they come: by their target or a header.
+    pub fn requests(flag: &str, list: &str) -> Res<Vec<Rule>> {
+        let rules = Rule::parse(list)?;
+        match rules.iter().all(|r| matches!(r, Rule::Path(_) | Rule::Header(_))) {
+            true => Ok(rules),
+            false => Err(format!("{flag} takes path:/PREFIX and header:NAME, not {list:?}").into()),
+        }
+    }
+
     /// Whether the rule is about this request, whatever its answer.
     pub fn names(&self, no: u64, target: &str, marks: &[String]) -> bool {
         match self {

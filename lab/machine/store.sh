@@ -1,0 +1,31 @@
+#!/bin/bash
+# Runs once inside the store's machine: OpenCart as its makers publish it, with MariaDB, nginx and PHP, a catalogue of
+# 1,200 things, and uchron's clock helper beside it.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+cd "$(dirname "$0")"
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends nginx-light mariadb-server php8.3-fpm php8.3-mysql php8.3-gd php8.3-curl \
+  php8.3-mbstring php8.3-xml php8.3-zip python3 unzip iproute2 procps >/dev/null
+mkdir -p /var/www /run/php && unzip -q opencart-*.zip 'upload/*' -d /var/www && mv /var/www/upload /var/www/store
+cd /var/www/store
+mv config-dist.php config.php && mv admin/config-dist.php admin/config.php
+printf '[mysqld]\nskip-name-resolve\ninnodb_buffer_pool_size=512M\ninnodb_flush_log_at_trx_commit=1\nmax_connections=200\n' >/etc/mysql/mariadb.conf.d/90-store.cnf
+install -d -o mysql -g mysql /run/mysqld
+setsid mariadbd-safe >/dev/null 2>&1 </dev/null &
+for i in $(seq 120); do mariadb-admin ping >/dev/null 2>&1 && break; sleep 0.5; done
+mariadb -e "CREATE DATABASE store; CREATE USER store@localhost IDENTIFIED BY 'lab-only'; GRANT ALL ON store.* TO store@localhost"
+php install/cli_install.php install --username admin --email admin@store.lab --password lab-only-1 --http_server http://store.lab/ \
+  --language en-gb --db_driver mysqli --db_hostname localhost --db_username store --db_password lab-only --db_database store \
+  --db_port 3306 --db_prefix oc_ | tail -1
+rm -rf install && mkdir old && cp "$OLDPWD/price.php" old/
+python3 "$OLDPWD/catalogue.py" | mariadb store
+chown -R www-data:www-data /var/www/store
+cp "$OLDPWD/store.conf" /etc/nginx/sites-available/default
+workers=$(($(nproc) * 3))
+sed -i "s/^pm = .*/pm = static/; s/^pm.max_children = .*/pm.max_children = $workers/" /etc/php/8.3/fpm/pool.d/www.conf
+printf 'opcache.memory_consumption=256\nopcache.max_accelerated_files=20000\nopcache.revalidate_freq=2\n' >/etc/php/8.3/fpm/conf.d/90-store.ini
+php-fpm8.3 -D && nginx
+cd "$OLDPWD" && setsid ./uchron-clock >/dev/null 2>&1 </dev/null &
+sleep 1
+nginx -v && php -v | head -1 && mariadb --version

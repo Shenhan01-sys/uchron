@@ -41,6 +41,8 @@ pub struct Record {
     pub request: Request,
     pub response: Response,
     pub fate: Fate,
+    /// Whether it may have changed something, as the gate judged it.
+    pub writes: bool,
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
@@ -276,7 +278,7 @@ impl Tail {
                         time: v[if k == "q" { "t0" } else { "t1" }].as_f64(),
                         never: v["never"] == true,
                         silent: !v["e"].is_null() || matches!(v["s"].as_u64(), None | Some(502..=504)),
-                        writes: v["m"].as_str().is_some_and(gate::writes),
+                        writes: v["w"] == true || v["m"].as_str().is_some_and(gate::writes),
                     };
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
@@ -354,7 +356,7 @@ impl Tail {
             headers: headers(&a["h"]),
             body: body(&a["b"])?,
         };
-        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, request, response }))
+        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, writes: e.writes, request, response }))
     }
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.

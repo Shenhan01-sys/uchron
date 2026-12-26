@@ -133,12 +133,12 @@ def clear(prefix="lab-"):
         subprocess.run(["vx", "network", "remove", n["id"]], capture_output=True)
 
 
-def new_machine(parts, setup, *ports):
+def new_machine(parts, setup, *ports, cpus=1, memory="640M"):
     """An Ubuntu machine with these files in /root/lab, where the script `setup` has run: its id and address."""
     disk = vx("disk", "from-image", IMAGE, "--architecture", {"amd64": "x86-64"}.get(arch(), arch()),
               "--name", "lab-parent")["id"]
     vx("disk", "wait", disk, as_json=False)
-    parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", "1", "--memory", "640M",
+    parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", str(cpus), "--memory", memory,
                 "--net", f"eth0={network(SHOP_NET)}", "--wait", "--", "sleep", "infinity")["id"]
     packed = subprocess.run(["tar", "c", "--transform", "s,.*/,lab/,", *map(str, parts), str(CLOCK), str(LAB / "machine" / setup)],
                             capture_output=True, check=True)
