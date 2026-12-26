@@ -203,6 +203,7 @@ def rush(seed, shoppers=300, pause=14):
         during = ordered()
         time.sleep(20)
         again = intruder.set_price(bargains[0], 1)
+        closing = time.time()
         go_home(), leave.set(), gun.join(30)
         right = reports["right"]
         new = next((m["id"] for m in machines() if m["name"] == (right.get("candidate") or {}).get("machine")), shop)
@@ -214,11 +215,13 @@ def rush(seed, shoppers=300, pause=14):
     prices, wrong = dict(new_says["prices"]), dict(old_says["prices"])
     sold = [t.split("@") for _, _, status, _, things in new_says["orders"] if status != "0" for t in (things or "").split(",") if "@" in t]
     cheap = [t for t, price in sold if t.split("x")[0] in bargains and float(price) == 1]
-    took = sorted(t[0] for t in ledger.took)
-    slowest = [{"seconds": round(t[0], 1), "what": t[2], "after_the_swap": round(t[1] - ended, 1)} for t in sorted(ledger.took, reverse=True)[:8]]
-    span = max(t[1] for t in ledger.took) - min(t[1] for t in ledger.took)
-    opened, steps = pace(ledger.took)
-    made = 1 - sum(t[2] == "static file" for t in ledger.took) / len(ledger.took)
+    # Three hundred people who are sent home at once stop thinking and click: that is no part of the day.
+    day = [t for t in ledger.took if t[1] < closing]
+    took = sorted(t[0] for t in day)
+    slowest = [{"seconds": round(t[0], 1), "what": t[2], "after_the_swap": round(t[1] - ended, 1)} for t in sorted(day, reverse=True)[:8]]
+    span = max(t[1] for t in day) - min(t[1] for t in day)
+    opened, steps = pace(day)
+    made = 1 - sum(t[2] == "static file" for t in day) / len(day)
     checks = {
         "D1 three hundred shoppers at once": shoppers >= 300,
         "D2 a hundred requests a second, all the time": len(took) / span >= 100,

@@ -31,7 +31,8 @@ mkdir image/catalog/lab && cp "$OLDPWD"/*.webp image/catalog/lab/
 python3 "$OLDPWD/catalogue.py" | mariadb store
 chown -R www-data:www-data /var/www/store
 cp "$OLDPWD/store.conf" /etc/nginx/sites-available/default
-workers=$(($(nproc) * 3))
+# One for each processor. More of them take turns, so more memory is in use, and all of that is copied once after a point.
+workers=$(nproc)
 sed -i "s/^pm = .*/pm = static/; s/^pm.max_children = .*/pm.max_children = $workers/" /etc/php/8.3/fpm/pool.d/www.conf
 printf 'opcache.memory_consumption=256\nopcache.max_accelerated_files=20000\nopcache.revalidate_freq=2\n' >/etc/php/8.3/fpm/conf.d/90-store.ini
 php-fpm8.3 -D && nginx
