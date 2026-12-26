@@ -29,6 +29,7 @@ sed -i "s/^\(\$_\['error_display'\] *= \)true;/\1false;/" system/config/default.
 rm -rf install && mkdir old && cp "$OLDPWD/price.php" old/
 mkdir image/catalog/lab && cp "$OLDPWD"/*.webp image/catalog/lab/
 python3 "$OLDPWD/catalogue.py" | mariadb store
+mariadb -N store -e "SELECT image FROM oc_product WHERE image LIKE 'catalog/lab/%'" | php "$OLDPWD/pictures.php"
 chown -R www-data:www-data /var/www/store
 cp "$OLDPWD/store.conf" /etc/nginx/sites-available/default
 # One for each processor. More of them take turns, so more memory is in use, and all of that is copied once after a point.

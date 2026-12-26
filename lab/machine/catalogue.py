@@ -34,7 +34,7 @@ for n in range(1200):
     called, picture = f"{name.split()[0]} {what} No. {n + 1} by {roll.choice(MAKERS)}", what.lower().replace(" ", "-")
     shown.setdefault(picture, thing)
     price = roll.choice([12, 19, 24, 29, 39, 49, 79, 119, 189]) + roll.choice([0, 0.5, 0.9, 0.95])
-    things.append(f"({thing},0,'LAB-{n:04d}','','','',100000,7,'catalog/lab/{picture}.webp',0,1,{price},0,0,"
+    things.append(f"({thing},0,'LAB-{n:04d}','','','',100000,7,'catalog/lab/{picture}-{n:04d}.webp',0,1,{price},0,0,"
                   f"'2026-01-01',{roll.randint(1, 30) / 10},1,0,0,0,1,1,1,0,{n},1,'2026-01-01','2026-01-01')")
     about.append(f"({thing},1,{text(called)},{text(f'<p>{called}. Made to last, and to be repaired.</p>' * 3)},'',{text(called)},'','')")
     places.append(f"({thing},{category})")

@@ -44,7 +44,11 @@ class Shopper(Visitor):
     long they look at a page."""
 
     def ask(self, what, method, target, body=None, headers=None, expect=200):
-        return super().ask(what, method, target, body, {"Host": "store.lab"} | (headers or {}), expect)
+        status, answer = super().ask(what, method, target, body, {"Host": "store.lab"} | (headers or {}), expect)
+        if b"<b>Warning</b>" in answer:  # PHP complains in the middle of a page that is a 200
+            with self.ledger.lock:
+                self.ledger.failed.append((what, re.sub(r"\s+", " ", answer.split(b"<b>Warning</b>")[1][:200].decode("utf-8", "replace"))))
+        return status, answer
 
     def think(self, share=1.0):
         self.stop.wait(self.pause * share * self.random.uniform(0.5, 1.5))
@@ -172,7 +176,7 @@ def pace(took, every=10):
     return first, [steps.get(n, [0, 0, 0]) for n in range(max(steps) + 1)]
 
 
-def rush(seed, shoppers=300, pause=14):
+def rush(seed, shoppers=300, pause=20):
     shop, ip = begin(lambda: open_shop(STORE))
     fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
     ledger, gun_ledger = Ledger(), Ledger()
@@ -184,7 +188,7 @@ def rush(seed, shoppers=300, pause=14):
         gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), book, leave, 4.0, seed) for n, book in ((900, gun_ledger), (901, Ledger())))
         gun.start()
         time.sleep(pause * 4 + 20)
-        point, before, moments = uchron("point"), ordered(), {}
+        point, before, moments = uchron("point"), ordered(), {"the point": time.time()}
         time.sleep(20)
         moments["prices set to 1.00"] = time.time()
         said = [intruder.set_price(f"LAB-0{n}%", 1) for n in range(3)]
@@ -246,7 +250,7 @@ def rush(seed, shoppers=300, pause=14):
 def build():
     if there(STORE):
         return
-    parts = [LAB / "parts/opencart-4.1.0.4.zip", *[LAB / "machine" / n for n in ("store.conf", "price.php", "catalogue.py", "store_dump.py")],
+    parts = [LAB / "parts/opencart-4.1.0.4.zip", *[LAB / "machine" / n for n in ("store.conf", "price.php", "pictures.php", "catalogue.py", "store_dump.py")],
              *(LAB / "machine/pictures").iterdir()]
     parent, ip = new_machine(parts, "store.sh", 80, cpus=8, memory="3G")
     ledger = Ledger()
