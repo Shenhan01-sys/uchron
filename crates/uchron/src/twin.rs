@@ -624,8 +624,8 @@ impl Twin {
         self
     }
 
-    /// Only passes requests on, once each and one after the other: this is a machine that shall answer visitors again,
-    /// and nothing may be asked of it that nobody asked.
+    /// Only passes requests on, one after the other, and every write once: this is a machine that shall answer visitors
+    /// again, and nothing may be asked of it that nobody asked.
     pub fn passing_on(mut self, anyway: bool) -> Self {
         self.passes_on = Some(anyway);
         self
@@ -1497,6 +1497,8 @@ impl Twin {
         let told = self.ask(rec, window).await;
         self.count(rec.no, &told);
         if let Some(anyway) = self.passes_on {
+            // The one thing asked of it twice: a page that was made right as a second, and with it a minute, turned.
+            let told = if rec.writes { told } else { self.at_its_second(rec, window, told).await?.0 };
             return self.pass_on(rec, told, anyway);
         }
         if self.hearing.told.contains_key(&rec.no) {
@@ -2512,6 +2514,21 @@ mod tests {
         let told: Vec<(&str, &str)> = twin.changed[&0].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
         assert_eq!(told, [("1.0", "1.1")], "a week ago is told by the second as well");
         assert!(twin.again.is_empty(), "that a second turned is nobody's doing");
+    }
+
+    #[tokio::test]
+    async fn a_page_made_before_the_second_turned_is_no_difference_to_a_machine_that_is_put_back() {
+        let (into, clock) = a_week_ago("1.0").await;
+        let mut twin = Twin::new("old", "o".into(), String::new(), into, clock.port(), 0).passing_on(false);
+        let (t0, body) = (1_798_226_086.95, week_page("1.0", 1_798_226_086).into_bytes());
+        let response = Response { status: 200, reason: "OK".into(), headers: vec![], body };
+        let request = ask("GET", "/");
+        let rec =
+            Record { no: 0, t0, t1: t0 + 0.1, request, response, fate: Fate::Answered, writes: false, beside: None };
+        assert_eq!(held(&rec), 1_798_226_087.0, "most of what is answered in the next second is made there");
+        let window = Window::default();
+        twin.replay(&[rec], &window).await.unwrap();
+        assert!(twin.changed.is_empty(), "{:?}", twin.changed[&0].diffs);
     }
 
     #[test]
