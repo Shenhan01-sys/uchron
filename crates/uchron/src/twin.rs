@@ -1844,14 +1844,17 @@ impl Twin {
         if let Some((wrote, _)) = self.wrote {
             tokio::time::sleep(DEEP_BREATH.saturating_sub(wrote.elapsed())).await;
         }
-        let mut answers = vec![self.send(question).await];
+        let (began, mut answers) = (Instant::now(), vec![self.send(question).await]);
         for _ in 1..CALM {
             answers.push(self.send(question).await);
         }
         for _ in 0..CROWDS {
             answers.extend(join_all((0..CROWD).map(|_| self.send(question))).await);
         }
-        answers.windows(2).map(|two| ways::all(&compare::answers(&two[0], &two[1], window))).collect()
+        // Its clock went on in the meantime.
+        let passed = began.elapsed().as_secs_f64().ceil();
+        let steps = answers.windows(2).map(|two| ways::all(&compare::answers(&two[0], &two[1], window)));
+        steps.map(|step| step.into_iter().filter(|d| !compare::as_time_goes(d, passed)).collect()).collect()
     }
 
     /// Asks this twin the same again and again, and adds what differs between its own answers to `sways`, until `still`
@@ -2555,6 +2558,20 @@ mod tests {
         let told: Vec<(&str, &str)> = twin.changed[&0].diffs.iter().map(|d| (d.was.as_str(), d.now.as_str())).collect();
         assert_eq!(told, [("1.0", "1.1")], "a week ago is told by the second as well");
         assert!(twin.again.is_empty(), "that a second turned is nobody's doing");
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_goes_on_while_a_page_is_asked_again_and_again_is_no_wavering() {
+        let (into, clock) = a_week_ago("1.0").await;
+        let twin = Twin::new("candidate", "c".into(), String::new(), into, clock.port(), 0);
+        twin.clock.set(1_798_226_086.0, true).await.unwrap();
+        let goes_on = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            twin.clock.set(1_798_226_087.0, true).await.unwrap();
+        };
+        let (question, window) = (ask("GET", "/"), Window::default());
+        let (steps, ()) = tokio::join!(twin.wavers(&question, &window), goes_on);
+        assert!(steps.iter().all(Vec::is_empty), "{steps:?}");
     }
 
     #[tokio::test]
