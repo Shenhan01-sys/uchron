@@ -237,6 +237,8 @@ struct Said {
     fits: bool,
     /// How many names it takes for that which nobody knew.
     names: usize,
+    /// Whether something else changed from one of its answers to the next.
+    anew: bool,
 }
 
 /// A read that is asked again and again where it may have stood.
@@ -256,6 +258,9 @@ struct Trying {
 /// for the end of that place: what comes right after a write has to be asked right after it.
 enum Due {
     Here(Record, Told),
+    /// Nothing else differs, but this kind of page makes something anew for every answer, and what that is has to be
+    /// learned.
+    Learn(Record),
     /// It stood in no place alone, and told this in the last one, and that in those before.
     Between(Record, Told, Vec<Said>),
 }
@@ -1200,7 +1205,7 @@ impl Twin {
                 self.was_hasty(&rec, &first, &told.raw);
             }
             let names = told.names.iter().filter(|c| !drawn.contains(&c.was)).count();
-            (rec, Said { behind: self.behind, told, fits, names })
+            (rec, Said { behind: self.behind, told, fits, names, anew: !anew.is_empty() })
         };
         Ok(all.into_iter().map(end).collect())
     }
@@ -1242,12 +1247,19 @@ impl Twin {
 
     /// What is left to do in this place, before the next write.
     async fn do_what_is_due(&mut self, window: &Window) -> io::Result<()> {
+        let mut learned = HashSet::new();
         for due in std::mem::take(&mut self.due) {
             let (rec, told, said) = match due {
                 Due::Here(rec, mut told) => {
                     // Something was learned since of what this page makes anew.
                     self.leave_out(Some(&report::kind(&rec.request.target)), &mut told.out.diffs);
                     self.stood_here(&rec, window, Some(told)).await?;
+                    continue;
+                }
+                Due::Learn(rec) => {
+                    if learned.insert(report::kind(&rec.request.target)) {
+                        self.learn_anew(&rec, window).await?;
+                    }
                     continue;
                 }
                 Due::Between(rec, told, said) => (rec, told, said),
@@ -1263,6 +1275,30 @@ impl Twin {
                 }
             }
             self.listen(&rec).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks the same in a row, once the application had time to finish its work, and remembers what changes every time.
+    async fn learn_anew(&mut self, rec: &Record, window: &Window) -> io::Result<()> {
+        if let Some((wrote, _)) = self.wrote {
+            tokio::time::sleep(DEEP_BREATH.saturating_sub(wrote.elapsed())).await;
+        }
+        self.set_clock(held(rec)).await?;
+        let page = report::kind(&rec.request.target);
+        let (mut last, mut often) = (self.ask_as(rec, window, true).await, HashMap::<Habit, usize>::new());
+        for _ in 0..IN_A_ROW {
+            let again = self.ask_as(rec, window, true).await;
+            self.count(rec.no, &again);
+            let own = compare::answers(&last.res, &again.res, window);
+            self.learn_moves(&page, &own);
+            for habit in Unrest::of(own.diffs).changed.into_iter().filter_map(|d| d.habit) {
+                *often.entry(habit).or_default() += 1;
+            }
+            last = again;
+        }
+        for (habit, _) in often.into_iter().filter(|(_, n)| *n > 1) {
+            self.restless.entry(habit).or_default().insert(page.clone());
         }
         Ok(())
     }
@@ -1296,6 +1332,9 @@ impl Twin {
         let place = places.min_by_key(|(_, s)| (s.names, s.behind)).map(|(i, _)| i);
         let Some(mut there) = place.or(said.len().checked_sub(1)).map(|i| said.remove(i)) else { return Ok(()) };
         self.learn_names(&rec, &mut there.told);
+        if place.is_some() && there.anew {
+            self.due.push(Due::Learn(rec.clone()));
+        }
         if place.is_none() {
             self.stood(rec.no, Place::Between);
             self.due.push(Due::Between(rec, there.told, said));
@@ -1323,7 +1362,7 @@ impl Twin {
         let told = self.ask_all(now.iter().map(|o| &o.rec).collect(), window).await?;
         for (Open { rec, mut said }, told) in now.into_iter().zip(told) {
             if let Stand::Perhaps = self.stand(&rec) {
-                said.push(Said { behind: self.behind, told, fits: false, names: 0 });
+                said.push(Said { behind: self.behind, told, fits: false, names: 0, anew: false });
                 self.open.insert(rec.no, Open { rec, said });
             } else if said.is_empty() {
                 self.stood_here_for_now(rec, window, told).await?;
@@ -1772,7 +1811,7 @@ impl Twin {
         let trial = trial.into_iter().map(|(rec, told)| (rec.clone(), told));
         if !self.leads() {
             for (rec, told) in trial {
-                let said = vec![Said { behind: self.behind, told, fits: false, names: 0 }];
+                let said = vec![Said { behind: self.behind, told, fits: false, names: 0, anew: false }];
                 self.open.insert(rec.no, Open { rec, said });
             }
             return Ok(());

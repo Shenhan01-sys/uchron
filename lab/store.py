@@ -4,7 +4,8 @@ look around, fill a cart and pay, all at once.
 
     store.py build                    the store every round starts from, kept as a virtax point
     store.py load SHOPPERS SECONDS    how much of that the store takes, straight and through the gate
-    store.py rush SEED [SHOPPERS]     somebody sets the prices of the best things to 1.00 in the middle of the rush, people go
+    store.py rush SEED [SHOPPERS [PAUSE]]
+                                      somebody sets the prices of the best things to 1.00 in the middle of the rush, people go
                                       on buying, and then the patch goes in from before that, while they still do"""
 import json
 import re
@@ -68,13 +69,14 @@ class Shopper(Visitor):
 
     def run(self):
         self.stop.wait(self.pause * 4 * self.random.random())  # they do not all come in at once
+        self.visit(self.random.randint(1, 9))  # and some have been here for a while
         while not self.stop.is_set():
-            self.visit()
+            self.visit(self.random.randint(3, 9))
 
-    def visit(self):
+    def visit(self, shelves):
         self.cookies, self.cache, self.seen, cart = {}, {}, set(), {}
         self.open("front page", "/")
-        for _ in range(self.random.randint(3, 9)):
+        for _ in range(shelves):
             self.think()
             category = self.random.choice(CATEGORIES)
             shelf = self.open("category", route("product/category", path=category, page=self.random.randint(1, 4)))
@@ -157,7 +159,7 @@ def crowd(address, shoppers, pause, seed, ledger):
     return go_home
 
 
-def rush(seed, shoppers=300, pause=3.0):
+def rush(seed, shoppers=300, pause=8):
     shop, ip = begin(lambda: open_shop(STORE))
     fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
     ledger, gun_ledger = Ledger(), Ledger()
