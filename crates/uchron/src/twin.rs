@@ -280,6 +280,11 @@ impl Shown {
         Arc::new(Shown { seen: AtomicU64::new(next), open: AtomicU64::new(u64::MAX), ..Shown::default() })
     }
 
+    /// How far the witness is.
+    pub fn seen(&self) -> u64 {
+        self.seen.load(SeqCst)
+    }
+
     fn place(&self, no: u64) -> Option<Place> {
         self.places.lock().unwrap_or_else(|e| e.into_inner()).get(&no).copied()
     }
@@ -1143,28 +1148,44 @@ impl Twin {
         self.believes().is_none()
     }
 
-    /// Asks reads side by side, each visitor's in their order, with the clock held where the first of them came in.
+    /// Asks reads side by side, each visitor's in their order, with the clock held where the first of them came in. A page
+    /// that a busy machine made a second or two later tells so itself, and is asked again in that second.
     async fn ask_all(&mut self, reads: Vec<&Record>, window: &Window) -> io::Result<Vec<Told>> {
-        let mut all: Vec<(u64, Told)> = Vec::with_capacity(reads.len());
-        let mut left = reads;
-        while let Some(first) = left.first() {
-            // One second of a held clock is right for those that came in it, and no other.
-            let second = first.t0.floor();
-            let later = left.split_off(left.iter().take_while(|r| r.t0.floor() == second).count());
-            self.set_clock(left.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min)).await?;
-            let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
-            for lane in lanes(left) {
-                at_work.push(Box::pin(self.lane(lane, window)));
-            }
-            let told: Vec<Vec<(&Record, Told)>> = stream::iter(at_work).buffer_unordered(self.at_once).collect().await;
-            for (rec, told) in told.into_iter().flatten() {
-                self.count(rec.no, &told);
-                all.push((rec.no, told));
-            }
-            left = later;
+        let mut all: BTreeMap<u64, Told> = BTreeMap::new();
+        let mut seconds: BTreeMap<i64, Vec<&Record>> = BTreeMap::new();
+        reads.iter().for_each(|r| seconds.entry(r.t0.floor() as i64).or_default().push(r));
+        // One second of a held clock is right for those that came in it, and no other.
+        for (_, reads) in seconds {
+            let at = reads.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min);
+            all.extend(self.ask_at(at, reads, window).await?);
         }
-        all.sort_by_key(|(no, _)| *no);
-        Ok(all.into_iter().map(|(_, told)| told).collect())
+        let mut later: BTreeMap<i64, Vec<&Record>> = BTreeMap::new();
+        for rec in &reads {
+            let by = all.get(&rec.no).and_then(|t| t.out.diffs.iter().find_map(compare::earlier_by)).unwrap_or(0);
+            if by > 0 && rec.t0.floor() as i64 + by <= rec.t1.floor() as i64 {
+                later.entry(rec.t0.floor() as i64 + by).or_default().push(rec);
+            }
+        }
+        for (second, reads) in later {
+            for (no, again) in self.ask_at(second as f64, reads, window).await? {
+                if all.get(&no).is_none_or(|told| much(&again) < much(told)) {
+                    all.insert(no, again);
+                }
+            }
+        }
+        Ok(all.into_values().collect())
+    }
+
+    async fn ask_at(&mut self, at: f64, reads: Vec<&Record>, window: &Window) -> io::Result<Vec<(u64, Told)>> {
+        self.set_clock(at).await?;
+        let mut at_work: Vec<Lane<'_, '_>> = Vec::new();
+        for lane in lanes(reads) {
+            at_work.push(Box::pin(self.lane(lane, window)));
+        }
+        let told: Vec<Vec<(&Record, Told)>> = stream::iter(at_work).buffer_unordered(self.at_once).collect().await;
+        let told: Vec<(u64, Told)> = told.into_iter().flatten().map(|(rec, told)| (rec.no, told)).collect();
+        told.iter().for_each(|(no, told)| self.count(*no, told));
+        Ok(told)
     }
 
     /// Asks again in a row the reads that may have stood here and whose answers differ, with no less time after the last

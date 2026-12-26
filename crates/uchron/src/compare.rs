@@ -432,11 +432,16 @@ fn moment(s: &[u8]) -> Option<Moment> {
 
 /// Whether both are times, and no further apart than that many seconds.
 pub fn as_time_goes(d: &Diff, secs: f64) -> bool {
+    earlier_by(d).is_some_and(|by| by.abs() as f64 <= secs)
+}
+
+/// By how many seconds a twin told an earlier time than the original, where both told one.
+pub fn earlier_by(d: &Diff) -> Option<i64> {
     match (moment(d.was.as_bytes()), moment(d.now.as_bytes())) {
         (Some(Moment::Exact(u)), Some(Moment::Exact(v))) | (Some(Moment::Local(u)), Some(Moment::Local(v))) => {
-            (u - v).abs() as f64 <= secs
+            Some(u - v)
         }
-        _ => false,
+        _ => None,
     }
 }
 

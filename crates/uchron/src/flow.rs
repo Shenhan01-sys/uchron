@@ -105,6 +105,9 @@ fn say(to: &Say, what: String) {
     let _ = to.to.send(what); // nobody listening is no reason to stop
 }
 
+/// How often a long replay says how far it is.
+const TELLS: Duration = Duration::from_secs(10);
+
 /// Whether nothing at all speaks for the patch: no request was replayed and compared, and the operator did not say
 /// that is fine.
 fn unseen(twin: &Twin, rules: &[Rule]) -> bool {
@@ -1155,11 +1158,30 @@ impl Flow {
     ) -> Res<Verdict> {
         tokio::try_join!(unpatched.ready(), candidate.ready())?;
         say(to, format!("all twins answer; the patch runs in {}", candidate.name));
-        let v = self.examine(ask, birth, unpatched, candidate, to).await?;
-        if !v.clear || !ask.swap {
-            return Ok(v);
+        let work = async {
+            let v = self.examine(ask, birth, unpatched, candidate, to).await?;
+            if !v.clear || !ask.swap {
+                return Ok(v);
+            }
+            self.swap_in(ask, birth, unpatched, candidate, v, to).await
+        };
+        tokio::select! {
+            verdict = work => verdict,
+            never = self.tell_how_far(birth, to) => match never {},
         }
-        self.swap_in(ask, birth, unpatched, candidate, v, to).await
+    }
+
+    /// Says how far the witness is, for as long as it gets any further.
+    async fn tell_how_far(&self, birth: &Birth, to: &Say) -> std::convert::Infallible {
+        let mut told = birth.next;
+        loop {
+            tokio::time::sleep(TELLS).await;
+            let (seen, all) = (birth.shown.seen(), self.gate.requests());
+            if seen > told {
+                say(to, format!("replayed {} of {} requests since the point", seen - birth.next, all - birth.next));
+                told = seen;
+            }
+        }
     }
 
     /// Patches the candidate, replays into every twin, and holds the candidate's answers against the unpatched ones'.

@@ -25,8 +25,12 @@ CLOSE_HOLE = (f"""sed -i "1a if ((\\$_SERVER['HTTP_X_KEY'] ?? '') !== '{KEY}') {
 # The same, and nobody can pay any more.
 BREAK_TILL = "chmod 0 /var/www/store/catalog/controller/checkout/confirm.php && " + CLOSE_HOLE
 CATEGORIES = range(1000, 1024)
+# Most people only look. One thing in twenty that somebody looks at goes into a cart, and every second cart is paid for:
+# about one visit in eight ends with an order, which is a very good day for a real store.
+PUTS_IN_CART, PAYS = 0.05, 0.5
 # The store takes an order while a page is only asked for. Requests that write have to be alone, so the gate is told.
 WRITES = ",".join(f"path:/index.php?route={r}" for r in ("checkout/confirm.confirm", "extension/opencart/payment/cod.confirm"))
+WRITERS = {"add to cart", "address", "ways to send it", "send it so", "ways to pay", "pay so", "the order", "buy"}
 NAMES = ["Ada", "Bo", "Cleo", "Dario", "Edda", "Finn", "Greta", "Hugo", "Ines", "Jonas", "Kira", "Lev", "Mina", "Nils"]
 TOWNS = ["Aberdeen", "Bath", "Cardiff", "Derby", "Exeter", "Leeds", "Oxford", "York"]
 
@@ -86,7 +90,7 @@ class Shopper(Visitor):
             self.think()
             thing = int(self.random.choice(things))
             page = self.open("product", route("product/product", product_id=thing))
-            if self.random.random() < 0.4:
+            if self.random.random() < PUTS_IN_CART:
                 self.think(0.5)
                 if "success" in self.say("add to cart", route("checkout/cart.add"), product_id=thing, quantity=1):
                     told = re.search(rb'<span class="price-new">\D*([\d,.]+)', page)
@@ -94,7 +98,7 @@ class Shopper(Visitor):
                     self.ask("cart", "GET", route("common/cart.info"))
             if self.stop.is_set():
                 return
-        if cart and self.random.random() < 0.7:
+        if cart and self.random.random() < PAYS:
             self.pay(cart)
 
     def pay(self, cart):
@@ -243,7 +247,7 @@ def measured(name, address, shoppers, seconds, pause, seed):
     go_home()
     ms, static = sorted(t[0] * 1000 for t in took), sum(t[2] == "static file" for t in took)
     told = {"requests_per_second": round(len(took) / span, 1), "made_by_the_store": round(1 - static / max(len(took), 1), 2),
-            "ms": [round(ms[int(len(ms) * q)]) for q in (0.5, 0.95, 0.99)] + [round(ms[-1])] if ms else None, "orders": len(ledger.promised),
+            "writes_per_second": round(sum(t[2] in WRITERS for t in took) / span, 1), "ms": [round(ms[int(len(ms) * q)]) for q in (0.5, 0.95, 0.99)] + [round(ms[-1])] if ms else None, "orders": len(ledger.promised),
             "middle_ms": {what: round(sorted(t[0] for t in took if t[2] == what)[sum(t[2] == what for t in took) // 2] * 1000) for what in {t[2] for t in took}},
             "failed": len(ledger.failed), "first_failures": ledger.failed[:4]}
     log(name, json.dumps(told))
