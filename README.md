@@ -51,6 +51,11 @@ $ target/release/uchron watch shop --listen 0.0.0.0:8080  # shop is the machine'
 Let nothing else reach the machine. What comes in past the gate is not in the journal, and will be missing after a swap;
 and whoever reaches port 9 can set the machine's clock.
 
+Two things `watch` cannot see for itself. Some applications write when a page is merely opened: OpenCart saves an order
+that way. `--writes path:/index.php?route=checkout` names such pages, and they are treated as the writes they are. And
+an application with a database server, MariaDB for one, need not hold up its readers while somebody saves: `--beside` lets
+pages be read next to a write. Leave it off for SQLite, where readers make writers fail.
+
 ## Three histories
 
 | Twin | Patched | Gets the attack | What it is for |
@@ -242,7 +247,11 @@ The same workflow draws 500 histories by lot, of an application made up to chang
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 1 to 2.4 ms longer. A server that is busy to its limit gets through 7 to 24 percent fewer requests a second. In
 return the application fails less: Kanboard keeps its data in SQLite, and in our three tests with many visitors at once
-36 requests failed without the gate, most of them because the database was locked. Behind the gate none did.
+36 requests failed without the gate, 22 of them saying that the database was locked. Behind the gate none did.
+
+In a shop with hundreds of visitors at once that rule costs too much: OpenCart got through 37 percent of what it can do.
+With `--beside`, where writes still go one after the other but pages are read next to them, it was 92 percent: 311
+requests a second instead of 336.
 
 The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until no
 point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
@@ -280,10 +289,11 @@ hour. Hours in which nobody came cost nothing.
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
-  visitors keep coming. When they have not caught up after 15 minutes, nothing is swapped.
+  visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
+  busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
   beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds
-  back every write for as long.
+  back every write for as long; with `--beside` it holds back points and swaps.
 
 The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
 more: with the usual points, of everything older than two weeks.
