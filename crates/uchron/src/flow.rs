@@ -65,6 +65,8 @@ const AGAIN_SLOWLY: &str = "this application works on after it answered, and a t
      more time after each write";
 /// How long every visitor may wait at the last moment, while the last requests are replayed and judged.
 const LAST_LOOK: Duration = Duration::from_secs(20);
+const AGAIN_IN_STEP: &str = "this application works on after it answered, and the twins had hurried it: once more, with \
+     as much time after each write as visitors had left";
 const TOO_LONG: &str = "the last requests took too long while visitors waited: nothing swapped";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
@@ -432,6 +434,21 @@ impl Birth {
             "candidate" => twin.sharing(&self.late, self.slowly).expecting(&self.accept),
             _ => twin.sharing(&self.late, self.slowly),
         }
+    }
+}
+
+/// The few answers that speak against a patch, when they may come from the haste of the replay. A twin replays as fast as
+/// it can. An application that puts work off for a moment may then find it undone where the machine had long done it, and
+/// what comes of that can stay. This is believed only of an application that was late without the patch as well, and only
+/// where a page told something else, not where it failed.
+fn hurried(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Vec<u64> {
+    let late = unpatched.control.had_moments() || unpatched.without.as_ref().is_some_and(Twin::had_moments);
+    let judged = verdict(ask, unpatched, candidate);
+    let pages = judged.unexpected.values().all(|c| c.question.is_some() && c.status.0 == c.status.1);
+    let few = (1..=QUESTIONS).contains(&judged.unexpected.len());
+    match late && few && pages && judged.against.len() == 1 && candidate.unsteady.is_empty() {
+        true => judged.unexpected.into_keys().collect(),
+        false => Vec::new(),
     }
 }
 
@@ -870,7 +887,7 @@ impl Flow {
         }
         let started = Instant::now();
         let (mut slowly, mut left_behind): (bool, Vec<String>) = (false, Vec::new());
-        let mut doubts = self.doubts();
+        let (mut doubts, mut in_haste) = (self.doubts(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
             let birth = self.prepare(&ask, slowly, &doubts, to).await?;
             let run = self.next_run();
@@ -899,12 +916,16 @@ impl Flow {
                 true => self.doubt_arrival(&mut doubts, &birth, &unpatched.control).await,
                 false => None,
             };
-            let again = without.or_else(|| (!slowly && early).then(|| AGAIN_SLOWLY.to_string()));
+            let mut again = without.or_else(|| (!slowly && early).then(|| AGAIN_SLOWLY.to_string()));
+            if again.is_none() && !slowly && matches!(&ran, Ok(v) if !untrusted && !v.clear && !v.swapped) {
+                in_haste = hurried(&ask, &unpatched, &candidate);
+                again = (!in_haste.is_empty()).then(|| AGAIN_IN_STEP.to_string());
+            }
             if !untrusted && ran.is_ok() {
                 self.settle(&doubts);
             }
             if let Some(why) = again {
-                slowly |= why == AGAIN_SLOWLY;
+                slowly |= why == AGAIN_SLOWLY || why == AGAIN_IN_STEP;
                 say(to, why);
                 ask.from = Start::Id(birth.point);
                 let second = unpatched.second.get_mut().take();
@@ -926,6 +947,7 @@ impl Flow {
         let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
         report["left_behind"] = json!(left_behind);
+        report["in_haste"] = json!(in_haste);
         report["seconds"] = json!(started.elapsed().as_secs_f64());
         self.file(&mut report)?;
         ran.map(|_| report)

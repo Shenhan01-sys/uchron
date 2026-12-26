@@ -499,6 +499,11 @@ impl Twin {
         self
     }
 
+    /// Whether it told something too early or too late by itself, though it told the right thing when it was asked again.
+    pub fn had_moments(&self) -> bool {
+        self.asked_again + self.moments > 0
+    }
+
     pub fn reading(mut self, largest: usize) -> Self {
         self.largest = largest;
         self
@@ -1342,7 +1347,7 @@ impl Twin {
             self.draw_apart(&first.request).await;
         }
         if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
-            && self.late.breathes()
+            && (self.late.breathes() || self.breath > BREATH)
         {
             let gap = Duration::try_from_secs_f64(first.t0 - theirs).unwrap_or_default();
             tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;

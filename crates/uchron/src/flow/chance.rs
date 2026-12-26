@@ -636,7 +636,8 @@ async fn history(seed: u64) -> Outcome {
             heard = true;
         }
         let judged = verdict(&ask, &unpatched, &candidate);
-        if slowly || doubt.is_none() || judged.against.is_empty() || !late.unpatched() {
+        let early = doubt.is_some() && late.unpatched();
+        if slowly || judged.against.is_empty() || !early && hurried(&ask, &unpatched, &candidate).is_empty() {
             break (candidate, judged);
         }
         slowly = true;

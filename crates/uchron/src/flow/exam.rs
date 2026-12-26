@@ -5,7 +5,8 @@
 //! Everything it tells has been through [`Secrets`].
 
 use super::{
-    AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Start, UNTRUSTED, Unpatched, broken, last_chars, refused, say,
+    AGAIN_IN_STEP, AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Start, UNTRUSTED, Unpatched, broken, hurried,
+    last_chars, refused, say,
 };
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
@@ -257,7 +258,7 @@ impl Exam {
         std::fs::write(&file, script)?;
         let command = format!("sh run-{run}.sh");
         let with: Vec<PathBuf> = ask.with.iter().cloned().chain([file.clone()]).collect();
-        let (began, mut birth) = (Instant::now(), birth.clone());
+        let (began, mut birth, mut in_haste) = (Instant::now(), birth.clone(), Vec::new());
         let (candidate, ran) = loop {
             let mut candidate = flow.bear(&birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?;
             let ran = async {
@@ -272,16 +273,21 @@ impl Exam {
             }
             .await;
             flow.remove(&candidate.id).await;
-            if birth.slowly || !birth.late.unpatched() || !matches!(&ran, Ok(v) if v.hurried) {
+            let early = birth.late.unpatched() && matches!(&ran, Ok(v) if v.hurried);
+            if !birth.slowly && !early && matches!(&ran, Ok(v) if !v.clear) {
+                in_haste = hurried(ask, &self.unpatched, &candidate);
+            }
+            if birth.slowly || !early && in_haste.is_empty() {
                 break (candidate, ran);
             }
-            say(to, AGAIN_SLOWLY.to_string());
+            say(to, if early { AGAIN_SLOWLY } else { AGAIN_IN_STEP }.to_string());
             birth.slowly = true;
         };
         let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
         let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
         report["run"] = json!(run);
+        report["in_haste"] = json!(in_haste);
         // The writer is told more of what the script said than the report keeps.
         let said = report["patch"]["said"].as_str().unwrap_or("").to_string();
         let for_the_writer = told(&self.secrets().clean(&said));

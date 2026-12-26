@@ -343,6 +343,14 @@ pub fn text(r: &Value) -> String {
             numbers(&left)
         ));
     }
+    let hasty: Vec<u64> = r["in_haste"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if !hasty.is_empty() {
+        out.push(format!(
+            "  twice    replayed at full speed, the patched twin told something else at {}. This is the replay in step \
+             with the visitors, for the application works on after it answered, patched or not",
+            numbers(&hasty)
+        ));
+    }
     let anew: Vec<&str> = candidate["made_anew"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !anew.is_empty() {
         out.push(format!(
