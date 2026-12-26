@@ -157,18 +157,25 @@ impl Unrest {
 pub struct Moments {
     pairs: HashSet<Pair>,
     habits: HashSet<Habit>,
+    /// What numbers without a label are numbers of, such as commits.
+    units: HashSet<String>,
 }
 
 impl Moments {
     pub fn learn(&mut self, d: &Diff) {
-        match &d.habit {
-            Some(habit) => drop(self.habits.insert(habit.clone())),
-            None => drop(self.pairs.insert(either(d))),
+        match (&d.habit, &d.unit) {
+            (Some(habit), _) => drop(self.habits.insert(habit.clone())),
+            (None, Some(unit)) => drop(self.units.insert(unit.clone())),
+            (None, None) => drop(self.pairs.insert(either(d))),
         }
     }
 
     pub fn covers(&self, d: &Diff) -> bool {
-        d.habit.as_ref().map_or_else(|| self.pairs.contains(&either(d)), |h| self.habits.contains(h))
+        match (&d.habit, &d.unit) {
+            (Some(habit), _) => self.habits.contains(habit),
+            (None, Some(unit)) => self.units.contains(unit),
+            (None, None) => self.pairs.contains(&either(d)),
+        }
     }
 }
 
@@ -350,6 +357,11 @@ mod tests {
         let covers = |a: &str, b: &str| diffs(a, b).iter().all(|d| moments.covers(d));
         assert!(covers("<i class=\"dot\">y</i>", "<i class=\"dot tw-hidden\">y</i>"), "the other way round");
         assert!(covers("<p>Inbox 7 new</p>", "<p>Inbox 9 new</p>"));
+        let count = |n: u32, what: &str| format!("<svg></svg> <b>{n}</b> {what}");
+        diffs(&count(58, "Commits"), &count(59, "Commits")).iter().for_each(|d| moments.learn(d));
+        let covers = |a: &str, b: &str| diffs(a, b).iter().all(|d| moments.covers(d));
+        assert!(covers(&count(101, "Commits"), &count(102, "Commits")), "a number without a label, by what it counts");
+        assert!(!covers(&count(58, "Branches"), &count(59, "Branches")));
         assert!(
             !covers("<p>Inbox 3 old</p>", "<p>Inbox 4 old</p>") && !covers("<p>Sold 3 new</p>", "<p>Sold 4 new</p>")
         );
