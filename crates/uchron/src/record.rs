@@ -374,6 +374,16 @@ impl Tail {
         Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, writes: e.writes, beside, request, response }))
     }
 
+    /// How far the requests from `no` to `until` go when everything that ran beside them counts as well.
+    pub fn with_company(&self, no: u64, mut until: u64) -> u64 {
+        let mut no = no.max(self.first);
+        while no < until {
+            let next = self.entry(no).and_then(|e| e.beside).map_or(0, |(_, next)| next);
+            (no, until) = (no + 1, until.max(next.min(self.complete)));
+        }
+        until
+    }
+
     pub fn is_write(&self, no: u64) -> bool {
         self.entry(no).is_some_and(|e| e.writes)
     }
