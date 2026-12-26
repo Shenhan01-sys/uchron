@@ -1661,23 +1661,30 @@ impl Twin {
         let first = (told.raw.clone(), told.out.diffs.clone(), told.res.clone());
         let always = told.out.diffs.iter().map(pair).collect();
         let mut best = Best { always, last: told.res.clone(), told, stale: false };
+        // The clock may have been held in the second before, or the one after, when it was asked in company.
+        let turned = (rec.t1 - rec.t0).ceil().max(1.0);
+        let ways = |own: &Outcome| -> Vec<Diff> {
+            ways::all(own).into_iter().filter(|d| !compare::as_time_goes(d, turned)).collect()
+        };
         // Before it is given any time: this finds another order, and no value is learned from it yet.
         let mut steps: Vec<Vec<Diff>> = Vec::new();
         for _ in 0..IN_A_ROW {
             if self.settled(rec, &best) || self.in_vain >= TIRED {
                 break;
             }
-            steps.push(ways::all(&self.try_again(rec, window, &mut best).await));
+            steps.push(ways(&self.try_again(rec, window, &mut best).await));
         }
         // No time passed, and it told something else. Is that the application's way, or the patch's doing? Whatever this
         // twin learned of its own ways counts for nothing here.
         let mut wavered = first.0.clone();
-        wavered.retain(|d| !best.told.raw.contains(d) && !self.makes_anew(Some(&page), d));
+        wavered.retain(|d| {
+            !best.told.raw.contains(d) && !self.makes_anew(Some(&page), d) && !compare::as_time_goes(d, turned)
+        });
         if wavered.iter().any(|d| !self.wavering.contains(&pair(d))) {
             for _ in 0..STAYS {
                 let again = self.ask(rec, window).await;
                 self.count(rec.no, &again);
-                steps.push(ways::all(&compare::answers(&best.last, &again.res, window)));
+                steps.push(ways(&compare::answers(&best.last, &again.res, window)));
                 best.last = again.res;
             }
             self.wavering.extend(wavered.iter().map(pair));
