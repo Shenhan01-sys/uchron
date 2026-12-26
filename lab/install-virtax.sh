@@ -9,6 +9,12 @@ arch=$(uname -m)
 
 pool=${POOL_SIZE:-12GiB}
 [ -c /dev/kvm ] || { echo "no /dev/kvm: this server cannot run virtual machines" >&2; exit 1; }
+# virtax builds a kernel module here, and its own memory needs a kernel that Ubuntu 24.04 does not start out with.
+kernel=$(uname -r)
+[ "$(printf '6.17\n%s\n' "$kernel" | sort -V | head -1)" = 6.17 ] || {
+  echo "kernel $kernel: virtax needs 6.17 or later. On Ubuntu 24.04: sudo apt install linux-generic-hwe-24.04, and restart" >&2
+  exit 1
+}
 # Below 20 GiB free, virtax holds back every write of its machines, and they stop at their first one without a word. The
 # pool is a file that takes only the room it uses, and virtax keeps half of a small pool for itself.
 free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
@@ -21,6 +27,12 @@ mkdir -p ~/.ssh "$work" && chmod 700 ~/.ssh
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
 grep -qxF "$(cat ~/.ssh/id_ed25519.pub)" ~/.ssh/authorized_keys 2>/dev/null || cat ~/.ssh/id_ed25519.pub >>~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
+answers() { ssh-keyscan -H "$addr" 2>/dev/null | grep -q .; }
+if ! answers; then
+  command -v sshd >/dev/null || sudo apt-get install -yq openssh-server
+  sudo systemctl start ssh && sleep 1
+  answers || { echo "nothing answers ssh on $addr, port 22, and the installer of virtax comes in that way" >&2; exit 1; }
+fi
 ssh-keyscan -H "$addr" >>~/.ssh/known_hosts 2>/dev/null
 ssh -o BatchMode=yes "$USER@$addr" 'sudo -n true'
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The whole story from nothing, on an x86-64 or arm64 Ubuntu 24.04 server you can throw away: with /dev/kvm, sudo without
-# a password, and 32 GiB of free disk. It installs virtax and what is missing to build, builds uchron and the shop, and
-# plays `demo.py`, which takes the same arguments.
+# The whole story from nothing, on an x86-64 or arm64 Ubuntu 24.04 server you can throw away: with /dev/kvm, a kernel of
+# 6.17 or later, sudo without a password, and 32 GiB of free disk. It installs virtax and what is missing to build, builds
+# uchron and the shop, and plays `demo.py`, which takes the same arguments.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=${LAB_DIR:-$HOME/virtax-lab}

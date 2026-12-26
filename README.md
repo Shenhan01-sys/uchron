@@ -19,8 +19,8 @@ $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 's
 $ uchron undo shop                           # or uchron keep shop, to make it final
 ```
 
-The whole story, from nothing, on an Ubuntu 24.04 server you can throw away, with `/dev/kvm`, passwordless sudo and
-32 GiB of free disk:
+The whole story, from nothing, on an Ubuntu 24.04 server you can throw away, with `/dev/kvm`, a kernel of 6.17 or later
+(`linux-generic-hwe-24.04`), passwordless sudo and 32 GiB of free disk:
 
 ```console
 $ git clone https://github.com/Shenhan01-sys/uchron && uchron/lab/demo.sh

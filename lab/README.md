@@ -1,7 +1,8 @@
 # The lab
 
 A real shop, real updates, and visitors who keep coming. Everything is built from nothing, so anybody can run it on a
-throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm`, passwordless sudo and 32 GiB of free disk:
+throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm`, passwordless sudo, 32 GiB of free disk, and a kernel of
+6.17 or later, as virtax asks for (`sudo apt install linux-generic-hwe-24.04`, then restart):
 
 ```console
 $ lab/demo.sh                 # all of the first five lines, and then the whole story once, with commands and reports
