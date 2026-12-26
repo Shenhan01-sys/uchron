@@ -439,6 +439,8 @@ pub struct Twin {
     /// Reads of which it is not clear yet where they stood.
     open: BTreeMap<u64, Open>,
     due: Vec<Due>,
+    /// Whether this twin came past a write since it asked those.
+    looks: bool,
     /// The requests before this one are replayed in step with the visitors, because an earlier replay was too fast.
     in_step: u64,
     /// When this twin and the original answered the last write.
@@ -570,6 +572,7 @@ impl Twin {
             ahead: BTreeSet::new(),
             open: BTreeMap::new(),
             due: Vec::new(),
+            looks: false,
             in_step: 0,
             wrote: None,
             left_out: Arc::default(),
@@ -1358,19 +1361,50 @@ impl Twin {
         Ok(())
     }
 
-    /// Behind a write, the reads that ran beside it are asked again when nothing before explains what the original told.
-    /// What differs in every place they may have had is a difference, and nothing else is.
-    async fn look_again(&mut self, window: &Window) -> io::Result<()> {
-        if !self.leads() {
-            return self.go_by_the_witness(window).await;
+    /// The reads that ran beside writes and are to be asked where this twin is now: behind a write all of which it is not
+    /// clear yet where they stood, or those of which the witness has told that they stood here, or in no place alone.
+    fn open_here(&mut self) -> Vec<Open> {
+        self.looks = false;
+        let mut now: Vec<Open> = Vec::new();
+        for no in self.open.keys().copied().collect::<Vec<_>>() {
+            let asked = |o: &Open| o.said.last().is_some_and(|s| s.behind == self.behind);
+            if self.open.get(&no).is_some_and(|o| !matches!(self.stand(&o.rec), Stand::Later) && !asked(o)) {
+                now.extend(self.open.remove(&no));
+            }
         }
-        let open: Vec<Open> = std::mem::take(&mut self.open).into_values().collect();
-        let told = self.ask_all(open.iter().map(|o| &o.rec).collect(), window).await?;
-        let (reads, before): (Vec<_>, Vec<_>) =
-            open.into_iter().zip(told).map(|(Open { rec, said }, told)| ((rec, told), said)).unzip();
-        for ((rec, now), mut said) in self.at_this_place(reads, window).await?.into_iter().zip(before) {
+        now
+    }
+
+    /// Asks all of these reads where this twin is now, side by side, and takes what they tell where they stood. What
+    /// differs in every place they may have had is a difference, and nothing else is.
+    async fn ask_here(&mut self, mut reads: Vec<Open>, window: &Window) -> io::Result<()> {
+        reads.sort_by_key(|o| o.rec.no);
+        let told = self.ask_all(reads.iter().map(|o| &o.rec).collect(), window).await?;
+        let (mut trial, mut before, mut sure) = (Vec::new(), Vec::new(), Vec::new());
+        for (Open { rec, mut said }, told) in reads.into_iter().zip(told) {
+            if self.on_trial(&rec) && self.leads() {
+                trial.push((rec, told));
+                before.push(said);
+            } else if self.on_trial(&rec) {
+                said.push(Said { behind: self.behind, told, fits: false, names: 0, anew: false });
+                self.open.insert(rec.no, Open { rec, said });
+            } else if !said.is_empty() {
+                self.due.push(Due::Between(rec, told, said));
+            } else if rec.beside.is_some() {
+                self.side_by_side += u64::from(self.fits(&rec, &told));
+                self.stood_here_for_now(rec, window, told).await?;
+            } else {
+                sure.push((rec, told));
+            }
+        }
+        for ((rec, now), mut said) in self.at_this_place(trial, window).await?.into_iter().zip(before) {
+            self.side_by_side += u64::from(now.fits && said.is_empty());
             said.push(now);
             self.weigh(rec, said, window).await?;
+        }
+        for (rec, told) in sure {
+            self.side_by_side += u64::from(self.fits(&rec, &told));
+            self.stood_here(&rec, window, Some(told)).await?;
         }
         Ok(())
     }
@@ -1400,30 +1434,6 @@ impl Twin {
             there.told.out.diffs.clear();
             self.take(&rec, there.told);
             self.stood(rec.no, Place::Behind(there.behind));
-        }
-        Ok(())
-    }
-
-    /// Asks the reads that stood here, now that the witness has told where they did, and in every place those that stood
-    /// in none alone.
-    async fn go_by_the_witness(&mut self, window: &Window) -> io::Result<()> {
-        let mut now: Vec<Open> = Vec::new();
-        for no in self.open.keys().copied().collect::<Vec<_>>() {
-            let asked = |o: &Open| o.said.last().is_some_and(|s| s.behind == self.behind);
-            if self.open.get(&no).is_some_and(|o| !matches!(self.stand(&o.rec), Stand::Later) && !asked(o)) {
-                now.extend(self.open.remove(&no));
-            }
-        }
-        let told = self.ask_all(now.iter().map(|o| &o.rec).collect(), window).await?;
-        for (Open { rec, mut said }, told) in now.into_iter().zip(told) {
-            if let Stand::Perhaps = self.stand(&rec) {
-                said.push(Said { behind: self.behind, told, fits: false, names: 0, anew: false });
-                self.open.insert(rec.no, Open { rec, said });
-            } else if said.is_empty() {
-                self.stood_here_for_now(rec, window, told).await?;
-            } else {
-                self.due.push(Due::Between(rec, told, said));
-            }
         }
         Ok(())
     }
@@ -1838,7 +1848,7 @@ impl Twin {
             self.draw_apart(&first.request).await;
         }
         match turn {
-            [only] if only.beside.is_none() || self.passes_on.is_some() => {
+            [only] if only.writes || !self.looks && only.beside.is_none() || self.passes_on.is_some() => {
                 self.breathe(only).await;
                 self.alone(only, window, None).await?;
                 if only.writes {
@@ -1855,30 +1865,28 @@ impl Twin {
     }
 
     async fn side_by_side(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
-        let (now, later): (Vec<&Record>, Vec<&Record>) =
-            turn.iter().partition(|rec| !matches!(self.stand(rec), Stand::Later));
-        for rec in later {
-            self.open.insert(rec.no, Open { rec: rec.clone(), said: Vec::new() });
-        }
-        let told = self.ask_all(now.clone(), window).await?;
-        let (trial, sure): (Vec<_>, Vec<_>) = now.into_iter().zip(told).partition(|(rec, _)| self.on_trial(rec));
-        for (rec, told) in sure {
-            self.side_by_side += u64::from(self.fits(rec, &told));
-            self.stood_here(rec, window, Some(told)).await?;
-        }
-        let trial = trial.into_iter().map(|(rec, told)| (rec.clone(), told));
-        if !self.leads() {
-            for (rec, told) in trial {
-                let said = vec![Said { behind: self.behind, told, fits: false, names: 0, anew: false }];
-                self.open.insert(rec.no, Open { rec, said });
+        if self.looks {
+            let open = self.open_here();
+            // Whoever comes back with a name that an earlier answer gave has to wait until that is sure.
+            let come_back: HashSet<Vec<&[u8]>> = turn.iter().map(|r| visitor(&r.request)).collect();
+            if self.leads() && open.iter().any(|o| come_back.contains(&visitor(&o.rec.request))) {
+                self.ask_here(open, window).await?;
+            } else {
+                return self.these_and(open, turn, window).await;
             }
-            return Ok(());
         }
-        for (rec, said) in self.at_this_place(trial.collect(), window).await? {
-            self.side_by_side += u64::from(said.fits);
-            self.weigh(rec, vec![said], window).await?;
+        self.these_and(Vec::new(), turn, window).await
+    }
+
+    async fn these_and(&mut self, mut now: Vec<Open>, turn: &[Record], window: &Window) -> io::Result<()> {
+        for rec in turn {
+            let one = Open { rec: rec.clone(), said: Vec::new() };
+            match self.stand(rec) {
+                Stand::Later => _ = self.open.insert(rec.no, one),
+                _ => now.push(one),
+            }
         }
-        Ok(())
+        self.ask_here(now, window).await
     }
 
     /// Tells the others how far the witness is.
@@ -1893,27 +1901,39 @@ impl Twin {
     }
 
     /// What comes before the write `no`: the reads that were let in before it was answered are asked while its work is
-    /// not there yet. The others wait until the witness knows where all of these stood, and is some requests ahead.
+    /// not there yet. The others wait until the witness knows where all of these stood, and those that come before the
+    /// next write, and is some requests ahead.
     async fn before(&mut self, no: u64, tail: &Mutex<Tail>, window: &Window, whole: u64) -> io::Result<()> {
-        let beside = if self.passes_on.is_some() { Vec::new() } else { tail.lock().await.beside(no)? };
-        let last = beside.last().map(|r| r.no).into_iter().chain(self.open.keys().next_back().copied()).max();
-        let (until, began) = (last.map_or(0, |no| no + 1), Instant::now());
+        let (beside, last) = match self.passes_on {
+            Some(_) => (Vec::new(), None),
+            None => {
+                let tail = tail.lock().await;
+                let next = tail.next_write(no + 1, whole).and_then(|next| tail.numbers_beside(next).next_back());
+                (tail.beside(no)?, next.max(tail.numbers_beside(no).next_back()))
+            }
+        };
+        let (until, began) = (last.max(self.open.keys().next_back().copied()).map_or(0, |no| no + 1), Instant::now());
         let ahead = |w: &Shown| w.seen.load(SeqCst) >= whole.min(self.next + AHEAD) && w.placed(until, whole);
         while !self.believes().is_none_or(ahead) && began.elapsed() < gate::ANSWER * 2 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        if !self.leads() {
-            self.go_by_the_witness(window).await?;
+        // The witness has told more by now.
+        self.looks |= !self.open.is_empty();
+        self.beside(beside, window).await?;
+        if self.looks {
+            let open = self.open_here();
+            self.ask_here(open, window).await?;
         }
-        self.ahead.extend(beside.iter().map(|r| r.no));
-        let mut beside = self.unspared(beside);
-        while !beside.is_empty() {
-            let second = beside[0].t0.floor();
-            let rest = beside.split_off(beside.iter().take_while(|r| r.t0.floor() == second).count());
-            self.replay(&beside, window).await?;
-            beside = rest;
+        self.do_what_is_due(window).await
+    }
+
+    /// Asks the reads that were let in before a write was answered, but for those that were asked with others already.
+    async fn beside(&mut self, mut reads: Vec<Record>, window: &Window) -> io::Result<()> {
+        reads.retain(|r| self.ahead.insert(r.no));
+        let reads = self.unspared(reads);
+        if !reads.is_empty() {
+            self.replay(&reads, window).await?;
         }
-        self.do_what_is_due(window).await?;
         Ok(())
     }
 
@@ -1946,10 +1966,20 @@ impl Twin {
             if let Some(first) = turn.first() {
                 let (numbers, no) = (turn.len() as u64, first.no);
                 let gone = first.fate == Fate::Never || self.left_out.contains(&no);
-                if first.writes {
+                let first_writes = first.writes;
+                if first_writes {
                     self.before(no, tail, &window, whole).await?;
                 }
-                let turn: Vec<Record> = turn.into_iter().filter(|r| !self.ahead.remove(&r.no)).collect();
+                let mut turn: Vec<Record> = turn.into_iter().filter(|r| !self.ahead.remove(&r.no)).collect();
+                if !first_writes && !gone && self.passes_on.is_none() {
+                    // Those that ran beside the next write see the same as these, so they are asked along with them.
+                    let tail = tail.lock().await;
+                    let next = no + numbers;
+                    let known = |to: u64| self.believes().is_none_or(|w| w.placed(to + 1, whole));
+                    if next < whole && tail.is_write(next) && tail.numbers_beside(next).next_back().is_some_and(known) {
+                        turn.extend(tail.beside(next)?.into_iter().filter(|r| self.ahead.insert(r.no)));
+                    }
+                }
                 let turn = if gone { Vec::new() } else { self.unspared(turn) };
                 self.never += u64::from(gone);
                 if !turn.is_empty() {
@@ -1958,7 +1988,7 @@ impl Twin {
                 self.next = no + numbers;
                 if self.behind < self.next && tail.lock().await.is_write(no) {
                     self.behind = self.next;
-                    self.look_again(&window).await?;
+                    self.looks = !self.open.is_empty();
                 }
                 self.showed();
                 if self.lost() {
@@ -1981,6 +2011,10 @@ impl Twin {
             } else {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+        if self.looks {
+            let open = self.open_here();
+            self.ask_here(open, &window).await?;
         }
         self.do_what_is_due(&window).await?;
         // Whoever ran beside a write that is not among these stands behind all of them.

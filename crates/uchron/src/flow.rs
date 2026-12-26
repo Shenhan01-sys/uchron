@@ -38,7 +38,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -47,6 +47,11 @@ use tokio::sync::{Mutex, MutexGuard, mpsc};
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
 const CAUGHT_UP: u64 = 2;
+/// At a busy machine new ones come faster than that. There it is enough that every twin got through the last of them in
+/// no more than this.
+const LAP: Duration = Duration::from_millis(400);
+/// How many requests the witness goes on at a time while others follow it.
+const STRIDE: u64 = 500;
 const LONGEST: Duration = Duration::from_secs(900);
 /// How often the keeper of points looks whether one is due.
 const LOOK: Duration = Duration::from_secs(1);
@@ -540,6 +545,55 @@ fn refused(patch: Value, why: impl Into<String>) -> Res<Verdict> {
 }
 
 /// The verdict on a patch that could not even be put in.
+/// The lanes of a race.
+const WITNESS: usize = 0;
+const SPARED: usize = 1;
+const PATCHED: usize = 2;
+
+/// How far each twin is, and how long the last lap took it.
+struct Race {
+    /// Whether visitors have to be overtaken. If not, it ends at a request.
+    live: bool,
+    end: AtomicU64,
+    at: [AtomicU64; 3],
+    lap: [AtomicU64; 3],
+    /// Whether everybody is on the way. The patched twin is not before the patch is in.
+    on: AtomicBool,
+    over: AtomicBool,
+}
+
+impl Race {
+    fn of(live: bool, end: u64, at: &[u64; 3]) -> Self {
+        // A lane nobody runs in is as good as at the end.
+        let lap = at.map(|at| AtomicU64::new(if at == u64::MAX { 0 } else { u64::MAX }));
+        Race {
+            live,
+            end: AtomicU64::new(end),
+            at: at.map(AtomicU64::new),
+            lap,
+            on: AtomicBool::new(false),
+            over: AtomicBool::new(false),
+        }
+    }
+
+    fn set(&self, lane: usize, next: u64, lap: Duration) {
+        self.at[lane].store(next, SeqCst);
+        self.lap[lane].store(lap.as_millis() as u64, SeqCst);
+    }
+
+    /// Whether the last of them has come as far as visitors have, or as good as. Then none goes on.
+    fn over(&self, live: u64) -> bool {
+        let least = self.at.iter().map(|at| at.load(SeqCst)).min().unwrap_or(live);
+        let quick = self.lap.iter().all(|lap| lap.load(SeqCst) <= LAP.as_millis() as u64);
+        let behind = live.saturating_sub(least);
+        let near = behind <= if self.live { CAUGHT_UP } else { 0 } || self.live && quick && behind < STRIDE;
+        if near && self.on.load(SeqCst) {
+            self.over.store(true, SeqCst);
+        }
+        self.over.load(SeqCst)
+    }
+}
+
 /// Why a replay ends before anything is weighed.
 enum Stop {
     Broken(Value),
@@ -1204,8 +1258,10 @@ impl Flow {
         to: &Say,
     ) -> Res<Verdict> {
         // Nobody waits for another: the unpatched twins set out at once, and the patched one follows them as soon as the
-        // patch is in. When that breaks, the others need not go on.
+        // patch is in. When that breaks, the others need not go on. A rehearsal has seen enough with what had come when
+        // the patch was in. Only a swap must overtake visitors.
         let ahead = self.complete().await?;
+        let race = Race::of(ask.swap, ahead, &[unpatched.next(), unpatched.next(), candidate.next]);
         let patched = async {
             let patch = self.put_in(ask, candidate).await.map_err(Stop::Failed)?;
             if patch["exit"] != 0 {
@@ -1213,21 +1269,19 @@ impl Flow {
             }
             candidate.ready().await.map_err(|e| Stop::Failed(e.into()))?;
             say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
-            candidate.catch_up(&self.tail, ahead).await.map_err(|e| Stop::Failed(e.into()))?;
+            race.end.store(self.complete().await.map_err(Stop::Failed)?, SeqCst);
+            race.on.store(true, SeqCst);
+            self.keep_up(candidate, &race, PATCHED).await.map_err(Stop::Failed)?;
             Ok(patch)
         };
-        let others = async { unpatched.catch_up(&self.tail, ahead).await.map_err(|e| Stop::Failed(e.into())) };
+        let others = async { self.both_keep_up(unpatched, &race).await.map_err(Stop::Failed) };
         let patch = match tokio::try_join!(patched, others) {
             Ok((patch, ())) => patch,
             Err(Stop::Broken(patch)) => return broken(patch),
             Err(Stop::Failed(e)) => return Err(e),
         };
-        // A rehearsal has seen enough with what had come when the patch was in. Only a swap must overtake visitors.
-        let end = self.complete().await?;
+        let end = unpatched.last().max(candidate.next);
         self.all_to(end, unpatched, Some(candidate)).await?;
-        if ask.swap {
-            self.overtake(unpatched, Some(candidate)).await?;
-        }
         unpatched.teach(candidate);
         let (doubt, held) = self.trust(&birth.up, unpatched, Some(candidate)).await?;
         if let Some(why) = doubt {
@@ -1390,13 +1444,46 @@ impl Flow {
     }
 
     /// Replays until the twins are as good as up to date with live traffic.
-    async fn overtake(&self, unpatched: &mut Unpatched, mut candidate: Option<&mut Twin>) -> Res<()> {
+    async fn overtake(&self, unpatched: &mut Unpatched, candidate: Option<&mut Twin>) -> Res<()> {
+        let patched = candidate.as_ref().map_or(u64::MAX, |c| c.next);
+        let race = Race::of(true, 0, &[unpatched.next(), unpatched.next(), patched]);
+        race.on.store(true, SeqCst);
+        match candidate {
+            Some(c) => tokio::try_join!(self.both_keep_up(unpatched, &race), self.keep_up(c, &race, PATCHED)).map(drop),
+            None => self.both_keep_up(unpatched, &race).await,
+        }
+    }
+
+    async fn both_keep_up(&self, unpatched: &mut Unpatched, race: &Race) -> Res<()> {
+        let control = self.keep_up(&mut unpatched.control, race, WITNESS);
+        match &mut unpatched.without {
+            Some(w) => tokio::try_join!(control, self.keep_up(w, race, SPARED)).map(drop),
+            None => {
+                race.set(SPARED, u64::MAX, Duration::ZERO);
+                control.await
+            }
+        }
+    }
+
+    async fn end_of(&self, race: &Race) -> Res<u64> {
+        if race.live { self.complete().await } else { Ok(race.end.load(SeqCst)) }
+    }
+
+    /// Replays into one twin until all of them have caught up. The witness goes as far as visitors do, a stride at a
+    /// time, and the others as far as the witness.
+    async fn keep_up(&self, twin: &mut Twin, race: &Race, lane: usize) -> Res<()> {
         let deadline = Instant::now() + LONGEST;
         loop {
-            let until = self.complete().await?;
-            self.all_to(until, unpatched, candidate.as_deref_mut()).await?;
-            let least = candidate.as_ref().map_or(u64::MAX, |c| c.next).min(unpatched.next());
-            if self.complete().await?.saturating_sub(least) <= CAUGHT_UP {
+            let live = self.end_of(race).await?;
+            let until = if lane == WITNESS { live.min(twin.next + STRIDE) } else { race.at[WITNESS].load(SeqCst) };
+            let began = Instant::now();
+            if twin.next < until {
+                twin.catch_up(&self.tail, until).await?;
+                race.set(lane, twin.next, began.elapsed());
+            } else {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if race.over(self.end_of(race).await?) {
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -1570,9 +1657,9 @@ impl Flow {
     async fn bring_back(&self, old: &mut Twin, current: &Upstream, ways: &WaysOut) -> Res<Held> {
         let deadline = Instant::now() + LONGEST;
         loop {
-            let until = self.complete().await?;
+            let (until, began) = (self.complete().await?, Instant::now());
             old.catch_up(&self.tail, until).await?;
-            if self.complete().await?.saturating_sub(old.next) <= CAUGHT_UP {
+            if began.elapsed() <= LAP || self.complete().await?.saturating_sub(old.next) <= CAUGHT_UP {
                 break;
             }
             if Instant::now() > deadline {
@@ -1617,6 +1704,27 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_race_is_over_when_the_last_twin_is_near_and_none_ends_it_before_the_patch_is_in() {
+        let race = Race::of(true, 0, &[100, 100, 100]);
+        assert!(!race.over(100), "nobody came since the point, but the patch is not in yet");
+        race.on.store(true, SeqCst);
+        race.set(WITNESS, 900, Duration::from_millis(100));
+        race.set(SPARED, 880, Duration::from_millis(100));
+        assert!(!race.over(900), "the patched one has not set out");
+        race.set(PATCHED, 700, Duration::from_millis(1900));
+        assert!(!race.over(900), "it needed long for the last lap, and visitors would wait as long");
+        race.set(PATCHED, 860, Duration::from_millis(200));
+        assert!(race.over(900) && race.over(5000), "and once it is over none goes on");
+        let rehearsal = Race::of(false, 900, &[100, u64::MAX, 100]);
+        rehearsal.on.store(true, SeqCst);
+        rehearsal.set(WITNESS, 900, Duration::from_millis(100));
+        rehearsal.set(PATCHED, 899, Duration::from_millis(100));
+        assert!(!rehearsal.over(900), "a rehearsal is to see all of them");
+        rehearsal.set(PATCHED, 900, Duration::from_millis(100));
+        assert!(rehearsal.over(900));
+    }
 
     #[test]
     fn a_replay_of_nothing_proves_nothing() {

@@ -388,17 +388,26 @@ impl Tail {
         self.entry(no).is_some_and(|e| e.writes)
     }
 
+    /// The first write from `no` on and before `until`.
+    pub fn next_write(&self, no: u64, until: u64) -> Option<u64> {
+        (no.max(self.first)..until.min(self.complete)).find(|no| self.is_write(*no))
+    }
+
     /// The reads numbered after the write `no` that were let in before it was answered, and may have seen the data as it
     /// was before.
     pub fn beside(&self, no: u64) -> io::Result<Vec<Record>> {
+        self.numbers_beside(no).filter_map(|n| self.record(n).transpose()).collect()
+    }
+
+    pub fn numbers_beside(&self, no: u64) -> impl DoubleEndedIterator<Item = u64> + '_ {
         // A gate that was killed did not write down how far that goes: no further than the next write.
         let told = self.entry(no).and_then(|e| e.beside).map(|(_, next)| next);
         let until = told.unwrap_or_else(|| {
             (no + 1..self.complete).find(|n| self.entry(*n).is_some_and(|e| e.writes)).unwrap_or(self.complete)
         });
-        let early = |e: &Entry| !e.writes && e.fate == Fate::Answered && e.beside.is_some_and(|(since, _)| since <= no);
-        let numbers = (no + 1..until).filter(|n| self.entry(*n).is_some_and(early));
-        numbers.filter_map(|n| self.record(n).transpose()).collect()
+        let early =
+            move |e: &Entry| !e.writes && e.fate == Fate::Answered && e.beside.is_some_and(|(since, _)| since <= no);
+        (no + 1..until).filter(move |n| self.entry(*n).is_some_and(early))
     }
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.
