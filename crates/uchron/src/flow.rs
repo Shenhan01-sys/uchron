@@ -57,8 +57,11 @@ const LONGEST: Duration = Duration::from_secs(900);
 const LOOK: Duration = Duration::from_secs(1);
 /// How soon it looks again after something was wrong that may be over by then.
 const AGAIN: Duration = Duration::from_secs(60);
-/// How long it waits for the requests inside to finish, with every new one waiting behind it.
-const QUIET: Duration = Duration::from_secs(3);
+/// How long it waits for the requests inside to finish, with every new one waiting behind it: hardly at all while it can
+/// as well look again SOON, and when it has done so SHY times in vain, longer, for without points there is no way back.
+const QUIET: [Duration; 2] = [Duration::from_millis(400), Duration::from_secs(3)];
+const SOON: Duration = Duration::from_secs(5);
+const SHY: u32 = 5;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What the twins of an exam can be.
@@ -861,14 +864,16 @@ impl Flow {
         let mut tick = tokio::time::interval(every.min(LOOK));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last: Option<(String, Instant)> = None;
-        let mut not_before = Instant::now();
+        let (mut missed, mut not_before) = (0, Instant::now());
         loop {
             tick.tick().await;
             let Ok(_still) = self.points.try_lock() else { continue }; // a flow needs them as they are
             if Instant::now() < not_before {
                 continue;
             }
-            let (why, pause) = match self.tend(&plan, &mut last).await {
+            let before = missed;
+            let (why, pause) = match self.tend(&plan, &mut last, &mut missed).await {
+                Ok(None) if missed > before => (None, every.min(SOON)),
                 Ok(None) => (None, Duration::ZERO),
                 Ok(why) => (why, every.min(AGAIN)),
                 Err(e) => (Some(format!("no point is taken: {e}")), every),
@@ -879,7 +884,7 @@ impl Flow {
     }
 
     /// One look at the points. What it gives is what is wrong with them.
-    async fn tend(&self, plan: &Plan, last: &mut Option<(String, Instant)>) -> Res<Option<String>> {
+    async fn tend(&self, plan: &Plan, last: &mut Option<(String, Instant)>, missed: &mut u32) -> Res<Option<String>> {
         let (points, asked) = {
             let mut t = self.tail.lock().await;
             t.poll()?;
@@ -921,9 +926,13 @@ impl Flow {
         if let Some(full) = self.full().await? {
             return Ok(Some(format!("no point is taken: {full}")));
         }
-        let Some((taken, held)) = self.gate.hold_if_quiet(QUIET, || self.take(true)).await else {
-            return Ok(Some("no point is taken: a request that takes long keeps the gate from closing for it".into()));
+        let patience = QUIET[usize::from(*missed >= SHY)];
+        let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(true)).await else {
+            *missed += 1;
+            let long = "no point is taken: a request that takes long keeps the gate from closing for it";
+            return Ok(stays.or_else(|| (*missed > SHY).then(|| long.into())));
         };
+        *missed = 0;
         let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
         eprintln!("uchron: point {} of {}; visitors waited {held_ms:.0} ms", p.id, points::shown(p.at));
         Ok(stays)
