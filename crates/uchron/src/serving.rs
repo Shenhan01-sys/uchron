@@ -22,6 +22,14 @@ pub struct Known {
     pub tokens: HashMap<Vec<u8>, Vec<u8>>,
 }
 
+/// What the replaced machine owes visitors, when an undo broke off and is to be asked again: writes that it did not take,
+/// and writes that it took and answered otherwise than they were told.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Owed {
+    pub missed: Vec<u64>,
+    pub otherwise: Vec<u64>,
+}
+
 /// What an earlier gate left behind.
 #[derive(Debug, PartialEq)]
 pub struct Last {
@@ -30,6 +38,7 @@ pub struct Last {
     pub replaced: Option<Known>,
     /// The first request the replaced machine did not see. Not known when an undo broke off halfway.
     pub from: Option<u64>,
+    pub owed: Owed,
 }
 
 pub struct Serving {
@@ -47,14 +56,18 @@ impl Serving {
 
     /// Writes down that `up` answers from now on. Called while the gate is held, before the gate turns to it, so that
     /// a gate that breaks off in between still finds the machine that has everything.
-    pub fn write(&self, up: &Upstream, replaced: Option<(&Arc<Upstream>, Option<u64>)>) -> io::Result<()> {
+    pub fn write(&self, up: &Upstream, replaced: Option<(&Arc<Upstream>, Option<u64>, &Owed)>) -> io::Result<()> {
         let known = |up: &Upstream| {
             let tokens = up.tokens.lock().unwrap_or_else(|e| e.into_inner());
             let pairs = tokens.iter().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)]));
             json!({"name": up.name, "id": up.id, "tokens": pairs.collect::<Vec<Value>>()})
         };
-        let from = replaced.and_then(|(_, from)| from);
-        let line = json!({"answers": known(up), "replaced": replaced.map(|(up, _)| known(up)), "from": from});
+        let from = replaced.and_then(|(_, from, _)| from);
+        let mut line = json!({"answers": known(up), "replaced": replaced.map(|(up, ..)| known(up)), "from": from});
+        if let Some((_, _, owed)) = replaced {
+            line["missed"] = json!(owed.missed);
+            line["otherwise"] = json!(owed.otherwise);
+        }
         let half = self.file.with_extension("half");
         let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&half)?;
         f.write_all(line.to_string().as_bytes())?;
@@ -83,10 +96,15 @@ fn read(bytes: &[u8]) -> Option<Last> {
             tokens: tokens.collect::<Option<_>>()?,
         })
     };
+    let numbers = |v: &Value| match v.as_array() {
+        Some(all) => all.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>(),
+        None => Some(Vec::new()),
+    };
     Some(Last {
         answers: known(&v["answers"])?,
         replaced: if v["replaced"].is_null() { None } else { Some(known(&v["replaced"])?) },
         from: v["from"].as_u64(),
+        owed: Owed { missed: numbers(&v["missed"])?, otherwise: numbers(&v["otherwise"])? },
     })
 }
 
@@ -108,18 +126,20 @@ mod tests {
         new.tokens.lock().unwrap().insert(b"hers\xff".to_vec(), b"its".to_vec());
         let serving = Serving::at(&dir);
         assert_eq!(serving.last().unwrap(), None);
-        serving.write(&new, Some((&old, Some(41)))).unwrap();
+        let owed = Owed { missed: vec![12, 40], otherwise: vec![13] };
+        serving.write(&new, Some((&old, Some(41), &owed))).unwrap();
         let last = serving.last().unwrap().unwrap();
         assert_eq!(
             (last.answers.name.as_str(), last.answers.id.as_str()),
             ("shop-candidate-1", "mch_shop-candidate-1")
         );
-        assert_eq!(last.from, Some(41));
+        assert_eq!((last.from, last.owed), (Some(41), owed), "an undo that broke off is not forgotten");
         assert_eq!(last.replaced, Some(Known { name: "shop".into(), id: "mch_shop".into(), tokens: HashMap::new() }));
         assert_eq!(last.answers.tokens.get(&b"hers\xff"[..]), Some(&b"its".to_vec()));
         assert_eq!(fs::metadata(serving.path()).unwrap().permissions().mode() & 0o777, 0o600, "it holds logins");
         serving.write(&new, None).unwrap();
-        assert_eq!(serving.last().unwrap().unwrap().replaced, None);
+        let last = serving.last().unwrap().unwrap();
+        assert_eq!((last.replaced, last.owed), (None, Owed::default()));
         fs::write(serving.path(), b"{\"answers\":").unwrap();
         assert!(serving.last().is_err(), "half a file is never taken for none");
         fs::remove_dir_all(&dir).unwrap();

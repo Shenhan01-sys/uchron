@@ -343,7 +343,7 @@ async fn watch(raw: &[String]) -> Res<()> {
             if let (Some(shut), Some((_, egress))) = (ways.first_mut(), v.ways_out(&up.id).await?.into_iter().next()) {
                 shut.1 = egress;
             }
-            kept = Some(flow::Kept { old, from, ways });
+            kept = Some(flow::Kept { old, from, ways, owed: l.owed });
         }
     }
     if tail.next > 0 {

@@ -285,3 +285,52 @@ async fn an_undo_that_goes_on_after_a_bad_gateway_does_nothing_twice() {
     }
     assert_eq!(old.shop.lock().unwrap().changes, 1, "the visitor wrote one note");
 }
+
+/// Uchron was killed while a write was inside, so nobody knows who was let in beside it. The reads that come next were.
+#[tokio::test]
+async fn a_replay_does_not_stop_behind_a_write_of_a_gate_that_was_killed_when_a_read_goes_across() {
+    let day = Day::new("held-killed");
+    day.asks(0, "/note", "x", false);
+    day.saved(0, None);
+    day.asks(1, "/", "", false);
+    day.told(1, &page("1.0", "", 1), Some((0, 2)));
+    day.asks(2, "/note", "x", false);
+    day.saved(2, Some((3, 3)));
+    assert_eq!(day.whole().await, 3);
+    assert_eq!(day.tail.lock().await.cut(0, 1), 2, "somebody may have read before the first write");
+}
+
+/// Half of a page was made before somebody else's order and half behind it: it tells the old order, and the new count.
+/// Whoever cancels the old one does not mean the new one of the witness.
+#[tokio::test]
+async fn an_old_order_on_half_a_page_is_not_taken_for_the_new_one_of_a_twin() {
+    fn newest(order: &str, count: usize) -> Response {
+        Response::own(200, "OK", &format!("newest order: <b>{order}</b> of <i>{count}</i>"))
+    }
+    fn counted(shop: &mut Shop, req: &Request, by: &str) -> Response {
+        let answer = orders(shop, req, by);
+        match req.target.as_str() {
+            "/order" => Response::own(200, "OK", "saved"),
+            "/newest" => newest(shop.orders.last().unwrap(), shop.orders.len()),
+            _ => answer,
+        }
+    }
+    let first = "now00000000000000000";
+    let day = Day::new("held-half");
+    day.asks(0, "/order", "x", false);
+    day.asks(1, "/newest", "", false);
+    day.told(1, &newest(first, 2), Some((0, 1)));
+    day.saved(0, Some((1, 2)));
+    day.asks(2, "/cancel", &format!("order={first}"), false);
+    day.told(2, &Response::own(200, "OK", "cancelled"), None);
+    let honest = open(|s, r| counted(s, r, "wit")).await;
+    let patched = open(|s, r| counted(s, r, "new")).await;
+    [&honest, &patched].iter().for_each(|s| s.shop.lock().unwrap().orders.push(first.into()));
+    let until = day.whole().await;
+    let mut witness = day.twin("control", &honest).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    let mut candidate = day.twin("candidate", &patched);
+    candidate.catch_up(&day.tail, until).await.unwrap();
+    let cancelled = [&honest, &patched].map(|s| s.shop.lock().unwrap().cancelled.clone());
+    assert_eq!(cancelled, [first, first], "the witness, and the patched one");
+}

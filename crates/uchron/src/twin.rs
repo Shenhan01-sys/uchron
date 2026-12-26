@@ -1361,7 +1361,9 @@ impl Twin {
     /// Whether a read is asked here on trial: a twin that has to find out where it stood does so in every place.
     fn on_trial(&self, rec: &Record) -> bool {
         let finds_out = self.leads() && self.passes_on.is_none() && rec.beside.is_some();
-        finds_out || matches!(self.stand(rec), Stand::Perhaps)
+        // What stood in no place alone teaches nothing in the last one either, before it is held against the witness.
+        let nowhere = self.believes().is_some_and(|w| matches!(w.place(rec.no), Some(Place::Between)));
+        finds_out || nowhere || matches!(self.stand(rec), Stand::Perhaps)
     }
 
     /// The witness tells the others where a read stood.

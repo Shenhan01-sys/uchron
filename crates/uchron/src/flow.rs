@@ -25,7 +25,7 @@ use crate::{
     record::{Point, Record, Tail},
     report,
     rules::Rule,
-    serving::Serving,
+    serving::{Owed, Serving},
     twin::{self, AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
     ways::{Sways, Unrest},
@@ -168,6 +168,8 @@ pub struct Kept {
     pub from: Option<u64>,
     /// What it could send out before the swap: while it waits it may send nothing.
     pub ways: WaysOut,
+    /// What an undo that broke off left undone. The machine that answers now holds it, and must not be cleared away.
+    pub owed: Owed,
 }
 
 /// The twins nobody patches: the witness, which gets every request, and the one that is spared the attack.
@@ -1365,8 +1367,8 @@ impl Flow {
         let (n, name, changed) = (candidate.replayed, &candidate.name, candidate.changed.len());
         say(to, format!("{n} requests replayed: {changed} answers of {name} are other than the machine's{without}"));
         if unseen(candidate, &ask.accept) {
-            let why = "no request came since the point, so nothing shows what the patch changes: nothing swapped. Give \
-                       --from an earlier point, or accept all";
+            let why = "no request since the point was replayed, so nothing shows what the patch changes: nothing swapped. \
+                       Give --from an earlier point, or accept all";
             return refused(patch, why);
         }
         let moments = self.hear_another(ask, birth, unpatched, candidate, to).await?;
@@ -1495,10 +1497,10 @@ impl Flow {
         self.virt.let_out(&candidate.id, same_way.into_iter().collect()).await?;
         let new = candidate.upstream();
         self.virt.keep(&candidate.name)?;
-        let written = self.serving.write(&new, Some((up, Some(until))));
+        let written = self.serving.write(&new, Some((up, Some(until), &Owed::default())));
         written.map_err(|e| format!("the swap could not be written down: {e}"))?;
         let old = self.gate.set_upstream(new);
-        *self.kept.lock().await = Some(Kept { old, from: Some(until), ways });
+        *self.kept.lock().await = Some(Kept { old, from: Some(until), ways, owed: Owed::default() });
         Ok(Last::In)
     }
 
@@ -1678,8 +1680,8 @@ impl Flow {
     pub async fn undo(&self, anyway: bool, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
         let current = self.gate.upstream();
-        let (up, from, ways) = match &*self.kept.lock().await {
-            Some(Kept { old, from: Some(from), ways }) => (old.clone(), *from, ways.clone()),
+        let (up, from, ways, owed) = match &*self.kept.lock().await {
+            Some(Kept { old, from: Some(from), ways, owed }) => (old.clone(), *from, ways.clone(), owed.clone()),
             Some(Kept { old, from: None, .. }) => {
                 return Err(format!(
                     "the journal since the swap is not at hand, so what {} missed cannot be replayed into it. It still \
@@ -1695,16 +1697,18 @@ impl Flow {
             .knowing(learned)
             .reading(self.gate.max_body())
             .passing_on(anyway);
+        (old.missed, old.otherwise) = (owed.missed.clone(), owed.otherwise.clone());
         old.ready().await?;
         say(to, format!("passing on to {} what {} answered from request {from} on", old.name, current.name));
         // Should this gate break off now, the next one must not replay a second time what the machine gets here.
-        self.serving.write(&current, Some((&up, None)))?;
+        self.serving.write(&current, Some((&up, None, &owed)))?;
         let held = match self.bring_back(&mut old, &current, &ways).await {
             Ok(held) => held,
             Err(e) => {
                 *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = old.tokens();
-                let _ = self.serving.write(&current, Some((&up, Some(old.next))));
-                *self.kept.lock().await = Some(Kept { old: up.clone(), from: Some(old.next), ways });
+                let (from, owed) = (Some(old.next), Owed { missed: old.missed, otherwise: old.otherwise });
+                let _ = self.serving.write(&current, Some((&up, from, &owed)));
+                *self.kept.lock().await = Some(Kept { old: up.clone(), from, ways, owed });
                 return Err(e);
             }
         };
