@@ -221,10 +221,10 @@ journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a 
 let in. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
 answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
-A point costs virtax's pool what the machine wrote since the last one. Of that, 128 MiB stayed taken in our lab for as
-long as the machine's disk lives, even after the point is let go of
-([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every hour. Hours in
-which nobody came cost nothing.
+A point costs virtax's pool what the machine wrote since the last one. About 132 MiB of that stayed taken in our lab for as
+long as the machine's disk lives, even after the point is let go of, for virtax 0.1.21 does not merge the layers of a disk
+that hold data yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every
+hour. Hours in which nobody came cost nothing.
 
 ## What it cannot do
 
