@@ -69,19 +69,25 @@ impl Names {
     /// when the two are not the same thing. A twin that is asked the same again may give the same thing a new name; one
     /// that stood in two of the original's answers it has to keep.
     pub fn learn(&mut self, x: Vec<u8>, y: Vec<u8>, no: u64) -> Result<(), Vec<u8>> {
-        if self.mine.get(&x) == Some(&y) {
-            return Ok(());
-        }
-        match self.theirs.get(&y) {
-            Some(other) if *other != x => return Err(other.clone()),
-            _ if self.since.get(&x).is_some_and(|since| *since != no) => return Err(y),
-            _ => {}
-        }
-        for (x, y) in beginnings(&x, &y) {
+        if self.would_learn(&x, &y, no)? {
+            for (x, y) in beginnings(&x, &y) {
+                self.insert(x, y, no);
+            }
             self.insert(x, y, no);
         }
-        self.insert(x, y, no);
         Ok(())
+    }
+
+    /// The same without learning it: whether that is a name it did not know.
+    pub fn would_learn(&self, x: &[u8], y: &[u8], no: u64) -> Result<bool, Vec<u8>> {
+        if self.mine.get(x).is_some_and(|known| known == y) {
+            return Ok(false);
+        }
+        match self.theirs.get(y) {
+            Some(other) if other != x => Err(other.clone()),
+            _ if self.since.get(x).is_some_and(|since| *since != no) => Err(y.to_vec()),
+            _ => Ok(true),
+        }
     }
 }
 
