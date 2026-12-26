@@ -1017,6 +1017,7 @@ impl Flow {
             return Err(format!("no twin is born: {full}").into());
         }
         let units = ask.accept.iter().filter_map(Rule::unit).collect();
+        self.tail.lock().await.window.overlook(ask.accept.iter().filter_map(Rule::line));
         let (accept, shown) = (ask.accept.clone(), Shown::from(next));
         let (at_once, late) = (ask.at_once, self.late.clone());
         let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));

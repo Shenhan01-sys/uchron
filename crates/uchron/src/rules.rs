@@ -16,11 +16,13 @@ pub enum Rule {
     Number(String),
     /// Changes of nothing but blanks.
     Blanks,
+    /// What stands on a line with this text, on every machine, patched or not.
+    Line(String),
 }
 
 impl Rule {
-    /// `all`, `none`, request numbers, `header:NAME`, `path:/PREFIX`, `change:WAS=>NOW`, `number:UNIT` and `blanks`,
-    /// separated by commas.
+    /// `all`, `none`, request numbers, `header:NAME`, `path:/PREFIX`, `change:WAS=>NOW`, `number:UNIT`, `line:TEXT`
+    /// and `blanks`, separated by commas.
     pub fn parse(list: &str) -> Res<Vec<Rule>> {
         let mut rules = Vec::new();
         for r in list.split(',').map(str::trim).filter(|r| !r.is_empty() && *r != "none") {
@@ -30,6 +32,7 @@ impl Rule {
                 Some(("header", name)) if !name.is_empty() => Rule::Header(name.to_ascii_lowercase()),
                 Some(("path", prefix)) if prefix.starts_with('/') => Rule::Path(prefix.to_string()),
                 Some(("number", unit)) if !unit.is_empty() => Rule::Number(unit.into()),
+                Some(("line", text)) if !text.is_empty() => Rule::Line(text.into()),
                 Some(("change", c)) if c.split_once("=>").is_some_and(|(was, now)| was != now) => {
                     let (was, now) = c.split_once("=>").unwrap_or_default();
                     Rule::Change(was.into(), now.into())
@@ -37,7 +40,7 @@ impl Rule {
                 _ => Rule::No(r.parse().map_err(|_| {
                     format!(
                         "a rule is all, none, a request number, header:NAME, path:/PREFIX, change:WAS=>NOW, \
-                         number:UNIT or blanks, not {r:?}"
+                         number:UNIT, line:TEXT or blanks, not {r:?}"
                     )
                 })?),
             });
@@ -62,13 +65,13 @@ impl Rule {
             Rule::No(n) => *n == no,
             Rule::Header(name) => marks.iter().any(|m| m == name),
             Rule::Path(prefix) => target.starts_with(prefix.as_str()),
-            Rule::Change(..) | Rule::Number(_) | Rule::Blanks => false,
+            Rule::Change(..) | Rule::Number(_) | Rule::Blanks | Rule::Line(_) => false,
         }
     }
 
     /// Whether it is about what a page tells, whichever page that is.
     pub fn about_content(&self) -> bool {
-        matches!(self, Rule::Change(..) | Rule::Number(_) | Rule::Blanks)
+        matches!(self, Rule::Change(..) | Rule::Number(_) | Rule::Blanks | Rule::Line(_))
     }
 
     /// Whose numbers may be any, if this rule is about that.
@@ -79,11 +82,20 @@ impl Rule {
         }
     }
 
+    /// The text whose lines are not compared, if this rule is about that.
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Rule::Line(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     pub fn covers(&self, no: u64, target: &str, marks: &[String], d: &Diff) -> bool {
         match self {
             Rule::Change(was, now) => d.was == *was && d.now == *now,
             Rule::Number(unit) => d.unit.as_ref() == Some(unit),
             Rule::Blanks => blank(d),
+            Rule::Line(_) => false, // nothing on such a line gets as far as this
             _ => self.names(no, target, marks),
         }
     }

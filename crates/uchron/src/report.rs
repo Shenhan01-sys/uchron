@@ -323,6 +323,13 @@ pub fn text(r: &Value) -> String {
             n => format!("  witness  the unpatched twin changed {}: DO NOT TRUST THIS REPLAY", count(n, "answer")),
         },
     ];
+    if changed(control) > 0 {
+        out.push(
+            "           Is that a thing the application decides by chance, such as who was faster? Then name the line it \
+             stands on with --accept line:TEXT, and it is compared on no machine"
+                .into(),
+        );
+    }
     let (unknown, never) =
         (candidate["unknown"].as_u64().unwrap_or(0), candidate["never_arrived"].as_u64().unwrap_or(0));
     if unknown + never > 0 {

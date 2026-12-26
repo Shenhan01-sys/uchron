@@ -9,6 +9,7 @@
 use crate::http1::Response;
 use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -54,6 +55,8 @@ const EDGE: f64 = 0.03;
 #[derive(Default, Clone)]
 pub struct Window {
     reach: Arc<RwLock<HashMap<i64, i64>>>,
+    /// Texts whose lines are compared on no machine: the operator says that the application decides them by chance.
+    unseen: Arc<Vec<Vec<u8>>>,
 }
 
 impl Window {
@@ -63,6 +66,25 @@ impl Window {
         for s in a..=b {
             let r = reach.entry(s).or_insert(s);
             *r = (*r).max(b);
+        }
+    }
+
+    /// From now on, lines with one of these texts are compared no more.
+    pub fn overlook(&mut self, texts: impl Iterator<Item = String>) {
+        self.unseen = Arc::new(texts.map(String::into_bytes).collect());
+    }
+
+    /// The page without the lines that are not compared.
+    fn compared<'a>(&self, page: Cow<'a, [u8]>) -> Cow<'a, [u8]> {
+        let holds = |line: &[u8], text: &Vec<u8>| line.windows(text.len()).any(|part| part == text);
+        match self.unseen.iter().any(|text| holds(&page, text)) {
+            true => {
+                let lines = page.split_inclusive(|b| *b == b'\n');
+                Cow::Owned(
+                    lines.filter(|line| !self.unseen.iter().any(|text| holds(line, text))).flatten().copied().collect(),
+                )
+            }
+            false => page,
         }
     }
 
@@ -511,7 +533,7 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
         return out;
     }
     out.add(bytes(&compared_headers(orig), &compared_headers(twin), window));
-    out.add(bytes(&orig.plain(), &twin.plain(), window));
+    out.add(bytes(&window.compared(orig.plain()), &window.compared(twin.plain()), window));
     out
 }
 
@@ -530,6 +552,22 @@ pub fn substitute(map: &HashMap<Vec<u8>, Vec<u8>>, b: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_the_operator_names_is_compared_on_no_machine_and_the_next_one_is() {
+        let page = |bell: &str, title: &str| {
+            let text = format!("<a>\n<span class=\"bell{bell}\">\n<h1>{title}</h1>\n");
+            Response::own(200, "OK", &text)
+        };
+        let mut window = Window::default();
+        let diffs = |window: &Window, a: &Response, b: &Response| answers(a, b, window).diffs.len();
+        assert_eq!(diffs(&window, &page(" hidden", "Shop"), &page("", "Shop")), 1);
+        window.overlook(["class=\"bell".to_string()].into_iter());
+        assert_eq!(diffs(&window, &page(" hidden", "Shop"), &page("", "Shop")), 0);
+        assert_eq!(diffs(&window, &page(" hidden", "Shop"), &page("", "Closed")), 1);
+        // Where the line is missing altogether, nothing tells either.
+        assert_eq!(diffs(&window, &page("", "Shop"), &Response::own(200, "OK", "<a>\n<h1>Shop</h1>\n")), 0);
+    }
 
     #[test]
     fn tokens_are_learned_and_times_inside_a_span_explained() {

@@ -79,8 +79,8 @@ the patch's doing.**
 - When the server went away in the middle of a write, nobody knows whether it was done. The witness finds out: the replay
   is right either with that write or without it.
 
-If some numbers of your application do differ from machine
-to machine, you say so: `--accept number:KiB`.
+If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
+for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
 
 ## An agent writes the patch
 
@@ -187,8 +187,8 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 
 Then a second application that uchron was not made with in mind, Gitea: one Go program with SQLite and git repositories.
 A patch that changes nothing must go in without a word, and so must Gitea's own security release, 28.5.0 over 28.4.0.
-It took four rules to say what to expect there: that sizes in KiB differ from machine to machine, and three for what the
-release changes in its pages.
+It took five rules to say what to expect there: that sizes in KiB differ from machine to machine, that the bell counts
+notifications by who was faster, and three for what the release changes in its pages.
 
 The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
 one. On 26 December, with the code as it is now, the rounds with a known attack, with an agent and with Gitea were run
