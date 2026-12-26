@@ -213,21 +213,25 @@ It took five rules to say what to expect there: that sizes in KiB differ from ma
 notifications by who was faster, and three for what the release changes in its pages.
 
 The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
-one. On 26 December, with the code as it is now, the rounds with a known attack, with an agent and with Gitea were run
-three times and the others once: 22 rounds, and all passed. The applications had promised to keep 2,182 tasks, issues
-and commits; none was lost and none doubled. In each of the 63 tries the unpatched twin showed that the replay could be
-trusted. The round on speed was run twice, because our own script misread the report the first time. The rounds failed
-often on the way there, and what each failure taught is in the commits.
+one. On 27 December, with the code as it is now, we ran each of the fifteen kinds three times, every time with other
+visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other a point
+held visitors for 1.6 seconds, where the limit we had set is one: it waited for three pages that the machine, just swapped
+in, took almost three seconds for. One round was started again because the server could not install PHP, before uchron
+had run. The applications had promised to keep 4,018 tasks, issues and commits; none was lost and none doubled. In each
+of the 90 tries to patch, the unpatched twin showed that the replay could be trusted. The rounds failed often on the way
+there, and what each failure taught is in the commits.
 
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 130 | 0.06 s | 0.11 s | 0.84 s |
-| a point of Gitea being taken | 12 | 0.11 s | 0.84 s | 4.58 s |
-| the patched shop taking over | 20 | 0.01 s | 0.04 s | 1.75 s |
-| the patched Gitea taking over | 6 | 0.10 s | 0.81 s | 1.98 s |
+| a point of the shop being taken | 144 | 0.10 s | 0.20 s | 1.65 s |
+| the same, eighty in a row and three times over | 248 | 0.10 s | 0.38 s | 1.51 s |
+| a point of Gitea being taken | 12 | 0.21 s | 0.62 s | 1.81 s |
+| the patched shop taking over | 45 | 0.01 s | 0.04 s | 2.80 s |
+| the patched Gitea taking over | 6 | 0.37 s | 2.39 s | 2.82 s |
 
-When the last requests before a swap cannot be judged within 20 seconds, nothing is swapped and the machine goes on. At
-16 requests a second, the twins replayed 45 seconds of visits in 5 to 6 seconds.
+These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
+be judged within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, the twins
+replayed 45 seconds of visits in 11 to 13 seconds.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
 20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
@@ -235,7 +239,9 @@ The same workflow draws 500 histories by lot, of an application made up to chang
 ## What it costs
 
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
-waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
+waits 1 to 2.4 ms longer. A server that is busy to its limit gets through 7 to 24 percent fewer requests a second. In
+return the application fails less: Kanboard keeps its data in SQLite, and in our three tests with many visitors at once
+36 requests failed without the gate, most of them because the database was locked. Behind the gate none did.
 
 The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until no
 point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
