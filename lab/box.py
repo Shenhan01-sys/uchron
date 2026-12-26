@@ -27,7 +27,13 @@ def log(*what):
 
 def vx(*args, stdin=None, as_json=True, timeout=300):
     # The switch goes before the rest: after a `--` it would be a word of the command the machine runs.
-    done = subprocess.run(["vx", *args[:2], *(["--json"] if as_json else []), *args[2:]], input=stdin, capture_output=True, timeout=timeout)
+    command = ["vx", *args[:2], *(["--json"] if as_json else []), *args[2:]]
+    for _ in range(20):
+        done = subprocess.run(command, input=stdin, capture_output=True, timeout=timeout)
+        # The gate may be taking a point of the machine at this moment. Then virtax does nothing, and says so.
+        if not done.returncode or b"in the phase it is in" not in done.stderr:
+            break
+        time.sleep(0.5)
     if done.returncode:
         raise RuntimeError(f"vx {' '.join(args[:3])}: {done.stderr.decode()[-400:]}")
     return json.loads(done.stdout) if as_json else done.stdout
