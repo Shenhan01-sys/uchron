@@ -87,7 +87,7 @@ def play(seed):
         "a gate refuses to start when the patched machine is gone": shut.returncode == 1 and "does not run" in shut.stderr,
     }, {"kind": "restart", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "before": before,
         "promises": [on_new, on_shop], "replayed": control.get("replayed"), "why": swap.get("why") or swap.get("error"),
-        "undo": {k: undo.get(k) for k in ("undone", "error", "visitors_waited_ms")}, "shut": shut.stderr[-400:]}
+        "undo": {k: undo.get(k) for k in ("undone", "error", "visitors_waited_ms", "old")}, "shut": shut.stderr[-400:]}
 
 
 def point_covers(swap, before):

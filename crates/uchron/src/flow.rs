@@ -1655,8 +1655,8 @@ impl Flow {
         };
         say(to, format!("{} answers again", old.name));
         if !old.changed.is_empty() {
-            let (n, name) = (old.changed.len(), &old.name);
-            say(to, format!("{name} answered {n} requests otherwise than visitors were told since the swap"));
+            let (which, name) = (numbers(old.changed.keys()), &old.name);
+            say(to, format!("{name} answered {which} otherwise than visitors were told since the swap"));
         }
         Ok(json!({"undone": true, "machine": old.name, "removed": removed, "left_behind": left, "missed": missed,
                   "otherwise": otherwise,
