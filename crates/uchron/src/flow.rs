@@ -24,7 +24,7 @@ use crate::{
     report,
     rules::Rule,
     serving::Serving,
-    twin::{AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
+    twin::{self, AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
     ways::{Sways, Unrest},
 };
@@ -468,9 +468,12 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     let sways = unpatched.swayed();
     // What the witness tells one way as well as another says nothing, whoever told it.
     let still = |all: &BTreeMap<u64, Change>| -> BTreeMap<u64, Change> {
-        let left =
-            all.iter().map(|(no, c)| (*no, Change { diffs: sways.left(&c.target, c.diffs.clone()), ..c.clone() }));
-        left.filter(|(_, c)| !c.diffs.is_empty()).collect()
+        let all: Vec<(&u64, &Change)> = all.iter().collect();
+        let left = twin::at_once(&all, |(no, c)| {
+            let diffs = sways.left(&c.target, c.diffs.clone());
+            (!diffs.is_empty()).then(|| (**no, Change { diffs, ..Change::clone(c) }))
+        });
+        left.into_iter().flatten().collect()
     };
     // What the patched twin tells now one way and then another stands against the patch, whatever else it told there.
     let unsteady = |changed: &mut BTreeMap<u64, Change>, apart: &mut BTreeMap<u64, Vec<Diff>>| {
@@ -499,6 +502,7 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     }
     let (mut apart, names) = (BTreeMap::new(), w.theirs());
     let mut found = candidate.as_spared.lock().unwrap_or_else(|e| e.into_inner());
+    let mut open = Vec::new();
     for (no, c) in &changed {
         if candidate.explained.contains_key(no) {
             apart.insert(*no, Vec::new());
@@ -506,17 +510,23 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
             && let Some(mine) = &c.response
         {
             let two = (Arc::downgrade(theirs), Arc::downgrade(mine));
-            if found.get(no).is_some_and(|(a, b)| a.ptr_eq(&two.0) && b.ptr_eq(&two.1)) {
-                apart.insert(*no, Vec::new());
-                continue;
+            match found.get(no).is_some_and(|(a, b)| a.ptr_eq(&two.0) && b.ptr_eq(&two.1)) {
+                true => drop(apart.insert(*no, Vec::new())),
+                false => open.push((*no, c, theirs, mine, two)),
             }
-            let diffs = candidate.apart(c.page().as_deref(), theirs, &names, mine, &unpatched.window);
-            let left = sways.left(&c.target, diffs);
-            if left.is_empty() {
-                found.insert(*no, two);
-            }
-            apart.insert(*no, left);
         }
+    }
+    let own = candidate.own_names();
+    let left = twin::at_once(&open, |(_, c, theirs, mine, _)| {
+        let diffs = candidate.apart_by(&own, c.page().as_deref(), theirs, &names, mine, &unpatched.window);
+        sways.left(&c.target, diffs)
+    });
+    drop(own);
+    for ((no, .., two), left) in open.into_iter().zip(left) {
+        if left.is_empty() {
+            found.insert(no, two);
+        }
+        apart.insert(no, left);
     }
     unsteady(&mut changed, &mut apart);
     let without = Without { changed: &clean, spared: &w.spared, apart };

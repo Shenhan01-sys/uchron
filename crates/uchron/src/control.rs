@@ -287,6 +287,6 @@ mod tests {
         let longest = visitor.await.unwrap();
         assert!(longest < Duration::from_millis(200), "somebody waited {longest:?}");
         assert_eq!(thought.await, Ok("done"));
-        assert!(aside(async { panic!("a flow that breaks off") }).await.map(|()| ()).is_err());
+        assert!(aside::<()>(async { panic!("a flow that breaks off") }).await.is_err());
     }
 }

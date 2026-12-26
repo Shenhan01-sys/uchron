@@ -363,6 +363,21 @@ fn held(rec: &Record) -> f64 {
     }
 }
 
+/// Does the same with each of many things, on as many processors as there are: after a busy day there are thousands of
+/// answers to think about, and at the end visitors wait for it.
+pub fn at_once<T: Sync, R: Send>(all: &[T], think: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let hands = std::thread::available_parallelism().map_or(1, usize::from).min(all.len() / 32).max(1);
+    if hands == 1 {
+        return all.iter().map(think).collect();
+    }
+    let think = &think;
+    std::thread::scope(|s| {
+        let each = all.chunks(all.len().div_ceil(hands)).map(|part| s.spawn(move || part.iter().map(think).collect()));
+        let each: Vec<std::thread::ScopedJoinHandle<'_, Vec<R>>> = each.collect();
+        each.into_iter().flat_map(|part| part.join().expect("a part of the thinking broke off")).collect()
+    })
+}
+
 /// How much two answers differ. Not in how many places: a page that tells more in one stretch differs in fewer.
 fn much(told: &Told) -> (usize, usize) {
     let words = |d: &Diff| d.was.trim().len() + d.now.trim().len();
@@ -999,7 +1014,24 @@ impl Twin {
         mine: &Response,
         window: &Window,
     ) -> Vec<Diff> {
-        let own = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        self.apart_by(&self.own_names(), page, theirs, names, mine, window)
+    }
+
+    /// What this twin calls things, for as long as nobody else has to know.
+    pub fn own_names(&self) -> std::sync::MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The same for many answers, by the names it has at that moment.
+    pub fn apart_by(
+        &self,
+        own: &Names,
+        page: Option<&str>,
+        theirs: &Response,
+        names: &Tokens,
+        mine: &Response,
+        window: &Window,
+    ) -> Vec<Diff> {
         let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
         // Both are in the original's names. Two names that the original gave are two different things. What has no such
@@ -1119,18 +1151,27 @@ impl Twin {
 
     /// Lets go of the answers in which nothing differs but what the witness tells one way as well as another.
     pub fn all_its_ways(&mut self) {
-        let ways = &self.cleared;
-        self.changed.retain(|_, c| !ways.left(&c.target, c.diffs.clone()).is_empty());
+        let all: Vec<(&u64, &Change)> = self.changed.iter().collect();
+        let nothing = at_once(&all, |(_, c)| self.cleared.left(&c.target, c.diffs.clone()).is_empty());
+        let gone: Vec<u64> = all.iter().zip(nothing).filter(|(_, nothing)| *nothing).map(|((no, _), _)| **no).collect();
+        gone.iter().for_each(|no| drop(self.changed.remove(no)));
     }
 
     /// Looks at every change once more with what was learned since.
     fn settle(&mut self) {
-        let mut changed = std::mem::take(&mut self.changed);
-        changed.retain(|_, c| {
-            self.leave_out(c.page().as_deref(), &mut c.diffs);
-            !c.diffs.is_empty()
+        let all: Vec<(&u64, &Change)> = self.changed.iter().collect();
+        let left = at_once(&all, |(_, c)| {
+            let mut diffs = c.diffs.clone();
+            self.leave_out(c.page().as_deref(), &mut diffs);
+            (diffs.len() < c.diffs.len()).then_some(diffs)
         });
-        self.changed = changed;
+        let less: Vec<(u64, Vec<Diff>)> = all.iter().zip(left).filter_map(|((no, _), d)| Some((**no, d?))).collect();
+        for (no, diffs) in less {
+            match diffs.is_empty() {
+                true => drop(self.changed.remove(&no)),
+                false => drop(self.changed.get_mut(&no).map(|c| c.diffs = diffs)),
+            }
+        }
     }
 
     /// Whether every write this read ran beside is behind this twin. A twin that only passes on what a machine missed

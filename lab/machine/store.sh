@@ -10,7 +10,7 @@ apt-get install -y -qq --no-install-recommends nginx-light mariadb-server php8.3
 mkdir -p /var/www /run/php && unzip -q opencart-*.zip 'upload/*' -d /var/www && mv /var/www/upload /var/www/store
 cd /var/www/store
 mv config-dist.php config.php && mv admin/config-dist.php admin/config.php
-# The menu alone asks the database the same 36 questions for every page. The query cache halves what a page costs.
+# The menu alone asks the database the same questions again for every page. The query cache halves what a page costs.
 printf '%s\n' '[mysqld]' skip-name-resolve innodb_buffer_pool_size=512M innodb_flush_log_at_trx_commit=1 max_connections=200 \
   query_cache_type=1 query_cache_size=64M >/etc/mysql/mariadb.conf.d/90-store.cnf
 install -d -o mysql -g mysql /run/mysqld
@@ -23,6 +23,7 @@ php install/cli_install.php install --username admin --email admin@store.lab --p
 # As it comes, it tidies the table of sessions after one request in five, and locks everybody out while it does.
 sed -i "s/^\(\$_\['session_divisor'\] *= \).*/\11000;/" system/config/default.php && grep -q "session_divisor'\] *= 1000;" system/config/default.php
 rm -rf install && mkdir old && cp "$OLDPWD/price.php" old/
+mkdir image/catalog/lab && cp "$OLDPWD"/*.webp image/catalog/lab/
 python3 "$OLDPWD/catalogue.py" | mariadb store
 chown -R www-data:www-data /var/www/store
 cp "$OLDPWD/store.conf" /etc/nginx/sites-available/default

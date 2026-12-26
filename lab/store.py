@@ -243,7 +243,8 @@ def rush(seed, shoppers=300, pause=14):
 def build():
     if there(STORE):
         return
-    parts = [LAB / "parts/opencart-4.1.0.4.zip", *[LAB / "machine" / n for n in ("store.conf", "price.php", "catalogue.py", "store_dump.py")]]
+    parts = [LAB / "parts/opencart-4.1.0.4.zip", *[LAB / "machine" / n for n in ("store.conf", "price.php", "catalogue.py", "store_dump.py")],
+             *(LAB / "machine/pictures").iterdir()]
     parent, ip = new_machine(parts, "store.sh", 80, cpus=8, memory="3G")
     ledger = Ledger()
     crowd((ip, 80), 12, 0.2, 0, ledger)
