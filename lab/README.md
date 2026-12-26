@@ -24,6 +24,7 @@ $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, o
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
 $ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed, twice: the journal must survive
+$ python3 lab/tamper.py       # one word changed in the journal, or one request left out: the witness must notice
 $ python3 lab/points.py unasked  # points nobody asked for, and a patch from a time instead of a point's number
 $ python3 lab/points.py second   # a second patch: on top of the first, and refused from before it
 $ python3 lab/points.py many     # eighty points in a row, of which only a few stay: install virtax with POOL_SIZE=40GiB
