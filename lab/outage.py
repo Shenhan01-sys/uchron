@@ -15,8 +15,21 @@ from visitors import Ledger, Visitor, warm_up
 def told(report):
     keys = ("replayed", "unknown", "never_arrived", "changed")
     return {"swapped": report.get("swapped"), "why": report.get("why") or report.get("error"),
-            "control": {k: (report.get("control") or {}).get(k) for k in keys},
+            "left_out": report.get("left_out"), "control": {k: (report.get("control") or {}).get(k) for k in keys},
             "changes": ((report.get("control") or {}).get("changes") or [])[:3]}
+
+
+def cut_off_a_write(shop):
+    """Somebody creates a task, the web server takes the request, and all of it goes away before PHP has seen it. The gate
+    has sent it and hears nothing: whether the task is there, only what comes later can tell."""
+    somebody = Visitor(8, ("127.0.0.1", PORT), Ledger(), threading.Event())
+    asking = threading.Thread(target=lambda: somebody.api("createTask", title="Never saved", project_id=1), daemon=True)
+    inside(shop, "pkill", "-STOP", "php-fpm")
+    asking.start()
+    time.sleep(1)
+    inside(shop, "sh", "-c", "nginx -s stop; sleep 0.5; pkill -KILL php-fpm; sleep 0.5; php-fpm8.3 -D && nginx")
+    asking.join(30)
+    log("a write was cut off before it was done:", somebody.ledger.failed)
 
 
 def wait_until(done, seconds):
@@ -47,6 +60,7 @@ def play(seed):
         uchron("keep")
 
         point = uchron("point").get("point", "")
+        cut_off_a_write(named()[server])
         go_home = five_visitors(ledger, 0.3, seed + 1)
         time.sleep(5)
         gate.kill()  # no goodbye: whatever was inside is cut off
@@ -82,6 +96,8 @@ def play(seed):
         "every promise is kept, once": whole(after_first),
         "after the gate was killed, the journal goes on": (second["control"]["replayed"] or 0) > 0,
         "a patch from before that goes in, or is refused for a reason": second["swapped"] is True or bool(second["why"]),
+        "a write that was cut off before it was done spoils nothing: the witness finds out": second["swapped"] is True
+            and bool(second["left_out"]) and second["control"]["changed"] == 0,
         "twins of a patch that broke off with the gate are cleared away by the next one": len(born) == 2 and not left and nets_left == 0,
         "again every promise is kept, once": whole(after_second),
     }, {"kind": "outage", "seed": seed, "requests": ledger.requests, "turned_away": turned_away, "outage": first,
