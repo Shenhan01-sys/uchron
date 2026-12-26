@@ -247,6 +247,10 @@ hour. Hours in which nobody came cost nothing.
   no log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages
   it is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an
   agent that has a shell a user of its own: the journal is a file that only its owner may read.
+- **Tell a race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who was
+  faster. When such a race ends otherwise in the patched twin alone, it counts against the patch. Gitea does this with the
+  number of unread notifications, and had a patch that changes nothing refused once in our lab. Rehearse again: what the
+  patch does comes back, a race seldom does.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
   visitors keep coming. When they have not caught up after 15 minutes, nothing is swapped.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
