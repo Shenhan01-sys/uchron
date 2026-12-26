@@ -540,6 +540,12 @@ fn refused(patch: Value, why: impl Into<String>) -> Res<Verdict> {
 }
 
 /// The verdict on a patch that could not even be put in.
+/// Why a replay ends before anything is weighed.
+enum Stop {
+    Broken(Value),
+    Failed(Box<dyn std::error::Error + Send + Sync>),
+}
+
 fn broken(patch: Value) -> Res<Verdict> {
     let why = format!("the patch failed inside the candidate (exit {}), nothing swapped", patch["exit"]);
     refused(patch, why)
@@ -1171,15 +1177,19 @@ impl Flow {
         }
     }
 
-    /// Says how far the witness is, for as long as it gets any further.
+    /// Says how far the witness and the patched twin are, for as long as they get any further.
     async fn tell_how_far(&self, birth: &Birth, to: &Say) -> std::convert::Infallible {
-        let mut told = birth.next;
+        let mut told = (birth.next, birth.next);
         loop {
             tokio::time::sleep(TELLS).await;
-            let (seen, all) = (birth.shown.seen(), self.gate.requests());
-            if seen > told {
-                say(to, format!("replayed {} of {} requests since the point", seen - birth.next, all - birth.next));
-                told = seen;
+            let (far, all) = (birth.shown.how_far(), self.gate.requests() - birth.next);
+            if far != told {
+                let [seen, patched] = [far.0, far.1].map(|no| no.saturating_sub(birth.next));
+                say(
+                    to,
+                    format!("of {all} requests since the point, {seen} are replayed, and {patched} with the patch"),
+                );
+                told = far;
             }
         }
     }
@@ -1193,16 +1203,25 @@ impl Flow {
         candidate: &mut Twin,
         to: &Say,
     ) -> Res<Verdict> {
-        // The others need not wait for the patch.
+        // Nobody waits for another: the unpatched twins set out at once, and the patched one follows them as soon as the
+        // patch is in. When that breaks, the others need not go on.
         let ahead = self.complete().await?;
-        let (ahead, patch) = tokio::join!(unpatched.catch_up(&self.tail, ahead), self.put_in(ask, candidate));
-        let patch = patch?;
-        ahead?;
-        if patch["exit"] != 0 {
-            return broken(patch);
-        }
-        candidate.ready().await?;
-        say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
+        let patched = async {
+            let patch = self.put_in(ask, candidate).await.map_err(Stop::Failed)?;
+            if patch["exit"] != 0 {
+                return Err(Stop::Broken(patch));
+            }
+            candidate.ready().await.map_err(|e| Stop::Failed(e.into()))?;
+            say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
+            candidate.catch_up(&self.tail, ahead).await.map_err(|e| Stop::Failed(e.into()))?;
+            Ok(patch)
+        };
+        let others = async { unpatched.catch_up(&self.tail, ahead).await.map_err(|e| Stop::Failed(e.into())) };
+        let patch = match tokio::try_join!(patched, others) {
+            Ok((patch, ())) => patch,
+            Err(Stop::Broken(patch)) => return broken(patch),
+            Err(Stop::Failed(e)) => return Err(e),
+        };
         // A rehearsal has seen enough with what had come when the patch was in. Only a swap must overtake visitors.
         let end = self.complete().await?;
         self.all_to(end, unpatched, Some(candidate)).await?;

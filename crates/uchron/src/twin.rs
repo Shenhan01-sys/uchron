@@ -203,6 +203,8 @@ impl Late {
 pub struct Shown {
     /// Every request before this one it has answered. The others stay behind it.
     seen: AtomicU64,
+    /// The same of the patched twin, for whoever wants to know how long it will take.
+    patched: AtomicU64,
     /// The original's codes in whose place it told others, and the labels such codes stand behind.
     codes: Slot<HashSet<Vec<u8>>>,
     labels: Slot<HashSet<Vec<u8>>>,
@@ -277,12 +279,17 @@ enum Stand {
 
 impl Shown {
     pub fn from(next: u64) -> Arc<Self> {
-        Arc::new(Shown { seen: AtomicU64::new(next), open: AtomicU64::new(u64::MAX), ..Shown::default() })
+        Arc::new(Shown {
+            seen: AtomicU64::new(next),
+            patched: AtomicU64::new(next),
+            open: AtomicU64::new(u64::MAX),
+            ..Shown::default()
+        })
     }
 
-    /// How far the witness is.
-    pub fn seen(&self) -> u64 {
-        self.seen.load(SeqCst)
+    /// How far the witness is, and how far the patched twin.
+    pub fn how_far(&self) -> (u64, u64) {
+        (self.seen.load(SeqCst), self.patched.load(SeqCst))
     }
 
     fn place(&self, no: u64) -> Option<Place> {
@@ -1846,6 +1853,9 @@ impl Twin {
 
     /// Tells the others how far the witness is.
     fn showed(&self) {
+        if let Some(shown) = self.shown.as_ref().filter(|_| self.role == "candidate") {
+            shown.patched.store(self.next, SeqCst);
+        }
         if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
             shown.open.store(self.open.keys().next().copied().unwrap_or(u64::MAX), SeqCst);
             shown.seen.store(self.next, SeqCst);
