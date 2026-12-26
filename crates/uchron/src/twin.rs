@@ -337,7 +337,8 @@ pub struct Twin {
     in_vain: usize,
     /// Whether the application was seen to work on after it answered, by any of the twins that share this.
     late: Arc<Late>,
-    breath: Duration,
+    /// The requests before this one are replayed in step with the visitors, because an earlier replay was too fast.
+    in_step: u64,
     /// When this twin and the original answered the last write.
     wrote: Option<(Instant, f64)>,
     /// Writes that are taken never to have reached the machine, though nobody knows.
@@ -437,7 +438,7 @@ impl Twin {
             as_spared: Slot::default(),
             in_vain: 0,
             late: Arc::default(),
-            breath: BREATH,
+            in_step: 0,
             wrote: None,
             left_out: Arc::default(),
             largest: gate::MAX_BODY,
@@ -476,9 +477,9 @@ impl Twin {
     }
 
     /// Twins of one machine learn from each other that its application works on after it answered.
-    pub fn sharing(mut self, late: &Arc<Late>, slowly: bool) -> Self {
+    pub fn sharing(mut self, late: &Arc<Late>, in_step: u64) -> Self {
         self.late = late.clone();
-        self.breath = if slowly { DEEP_BREATH } else { BREATH };
+        self.in_step = in_step;
         self
     }
 
@@ -978,9 +979,14 @@ impl Twin {
     /// Waits until as much time went by since the last write as the original had before this request. Somebody may read
     /// one page at once and stop to think before the next.
     async fn breathe(&self, rec: &Record) {
-        let Some((mine, theirs)) = self.wrote.filter(|_| self.late.breathes() || self.breath > BREATH) else { return };
+        let Some((mine, theirs)) = self.wrote.filter(|_| self.late.breathes() || self.in_step > 0) else { return };
         let gap = Duration::try_from_secs_f64(rec.t0 - theirs).unwrap_or_default();
-        tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
+        tokio::time::sleep(gap.min(self.breath(rec.no)).saturating_sub(mine.elapsed())).await;
+    }
+
+    /// Behind what the earlier replay had seen, a twin is as fast as ever, or it never overtakes a busy machine.
+    fn breath(&self, no: u64) -> Duration {
+        if no < self.in_step { DEEP_BREATH } else { BREATH }
     }
 
     fn count(&mut self, no: u64, told: &Told) {
@@ -2100,6 +2106,8 @@ mod tests {
             "asked again after the first write, and not the second"
         );
         assert!(twin.late.seen());
+        let twin = twin.sharing(&Arc::default(), 3);
+        assert_eq!([2, 3].map(|no| twin.breath(no)), [DEEP_BREATH, BREATH], "in step as far as it was in haste before");
     }
 
     #[tokio::test]

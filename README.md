@@ -82,6 +82,26 @@ the patch's doing.**
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
 
+## What is new, and what is not
+
+**The idea is not.** Brown and Patterson [rewound, repaired and replayed](https://www.usenix.org/legacy/event/usenix03/tech/brown/brown_html/index.html)
+a mail server in 2003, and had to teach their tool what every mail command means. [Warp](https://people.csail.mit.edu/nickolai/papers/chandra-warp.pdf)
+patched a web application's past in 2011, and had to change PHP, the database and the browser for it. Nor is it new to replay requests
+into a copy. In this hackathon alone, [Rhod](https://github.com/Mahrez-cmd/rhod) does it to find the request that breaks a
+server and tries the fix on a fork, [MITOSIS](https://github.com/zalana28/mitosis) goes back to a point and replays a
+history without its harmful request, and [Hotfix](https://github.com/Oluwatimothy/hotfix) patches running kernels, from now on.
+
+**New, as far as we know:**
+
+- **Nothing about the application is changed or known.** It goes back as a whole machine, database and all, because virtax
+  has a point of it. The same uchron works for PHP behind nginx and for a single Go program.
+- **Nobody says what a right answer is.** Unpatched twins, born from the same point and asked the same, are the judge of
+  the patched one, and one of them shows the history in which the attack never came.
+- **The past is put to work.** The patched machine takes over while visitors keep coming, with everything they wrote
+  since, and the one it replaced waits for `undo`.
+
+Machines, points, forks and networks are virtax's. Everything in this repository was written during the hackathon.
+
 ## An agent writes the patch
 
 ```console

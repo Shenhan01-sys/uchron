@@ -111,11 +111,11 @@ impl Flow {
     /// It clears nothing away when it fails: that is for [`Flow::clear`].
     pub async fn sit(self: &Arc<Self>, mut ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
         let Turn { mut one, run: first } = turn;
-        let (mut run, mut slowly, mut doubts) = (first, false, self.doubts());
+        let (mut run, mut in_step, mut doubts) = (first, 0, self.doubts());
         loop {
             let (birth, mut twins) = {
                 let _points = self.points.lock().await;
-                let birth = self.prepare(&ask, slowly, &doubts, to).await?;
+                let birth = self.prepare(&ask, in_step, &doubts, to).await?;
                 *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
                 say(to, format!("three twins are born from {}, each shut in by itself", birth.point));
                 let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
@@ -137,11 +137,13 @@ impl Flow {
                 }
                 Err(e) if e.to_string().starts_with(UNTRUSTED) => {
                     let without = self.doubt_arrival(&mut doubts, &exam.birth, &exam.unpatched.control).await;
-                    let early = !slowly && self.late.seen();
+                    let early = in_step == 0 && self.late.seen();
                     let Some(why) = without.or_else(|| early.then(|| AGAIN_SLOWLY.to_string())) else {
                         return Err(e);
                     };
-                    slowly |= why == AGAIN_SLOWLY;
+                    if why == AGAIN_SLOWLY {
+                        in_step = exam.until;
+                    }
                     say(to, why);
                     let without = exam.unpatched.without.as_ref().map(|w| &w.id);
                     let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
@@ -274,14 +276,14 @@ impl Exam {
             .await;
             flow.remove(&candidate.id).await;
             let early = birth.late.unpatched() && matches!(&ran, Ok(v) if v.hurried);
-            if !birth.slowly && !early && matches!(&ran, Ok(v) if !v.clear) {
+            if birth.in_step == 0 && !early && matches!(&ran, Ok(v) if !v.clear) {
                 in_haste = hurried(ask, &self.unpatched, &candidate);
             }
-            if birth.slowly || !early && in_haste.is_empty() {
+            if birth.in_step > 0 || !early && in_haste.is_empty() {
                 break (candidate, ran);
             }
             say(to, if early { AGAIN_SLOWLY } else { AGAIN_IN_STEP }.to_string());
-            birth.slowly = true;
+            birth.in_step = self.until;
         };
         let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));

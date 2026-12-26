@@ -612,13 +612,14 @@ async fn history(seed: u64) -> Outcome {
         let (addr, clock) = Shop::open(seed ^ drawn, patch).await;
         Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
     };
-    let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, false);
-    let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, false).sparing(ask.spared());
+    let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, 0);
+    let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, 0).sparing(ask.spared());
     let window = tail.lock().await.window.clone();
     let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
     let (mut heard, mut slowly) = (false, false);
     let (candidate, judged) = loop {
-        let mut candidate = twin("candidate", 0xd4, patch).await.sharing(&late, slowly).expecting(&ask.accept);
+        let mut candidate =
+            twin("candidate", 0xd4, patch).await.sharing(&late, if slowly { until } else { 0 }).expecting(&ask.accept);
         tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
         unpatched.teach(&mut candidate);
         unpatched.know_itself().await;

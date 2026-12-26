@@ -410,8 +410,9 @@ struct Birth {
     accept: Vec<Rule>,
     /// What the witness shows the others.
     shown: Arc<Shown>,
-    /// Whether an earlier replay went too fast for the application.
-    slowly: bool,
+    /// How far an earlier replay got that went too fast for the application: as far as that, twins go in step with the
+    /// visitors.
+    in_step: u64,
     /// The largest body of an answer.
     largest: usize,
     /// Writes that are taken never to have reached the machine.
@@ -431,8 +432,8 @@ impl Birth {
         match role {
             // One that shall answer as early as the patched one did is given no more time than that had at first.
             "second" => twin,
-            "candidate" => twin.sharing(&self.late, self.slowly).expecting(&self.accept),
-            _ => twin.sharing(&self.late, self.slowly),
+            "candidate" => twin.sharing(&self.late, self.in_step).expecting(&self.accept),
+            _ => twin.sharing(&self.late, self.in_step),
         }
     }
 }
@@ -886,10 +887,10 @@ impl Flow {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         let started = Instant::now();
-        let (mut slowly, mut left_behind): (bool, Vec<String>) = (false, Vec::new());
+        let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
         let (mut doubts, mut in_haste) = (self.doubts(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
-            let birth = self.prepare(&ask, slowly, &doubts, to).await?;
+            let birth = self.prepare(&ask, in_step, &doubts, to).await?;
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
             if !ask.attack.is_empty() {
@@ -916,8 +917,8 @@ impl Flow {
                 true => self.doubt_arrival(&mut doubts, &birth, &unpatched.control).await,
                 false => None,
             };
-            let mut again = without.or_else(|| (!slowly && early).then(|| AGAIN_SLOWLY.to_string()));
-            if again.is_none() && !slowly && matches!(&ran, Ok(v) if !untrusted && !v.clear && !v.swapped) {
+            let mut again = without.or_else(|| (in_step == 0 && early).then(|| AGAIN_SLOWLY.to_string()));
+            if again.is_none() && in_step == 0 && matches!(&ran, Ok(v) if !untrusted && !v.clear && !v.swapped) {
                 in_haste = hurried(&ask, &unpatched, &candidate);
                 again = (!in_haste.is_empty()).then(|| AGAIN_IN_STEP.to_string());
             }
@@ -925,7 +926,9 @@ impl Flow {
                 self.settle(&doubts);
             }
             if let Some(why) = again {
-                slowly |= why == AGAIN_SLOWLY || why == AGAIN_IN_STEP;
+                if why == AGAIN_SLOWLY || why == AGAIN_IN_STEP {
+                    in_step = unpatched.last().max(candidate.next);
+                }
                 say(to, why);
                 ask.from = Start::Id(birth.point);
                 let second = unpatched.second.get_mut().take();
@@ -994,7 +997,7 @@ impl Flow {
     }
 
     /// Everything that must hold before a twin is born for a patch, and what the twins are born with.
-    async fn prepare(&self, ask: &PatchAsk, slowly: bool, doubts: &Doubts, to: &Say) -> Res<Birth> {
+    async fn prepare(&self, ask: &PatchAsk, in_step: u64, doubts: &Doubts, to: &Say) -> Res<Birth> {
         let up = self.gate.upstream();
         // Visitors may still carry tokens from the machine before the one the point holds.
         let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
@@ -1021,7 +1024,7 @@ impl Flow {
         let (accept, shown) = (ask.accept.clone(), Shown::from(next));
         let (at_once, late) = (ask.at_once, self.late.clone());
         let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));
-        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, slowly, largest, left_out })
+        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, in_step, largest, left_out })
     }
 
     /// What is told of a patch, whatever came of it.
