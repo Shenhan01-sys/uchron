@@ -680,7 +680,8 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
     let began = Instant::now();
     assert!(gate::open_files() > 4096, "every history takes a hundred");
     // Each is six servers and the people at them, and a processor that has too many of them is late everywhere.
-    let room = std::thread::available_parallelism().map_or(4, usize::from) * 8;
+    let usual = std::thread::available_parallelism().map_or(4, usize::from) * 8;
+    let room = given("UCHRON_AT_ONCE").map_or(usual, |n| n as usize);
     let room = Arc::new(tokio::sync::Semaphore::new(room));
     let runs = seeds.iter().map(|seed| {
         let (seed, room) = (*seed, room.clone());

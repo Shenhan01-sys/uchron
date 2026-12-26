@@ -75,9 +75,13 @@ class Visitor(threading.Thread):
         headers = {"Authorization": API_KEY, "Content-Type": "application/json"}
         _, text = self.ask("api " + method, "POST", "/jsonrpc.php", call, headers)
         try:
-            return json.loads(text).get("result")
+            answer = json.loads(text)
         except ValueError:
             return None
+        if "error" in answer:  # it says so with a 200
+            with self.ledger.lock:
+                self.ledger.failed.append((f"api {method} at {time.time():.3f}", str(answer["error"])[:200]))
+        return answer.get("result")
 
     def board(self, project):
         self.ask("board", "GET", f"/?controller=BoardViewController&action=show&project_id={project}")

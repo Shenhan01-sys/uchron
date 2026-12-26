@@ -86,8 +86,14 @@ def watch_nets(seen, stop, roles=("control", "candidate")):
         stop.wait(1)
 
 
+def written():
+    """Every line of the journal. The gate may be in the middle of the last one."""
+    whole = (DATA / "journal.jsonl").read_bytes().rpartition(b"\n")[0]
+    return [json.loads(line) for line in whole.splitlines()]
+
+
 def journal():
-    lines = [json.loads(line) for line in (DATA / "journal.jsonl").open()]
+    lines = written()
     return {l["no"]: l for l in lines if l["k"] == "q"}, {l["no"]: l for l in lines if l["k"] == "a"}
 
 

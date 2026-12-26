@@ -108,8 +108,12 @@ def wait_port(ip, port, seconds=60):
 
 
 def clear(prefix="lab-"):
-    """Clears away the machines, points, disks and networks this lab made, by their names."""
+    """Clears away the machines, points, disks and networks this lab made, by their names. What their kernels said is kept
+    beside the journal."""
     for m in [m for m in machines() if m["name"].startswith(prefix)]:
+        if Path("/tmp/uchron-lab").is_dir() and m.get("phase") == "running":
+            said = subprocess.run(["vx", "machine", "exec", m["id"], "--", "dmesg"], capture_output=True).stdout
+            Path(f"/tmp/uchron-lab/kernel-{m['name']}.txt").write_bytes(said)
         subprocess.run(["vx", "machine", "stop", m["id"], "--force", "--wait"], capture_output=True)
         subprocess.run(["vx", "machine", "remove", m["id"], "--disks", "all"], capture_output=True)
     for p in [p for p in vx("point", "list").get("points", []) if p["name"].startswith(prefix)]:

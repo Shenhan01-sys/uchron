@@ -16,7 +16,7 @@ import threading
 import time
 
 from box import LEDGER, SHOP, UCHRON, clear, ledger_says, log, machines, promises, vx
-from round import CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, intrude, journal, open_gate, uchron, whole
+from round import CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, intrude, journal, open_gate, uchron, whole, written
 from visitors import Ledger, Visitor, warm_up
 
 
@@ -118,13 +118,11 @@ def unasked(seed):
         "refused": {k: v.get("error") for k, v in silly.items()}, "held_ms": spread(waited), "undo": undo.get("error")}
 
 
-def lines():
-    return [json.loads(line) for line in (DATA / "journal.jsonl").open()]
 
 
 def waits():
     """How long the gate was closed for each point, and for the requests inside before that, in milliseconds."""
-    all_lines = lines()
+    all_lines = written()
     return [(l["waited"] + l["g1"] - l["g0"]) * 1e3 for before, l in zip(all_lines, all_lines[1:]) if l["k"] == "hold" and before["k"] == "point"]
 
 
@@ -193,7 +191,7 @@ def many(seed):
     try:
         asked = uchron("point").get("point")
         go_home = five_visitors(ledger, 0.6, seed)
-        count = lambda: sum(l["k"] == "point" for l in lines())
+        count = lambda: sum(l["k"] == "point" for l in written())
         end, early = time.time() + 260, None
         while count() < 81 and time.time() < end:
             most = max(most, len(taken()))
