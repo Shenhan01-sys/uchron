@@ -185,9 +185,13 @@ pub fn page(r: &Value) -> String {
     }
     let control = &r["control"];
     let witness = match (control["changed"].as_u64(), control["replayed"].as_u64()) {
-        (Some(0), Some(n)) if n > 0 => {
-            format!("answered {n} requests exactly as the machine did, so the replay can be trusted")
-        }
+        (Some(0), Some(n)) if n > 0 => match control["agreed"].as_array().map_or(0, Vec::len) {
+            0 => format!("answered {n} requests exactly as the machine did, so the replay can be trusted"),
+            m => format!(
+                "answered {n} requests as the machine did, {m} of them not as the journal has it, but as the machine \
+                     itself does when it is asked once more, so the replay can be trusted"
+            ),
+        },
         (Some(0) | None, _) => "had nothing to answer, so nothing shows whether to trust the replay".into(),
         (Some(n), _) => format!("changed {n} answers: do not trust this replay"),
     };

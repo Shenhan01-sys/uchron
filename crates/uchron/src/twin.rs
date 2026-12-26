@@ -393,6 +393,8 @@ pub struct Twin {
     pub explained: BTreeMap<u64, Option<Change>>,
     /// How many answers differed only for a moment, as an unpatched machine showed when it was asked again.
     pub moments: u64,
+    /// Those of them in which the original itself, asked again, told what this twin does, and not what is in the journal.
+    pub agreed: Vec<Value>,
     hearing: Hearing,
     /// How many requests were replayed in the company of others.
     side_by_side: u64,
@@ -468,6 +470,7 @@ impl Twin {
             asked_again: 0,
             explained: BTreeMap::new(),
             moments: 0,
+            agreed: Vec::new(),
             hearing: Hearing::default(),
             side_by_side: 0,
             busy: Duration::ZERO,
@@ -812,7 +815,13 @@ impl Twin {
             self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
         let same = self.same_now(&AT_LAST, up, &Tokens::new(), &questions, window, &[], sways).await?;
         self.moments += same.len() as u64;
-        Ok(same.into_iter().filter_map(|no| Some((no, self.changed.remove(&no)?))).collect())
+        let same: Vec<(u64, Change)> =
+            same.into_iter().filter_map(|no| Some((no, self.changed.remove(&no)?))).collect();
+        self.agreed.extend(same.iter().map(|(no, c)| {
+            let first = c.diffs.first().map(|d| json!([d.was, d.now]));
+            json!({"no": no, "method": c.method, "target": c.target.chars().take(120).collect::<String>(), "first": first})
+        }));
+        Ok(same)
     }
 
     /// Listens, at some requests, for what the patched twin told there, or for what the machine told where the patched
@@ -1510,7 +1519,7 @@ impl Twin {
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
                "unknown": self.unknown, "never_arrived": self.never, "spared": self.spared.len(),
-               "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "moments": self.moments, "at_once": self.at_once,
+               "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "moments": self.moments, "agreed": self.agreed, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
                "clock_seconds": self.spent.clock.as_secs_f64(), "answer_seconds": self.spent.answer.as_secs_f64(),
@@ -2029,6 +2038,10 @@ mod tests {
             assert_eq!(twin.changed.keys().copied().collect::<Vec<_>>(), [1]);
             let same = twin.ask_both(&up(clock), &window, &Sways::default()).await.unwrap();
             assert_eq!((twin.changed.len(), twin.moments), if patched { (1, 0) } else { (0, 1) });
+            assert_eq!(
+                twin.agreed.iter().map(|a| a["no"].as_u64()).collect::<Vec<_>>(),
+                if patched { vec![] } else { vec![Some(1)] }
+            );
             if patched {
                 twin.forgive(&agreed, &Tokens::new(), &window);
                 assert_eq!(twin.changed[&1].diffs[0].was, "1", "the unpatched twin told 1, the patched one 2");

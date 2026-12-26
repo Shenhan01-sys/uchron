@@ -299,6 +299,7 @@ pub fn text(r: &Value) -> String {
     let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
     let (control, candidate) = (&r["control"], &r["candidate"]);
     let changed = |t: &Value| t["changed"].as_u64().unwrap_or(0);
+    let agreed = control["agreed"].as_array().cloned().unwrap_or_default();
     let mut out = vec![
         format!(
             "{} run {}: {}",
@@ -317,7 +318,10 @@ pub fn text(r: &Value) -> String {
         ),
         match changed(control) {
             0 if control["replayed"].as_u64() > control["unknown"].as_u64().or(Some(0)) => {
-                "  witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted".into()
+                let exactly = if agreed.is_empty() { "exactly " } else { "" };
+                format!(
+                    "  witness  the unpatched twin answered {exactly}as the machine did, so the replay can be trusted"
+                )
             }
             0 => "  witness  nothing was replayed and compared, so nothing shows whether to trust it".into(),
             n => format!("  witness  the unpatched twin changed {}: DO NOT TRUST THIS REPLAY", count(n, "answer")),
@@ -372,12 +376,21 @@ pub fn text(r: &Value) -> String {
             count(heard, "answer")
         ));
     }
-    let moments = control["moments"].as_u64().unwrap_or(0);
-    if moments > 0 {
+    // Whoever reads this knows better than uchron whether that can be.
+    for a in agreed.iter().take(NAMED) {
+        let told = |n: usize| short(&word(&a["first"][n]), 40);
         out.push(format!(
-            "  asked once more, the machine and the unpatched twin agreed on {}: it had answered before it was done",
-            count(moments, "answer")
+            "  but for  request {}, {} {}: the journal says {:?}, and the unpatched twin {:?}. Asked once more, the machine \
+             says the same as the twin: it had answered before it was done, or the journal is not what it told",
+            a["no"],
+            word(&a["method"]),
+            short(&word(&a["target"]), 60),
+            told(0),
+            told(1)
         ));
+    }
+    if agreed.len() > NAMED {
+        out.push(format!("           and {} more like it", agreed.len() - NAMED));
     }
     let attack = &r["attack"];
     if !attack.is_null() {
@@ -621,5 +634,19 @@ mod tests {
         assert_eq!((read(&dir, None).unwrap(), read(&dir, Some(2)).unwrap()), (json!({}), json!({})));
         assert!(read(&dir, Some(3)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_on_which_the_journal_and_the_machine_disagree_is_named() {
+        let mut r = json!({"machine": "shop", "run": 1, "why": "swapped", "point": "pnt_1", "candidate": {"replayed": 9, "changed": 0},
+            "control": {"changed": 0, "replayed": 9, "agreed": []}});
+        assert!(text(&r).contains("the unpatched twin answered exactly as"));
+        r["control"]["agreed"] = json!([{"no": 61, "method": "GET", "target": "/board", "first": ["other", "order"]}]);
+        let told = text(&r);
+        assert!(
+            told.contains("the unpatched twin answered as the")
+                && told.contains("request 61, GET /board: the journal says \"other\""),
+            "{told}"
+        );
     }
 }

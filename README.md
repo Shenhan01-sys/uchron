@@ -54,7 +54,7 @@ and whoever reaches port 9 can set the machine's clock.
 
 | Twin | Patched | Gets the attack | What it is for |
 |---|---|---|---|
-| the witness | no | yes | It must answer every request exactly as the machine did. If it does not, the replay cannot be trusted, and nothing is swapped. |
+| the witness | no | yes | It must answer every request as the machine did. Where a page differs, the machine itself is asked once more, for it may have answered before its work was done. If it still does not agree with the witness, the replay cannot be trusted, and nothing is swapped. If it does, the report names the page. |
 | the history without the attack | no | no | It shows what everybody would have seen had the intruder never come. |
 | the patched one | yes | yes | It gets the attack like the machine did, and must answer like the history in which it never came. |
 
