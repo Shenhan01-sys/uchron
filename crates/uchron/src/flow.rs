@@ -70,6 +70,9 @@ const UNTRUSTED: &str =
 const SAID: usize = 800;
 /// How much of the journal must have become useless before it is let go of.
 const WORTH: u64 = 64 << 20;
+/// How little room on the journal's disk is worth a warning.
+const CROWDED: u128 = 1 << 30;
+const JOURNALS_DISK: &str = "the disk the journal is on";
 /// How many requests `uchron requests` lists at most, the newest of them.
 const LISTED: usize = 1000;
 /// How many reads a twin replays at once unless told otherwise.
@@ -405,6 +408,8 @@ struct Birth {
     shown: Arc<Shown>,
     /// Whether an earlier replay went too fast for the application.
     slowly: bool,
+    /// The largest body of an answer.
+    largest: usize,
 }
 
 impl Birth {
@@ -413,6 +418,7 @@ impl Birth {
         let twin = Twin::new(role, name, born.id, addr, self.up.clock.port(), self.next)
             .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
+            .reading(self.largest)
             .not_counting(&self.units)
             .going_by(&self.shown);
         match role {
@@ -589,6 +595,31 @@ impl Flow {
         Ok(())
     }
 
+    /// Clears away the twins that nobody needs any more and nobody cleared away, because the gate broke off or stops now.
+    /// Only those are touched that were written down as such when they were born. No number of theirs is given again, so
+    /// what is born meanwhile is safe.
+    pub fn clear_leftovers(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let (flow, names) = (self.clone(), self.virt.leftovers());
+        self.runs.fetch_max(names.iter().filter_map(|n| self.run_of(n)).max().unwrap_or(0), SeqCst);
+        async move {
+            if names.is_empty() {
+                return;
+            }
+            let there = match flow.virt.named(|name| names.contains(name)).await {
+                Ok(there) => there,
+                Err(e) => return eprintln!("uchron: the twins an earlier flow left behind are not cleared away: {e}"),
+            };
+            let why = join_all(there.iter().map(|(id, _)| flow.remove(id))).await;
+            for ((_, name), why) in there.iter().zip(why) {
+                match why {
+                    None => eprintln!("uchron: {name}, which an earlier flow left behind, is cleared away"),
+                    Some(why) => eprintln!("uchron: {name}, which an earlier flow left behind, is still there: {why}"),
+                }
+            }
+            flow.virt.clear_networks(names.iter().filter(|name| !there.iter().any(|(_, n)| n == *name))).await;
+        }
+    }
+
     /// The run a twin was born in, by its name.
     fn run_of(&self, name: &str) -> Option<u64> {
         let (role, run) = name.strip_prefix(self.name.as_str())?.strip_prefix('-')?.rsplit_once('-')?;
@@ -639,6 +670,20 @@ impl Flow {
                 gib(reserve)
             )
         }))
+    }
+
+    /// Why the journal may soon turn visitors away: a request that cannot be written down is not let in.
+    fn crowded(&self) -> Option<String> {
+        let on = rustix::fs::statvfs(self.gate.journal_path()).ok()?;
+        let free = u128::from(on.f_bavail) * u128::from(on.f_frsize);
+        (free < CROWDED).then(|| {
+            format!(
+                "{JOURNALS_DISK} has {} MiB free. Once it is full, visitors are turned away with a 503, for \
+                 what is not in the journal can never be replayed. Make room, or keep fewer points (--keep-all, \
+                 --keep-daily)",
+                free >> 20
+            )
+        })
     }
 
     /// The points of the journal that virtax still has, in the order they were taken.
@@ -723,7 +768,7 @@ impl Flow {
     /// Visitors wait while a point is taken, up to half a minute when it fails, so a failed one is not tried again
     /// before the next is due.
     pub async fn keep_points(&self, plan: Plan) {
-        let Some(every) = plan.every else { return };
+        let every = plan.every.unwrap_or(AGAIN);
         let mut tick = tokio::time::interval(every.min(LOOK));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last: Option<(String, Instant)> = None;
@@ -734,7 +779,7 @@ impl Flow {
             if Instant::now() < not_before {
                 continue;
             }
-            let (why, pause) = match self.tend(&plan, every, &mut last).await {
+            let (why, pause) = match self.tend(&plan, &mut last).await {
                 Ok(None) => (None, Duration::ZERO),
                 Ok(why) => (why, every.min(AGAIN)),
                 Err(e) => (Some(format!("no point is taken: {e}")), every),
@@ -745,7 +790,7 @@ impl Flow {
     }
 
     /// One look at the points. What it gives is what is wrong with them.
-    async fn tend(&self, plan: &Plan, every: Duration, last: &mut Option<(String, Instant)>) -> Res<Option<String>> {
+    async fn tend(&self, plan: &Plan, last: &mut Option<(String, Instant)>) -> Res<Option<String>> {
         let (points, asked) = {
             let mut t = self.tail.lock().await;
             t.poll()?;
@@ -765,6 +810,8 @@ impl Flow {
         if let Err(e) = self.forget().await {
             stays = Some(format!("the journal cannot give back the room of what no point needs any more: {e}"));
         }
+        let stays = stays.or_else(|| self.crowded());
+        let Some(every) = plan.every else { return Ok(stays) };
         let here = Some(self.gate.upstream().is());
         // A point of the machine that a swap replaced still has the hole, so the new machine gets one at once.
         let newest = points.iter().rev().find(|p| p.of == here);
@@ -780,7 +827,7 @@ impl Flow {
             _ => true,
         };
         if !due {
-            return Ok(stays.or_else(|| self.trouble()));
+            return Ok(stays.or_else(|| self.trouble().filter(|why| !why.starts_with(JOURNALS_DISK))));
         }
         if let Some(full) = self.full().await? {
             return Ok(Some(format!("no point is taken: {full}")));
@@ -908,7 +955,8 @@ impl Flow {
         let units = ask.accept.iter().filter_map(Rule::unit).collect();
         let (accept, shown) = (ask.accept.clone(), Shown::from(next));
         let (at_once, late) = (ask.at_once, self.late.clone());
-        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, slowly })
+        let largest = self.gate.max_body();
+        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, slowly, largest })
     }
 
     /// What is told of a patch, whatever came of it.
@@ -938,7 +986,7 @@ impl Flow {
                 json!({"no": no, "status": [c.status.0, c.status.1], "example": example})
             };
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
-                "fended": judged.fended.keys().collect::<Vec<_>>(),
+                "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent,
                 "became": judged.fended.iter().map(became).collect::<Vec<_>>(),
                 "undone": judged.undone.len(), "healed": judged.undone, "shows": judged.shows});
         }
@@ -1223,6 +1271,7 @@ impl Flow {
         let same_way = ways.first().map(|(_, egress)| (TWIN_NET.to_string(), egress.clone()));
         self.virt.let_out(&candidate.id, same_way.into_iter().collect()).await?;
         let new = candidate.upstream();
+        self.virt.keep(&candidate.name)?;
         let written = self.serving.write(&new, Some((up, Some(until))));
         written.map_err(|e| format!("the swap could not be written down: {e}"))?;
         let old = self.gate.set_upstream(new);
@@ -1368,6 +1417,7 @@ impl Flow {
         let learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, up.clock.port(), from)
             .knowing(learned)
+            .reading(self.gate.max_body())
             .passing_on(anyway);
         old.ready().await?;
         say(to, format!("passing on to {} what {} answered from request {from} on", old.name, current.name));

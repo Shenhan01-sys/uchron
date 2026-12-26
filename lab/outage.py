@@ -2,12 +2,13 @@
 """Things break while visitors are busy: the web server inside the shop is gone for a few seconds, and then the gate
 itself is killed in the middle of its work. Neither may spoil the journal: a patch from a point before it must still go
 in, or be refused for a reason that is told, and no promise may be lost either way."""
+import subprocess
 import sys
 import threading
 import time
 
-from box import clear, inside, log, machines, promises
-from round import PORT, begin, close_gate, finish, five_visitors, open_gate, uchron, whole
+from box import SHOP, clear, inside, log, machines, promises, twin_networks
+from round import DATA, PORT, UCHRON, begin, close_gate, finish, five_visitors, open_gate, uchron, whole
 from visitors import Ledger, Visitor, warm_up
 
 
@@ -16,6 +17,12 @@ def told(report):
     return {"swapped": report.get("swapped"), "why": report.get("why") or report.get("error"),
             "control": {k: (report.get("control") or {}).get(k) for k in keys},
             "changes": ((report.get("control") or {}).get("changes") or [])[:3]}
+
+
+def wait_until(done, seconds):
+    until = time.time() + seconds
+    while not done() and time.time() < until:
+        time.sleep(0.5)
 
 
 def play(seed):
@@ -50,6 +57,18 @@ def play(seed):
         go_home()
         second = uchron("patch", "--json", "--swap", "--from", point, "--", "true")
         server = uchron("status").get("machine")
+        log("and is killed again, while a patch runs in a twin")
+        needed = set(named())
+        cut_off = subprocess.Popen([str(UCHRON), "patch", SHOP, "--data", str(DATA), "--", "sleep 60"], stderr=subprocess.DEVNULL)
+        wait_until(lambda: len(set(named()) - needed) == 2, 60)
+        time.sleep(1)
+        gate.kill()
+        gate.wait(20)
+        cut_off.wait(20)
+        born = set(named()) - needed
+        gate = open_gate()
+        wait_until(lambda: set(named()) == needed, 60)
+        left, nets_left = set(named()) ^ needed, len(twin_networks()) - sum(n.startswith(f"{SHOP}-") for n in needed)
         after_second = promises(ledger.promised, named()[server])
     finally:
         close_gate(gate)
@@ -63,9 +82,10 @@ def play(seed):
         "every promise is kept, once": whole(after_first),
         "after the gate was killed, the journal goes on": (second["control"]["replayed"] or 0) > 0,
         "a patch from before that goes in, or is refused for a reason": second["swapped"] is True or bool(second["why"]),
+        "twins of a patch that broke off with the gate are cleared away by the next one": len(born) == 2 and not left and nets_left == 0,
         "again every promise is kept, once": whole(after_second),
     }, {"kind": "outage", "seed": seed, "requests": ledger.requests, "turned_away": turned_away, "outage": first,
-        "killed": second, "promises": [after_first, after_second], "failed": ledger.failed[:3]}
+        "killed": second, "left": sorted(left), "nets_left": nets_left, "promises": [after_first, after_second], "failed": ledger.failed[:3]}
 
 
 if __name__ == "__main__":

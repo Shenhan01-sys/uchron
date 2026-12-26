@@ -340,6 +340,8 @@ pub struct Twin {
     breath: Duration,
     /// When this twin and the original answered the last write.
     wrote: Option<(Instant, f64)>,
+    /// The largest body of an answer it reads.
+    largest: usize,
     /// How many bytes of answers are kept.
     kept: usize,
     /// Whether this is the witness, whose replay is worth nothing once it differs in more than a few answers.
@@ -435,6 +437,7 @@ impl Twin {
             late: Arc::default(),
             breath: BREATH,
             wrote: None,
+            largest: gate::MAX_BODY,
             kept: 0,
             strict: false,
             shown: None,
@@ -485,6 +488,11 @@ impl Twin {
     /// and nothing may be asked of it that nobody asked.
     pub fn passing_on(mut self, anyway: bool) -> Self {
         self.passes_on = Some(anyway);
+        self
+    }
+
+    pub fn reading(mut self, largest: usize) -> Self {
+        self.largest = largest;
         self
     }
 
@@ -604,7 +612,7 @@ impl Twin {
             }
             req.body = compare::substitute(names.mine(), &req.body);
         }
-        match gate::forward(self.addr, &req, gate::MAX_BODY).await {
+        match gate::forward(self.addr, &req, self.largest).await {
             Ok(res) => res,
             // A twin that does not answer has answered differently, and the report says so.
             Err(e) => Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", self.name)),
@@ -739,7 +747,7 @@ impl Twin {
                 let (no, request) = question;
                 let asked = other.translate(request).unwrap_or_else(|| request.clone());
                 let t0 = other.clock.read().await?;
-                let theirs = gate::forward(other.addr, &asked, gate::MAX_BODY).await?;
+                let theirs = gate::forward(other.addr, &asked, self.largest).await?;
                 let t1 = other.clock.read().await?;
                 window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
                 let mine = self.send(request).await;
@@ -2072,6 +2080,24 @@ mod tests {
             "asked again after the first write, and not the second"
         );
         assert!(twin.late.seen());
+    }
+
+    #[tokio::test]
+    async fn a_twin_reads_answers_as_large_as_the_gate_lets_through() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut [0; 2048]).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n").await;
+                let _ = s.write_all(&[b'x'; 70_000]).await;
+            }
+        });
+        let twin = || Twin::new("control", "t".into(), String::new(), addr, 9, 0);
+        let (target, headers) = ("/film".to_string(), vec![("Host".to_string(), b"t".to_vec())]);
+        let film = Request { method: "GET".into(), target, version: 1, headers, body: Vec::new(), framed: false };
+        assert_eq!(twin().reading(70_000).send(&film).await.body.len(), 70_000);
+        assert_eq!(twin().reading(69_999).send(&film).await.status, 502);
     }
 
     #[tokio::test]

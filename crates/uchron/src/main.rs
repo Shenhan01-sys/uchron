@@ -112,6 +112,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Flags that take no value.
 const SWITCHES: [&str; 4] = ["swap", "json", "anew", "anyway"];
 
+const WATCHING: [&str; 9] =
+    ["listen", "port", "clock-port", "address", "twins-net", "max-body", "every", "keep-all", "keep-daily"];
+const MENDING: [&str; 9] = ["attack", "agent", "from", "accept", "with", "tries", "looks", "json", "at-once"];
+
 struct Args {
     words: Vec<String>,
     flags: HashMap<String, String>,
@@ -120,7 +124,24 @@ struct Args {
 }
 
 impl Args {
-    fn parse(raw: &[String]) -> Res<Self> {
+    /// `known` are the flags the command takes besides --data, `words` how many words, and `rest` whether anything may
+    /// follow `--`. What nobody asked for is an error: a flag that is misspelt must not be passed over in silence.
+    fn parse(raw: &[String], known: &[&str], words: usize, rest: bool) -> Res<Self> {
+        let a = Self::split(raw)?;
+        if let Some(flag) = a.flags.keys().find(|f| *f != "data" && !known.contains(&f.as_str())) {
+            let known: Vec<String> = known.iter().chain(&["data"]).map(|f| format!("--{f}")).collect();
+            return Err(format!("there is no --{flag} here, only {}", known.join(", ")).into());
+        }
+        if let Some(word) = a.words.get(words) {
+            return Err(format!("nothing is known to do with {word:?}\n\n{USAGE}").into());
+        }
+        if !rest && !a.rest.is_empty() {
+            return Err(format!("only patch takes a command after --\n\n{USAGE}").into());
+        }
+        Ok(a)
+    }
+
+    fn split(raw: &[String]) -> Res<Self> {
         let (mut words, mut flags, mut rest, mut it) = (Vec::new(), HashMap::new(), Vec::new(), raw.iter());
         while let Some(arg) = it.next() {
             if arg == "--" {
@@ -133,6 +154,7 @@ impl Args {
                 }
                 Some(flag) => {
                     let (k, v) = match flag.split_once('=') {
+                        Some((k, _)) if SWITCHES.contains(&k) => return Err(format!("--{k} takes no value").into()),
                         Some((k, v)) => (k.to_string(), v.to_string()),
                         None => (flag.to_string(), it.next().ok_or(format!("--{flag} needs a value"))?.clone()),
                     };
@@ -157,6 +179,37 @@ impl Args {
         match self.flag("data") {
             Some(dir) => PathBuf::from(dir),
             None => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".uchron").join(machine),
+        }
+    }
+}
+
+/// The command after `--`, as a shell inside the twin gets it. One word is a line of shell, as with sh -c. Several are
+/// a program and its arguments, and stay apart.
+fn command(rest: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
+    match rest {
+        [line] => line.clone(),
+        words => {
+            let word = |w: &String| if !w.is_empty() && w.chars().all(plain) { w.clone() } else { quoted(w) };
+            words.iter().map(word).collect::<Vec<_>>().join(" ")
+        }
+    }
+}
+
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Asks the running watch and passes on what it says on the way. The watch does the work, so that a lost connection never
+/// leaves it half done; whoever stops waiting is told so.
+async fn asked(dir: &Path, command: &str) -> Res<Value> {
+    let sock = dir.join("control.sock");
+    tokio::select! {
+        answer = control::ask(&sock, command, |said| eprintln!("uchron: {said}")) => Ok(answer?),
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\nuchron: this only stopped looking. The watch goes on with it, and a swap that was asked for may \
+                       still happen: uchron status and uchron report tell what became of it");
+            std::process::exit(130)
         }
     }
 }
@@ -190,7 +243,7 @@ async fn main() {
 }
 
 async fn watch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &WATCHING, 1, false)?;
     let machine = a.word(0, "machine")?.to_string();
     let listen: SocketAddr = a.flag("listen").unwrap_or("127.0.0.1:8080").parse()?;
     let port: u16 = a.flag("port").unwrap_or("80").parse()?;
@@ -206,7 +259,7 @@ async fn watch(raw: &[String]) -> Res<()> {
         daily: points::span(a.flag("keep-daily").unwrap_or("14d"))?,
     };
     // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
-    let virt = virt::Virt::connect(&twins_net).await;
+    let mut virt = virt::Virt::connect(&twins_net).await;
     let (dir, given) = (a.data(&machine), a.flag("address").is_some());
     let serving = serving::Serving::at(&dir);
     let mut last = if given { None } else { serving.last()? };
@@ -244,6 +297,9 @@ async fn watch(raw: &[String]) -> Res<()> {
         - gate::now();
     let up = gate::Upstream::new(name.clone(), id, addr, clock);
     let (journal, tail) = journal::Journal::open(&dir, &name, &up.is(), &addr.to_string())?;
+    if let Ok(v) = &mut virt {
+        v.remember_in(&dir)?;
+    }
     let mut kept = None;
     if let (Ok(v), Some(l)) = (&virt, last) {
         *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = l.answers.tokens;
@@ -289,7 +345,8 @@ async fn watch(raw: &[String]) -> Res<()> {
         gate.journal_path().display(),
         if flow.is_some() { format!(", each twin on a network of its own, {twins_net}-…") } else { String::new() }
     );
-    if let Some(flow) = flow {
+    if let Some(flow) = flow.clone() {
+        tokio::spawn(flow.clear_leftovers());
         tokio::spawn(async move { flow.keep_points(plan).await });
     }
     tokio::select! {
@@ -297,9 +354,14 @@ async fn watch(raw: &[String]) -> Res<()> {
         () = stop_signal() => {
             // A machine that is gone answers nobody, and must not keep the gate from stopping: the journal can do
             // without those answers.
-            match tokio::time::timeout(PATIENCE, gate.close()).await {
-                Ok(_closed) => eprintln!("uchron: stopped cleanly after {} requests", gate.requests()),
+            let closed = tokio::time::timeout(PATIENCE, gate.close()).await;
+            match &closed {
+                Ok(_) => eprintln!("uchron: stopped cleanly after {} requests", gate.requests()),
                 Err(_) => eprintln!("uchron: stopped after {} requests, some without an answer", gate.requests()),
+            }
+            // A flow that this ends leaves its twins running. What is not cleared away now, the next gate clears.
+            if let Some(flow) = flow {
+                let _ = tokio::time::timeout(PATIENCE, flow.clear_leftovers()).await;
             }
         }
     }
@@ -323,7 +385,7 @@ async fn stop_signal() {
 
 /// One command to the running watch: what it says on the way goes to stderr, its answer to stdout.
 async fn talk(dir: &Path, command: &str) -> Res<()> {
-    let answer = control::ask(&dir.join("control.sock"), command, |said| eprintln!("uchron: {said}")).await?;
+    let answer = asked(dir, command).await?;
     println!("{answer}");
     match answer.get("error").and_then(Value::as_str) {
         Some(e) => Err(e.into()),
@@ -332,14 +394,14 @@ async fn talk(dir: &Path, command: &str) -> Res<()> {
 }
 
 async fn simple(command: &str, raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, if command == "undo" { &["anyway"] } else { &[] }, 1, false)?;
     let anyway = if command == "undo" && a.flag("anyway").is_some() { " anyway" } else { "" };
     talk(&a.data(a.word(0, "machine")?), &format!("{command}{anyway}")).await
 }
 
 /// The newest report, for a person to read: as text, as a page of its own with --html, or as it is with --json.
 fn report(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &["run", "json", "html"], 1, false)?;
     let run = a.flag("run").map(str::parse::<u64>).transpose()?;
     let r = report::read(&a.data(a.word(0, "machine")?).join("reports"), run)?;
     match a.flag("html").map(Path::new) {
@@ -352,7 +414,7 @@ fn report(raw: &[String]) -> Res<()> {
 
 /// Every point there is to go back to, the newest last.
 async fn list(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &["json"], 1, false)?;
     let r = control::ask(&a.data(a.word(0, "machine")?).join("control.sock"), "points", |_| ()).await?;
     if a.flag("json").is_some() {
         println!("{r}");
@@ -368,7 +430,7 @@ async fn list(raw: &[String]) -> Res<()> {
 
 /// The requests in the journal, to find those that were the attack.
 async fn requests(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &["since", "only", "json"], 1, false)?;
     let only = a.flag("only").unwrap_or("none");
     rules::Rule::attack(only)?;
     let since = a.flag("since").map(|at| points::moment(at, gate::now())).transpose()?;
@@ -382,7 +444,7 @@ async fn requests(raw: &[String]) -> Res<()> {
 }
 
 async fn hold(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &["for"], 1, false)?;
     let ms: u64 = a.flag("for").ok_or("hold needs --for MS")?.parse()?;
     talk(&a.data(a.word(0, "machine")?), &format!("hold {ms}")).await
 }
@@ -403,19 +465,19 @@ fn asking(a: &Args) -> Res<Value> {
     };
     Ok(json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
-        "anew": a.flag("anew").is_some(), "command": a.rest.join(" "), "with": with,
+        "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with,
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     }))
 }
 
 async fn patch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &["from", "attack", "accept", "swap", "with", "at-once", "anew", "json"], 1, true)?;
     let machine = a.word(0, "machine")?;
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
     }
     let command = format!("patch {}", asking(&a)?);
-    let r = control::ask(&a.data(machine).join("control.sock"), &command, |said| eprintln!("uchron: {said}")).await?;
+    let r = asked(&a.data(machine), &command).await?;
     if a.flag("json").is_some() {
         println!("{r}");
     }
@@ -433,7 +495,7 @@ async fn patch(raw: &[String]) -> Res<()> {
 
 /// Lets an agent write the patch. What comes out is a file and the command that puts it in, for a person.
 async fn mend(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw)?;
+    let a = Args::parse(raw, &MENDING, 1, false)?;
     let machine = a.word(0, "machine")?;
     if a.flag("swap").is_some() {
         return Err("mend never swaps: read the patch it ends with, and put it in with uchron patch --swap".into());
@@ -453,7 +515,6 @@ async fn mend(raw: &[String]) -> Res<()> {
         dir: std::fs::canonicalize(&dir)?,
     };
     let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await?;
-    let quoted = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let told = plan.dir.display().to_string();
     let Some(script) = r["script"].as_str() else {
         if a.flag("json").is_some() {
@@ -483,4 +544,44 @@ async fn mend(raw: &[String]) -> Res<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
+        Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)
+    }
+
+    #[test]
+    fn what_a_command_does_not_know_is_not_passed_over() {
+        let known = ["keep-daily", "swap"];
+        let a = args(&["shop", "--keep-daily", "30d", "--swap", "--data=/x"], &known, false).unwrap();
+        assert_eq!((a.flag("keep-daily"), a.flag("swap"), a.flag("data")), (Some("30d"), Some(""), Some("/x")));
+        for wrong in [
+            &["shop", "--keep-dayly", "30d"][..], // misspelt
+            &["shop", "--swap=false"],            // would have swapped
+            &["shop", "sh", "fix.sh"],            // the -- is missing
+            &["shop", "--", "ls"],                // it takes no command
+            &["shop", "--keep-daily"],            // its value is missing
+        ] {
+            assert!(args(wrong, &known, false).is_err(), "{wrong:?}");
+        }
+        assert!(args(&["shop", "--", "ls"], &known, true).is_ok());
+    }
+
+    #[test]
+    fn the_command_reaches_the_twin_as_it_was_typed() {
+        let typed = |words: &[&str]| command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            typed(&["apt-get install -y ./*.deb && nginx -s reload"]),
+            "apt-get install -y ./*.deb && nginx -s reload"
+        );
+        assert_eq!(typed(&["sh", "fix.sh"]), "sh fix.sh");
+        assert_eq!(typed(&["sh", "-c", "echo a  b; it's"]), r"sh -c 'echo a  b; it'\''s'");
+        let line = typed(&["printf", "%s|", "a b", "", "$HOME", "it's"]);
+        let out = std::process::Command::new("sh").arg("-c").arg(line).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "a b||$HOME|it's|");
+    }
 }

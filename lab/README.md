@@ -8,7 +8,8 @@ throwaway x86-64 or arm64 Ubuntu 24.04 server with `/dev/kvm`, passwordless sudo
 $ lab/demo.sh                 # all of the first five lines, and then the whole story once, with commands and reports
 ```
 
-Or step by step:
+Or step by step, with Rust ([rustup.rs](https://rustup.rs)), a C compiler and curl at hand, which the demo installs by
+itself:
 
 ```console
 $ cargo build --release
@@ -22,11 +23,11 @@ $ python3 lab/round.py past   # an intruder came first: the patch, put in from a
 $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, one that breaks pages, and the right one
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
-$ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed: the journal must survive
+$ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed, twice: the journal must survive
 $ python3 lab/points.py unasked  # points nobody asked for, and a patch from a time instead of a point's number
 $ python3 lab/points.py second   # a second patch: on top of the first, and refused from before it
-$ python3 lab/points.py many     # eighty points in a row, of which only a few stay
-$ python3 lab/speed.py        # how fast twins catch up with ten requests a second
+$ python3 lab/points.py many     # eighty points in a row, of which only a few stay: install virtax with POOL_SIZE=40GiB
+$ python3 lab/speed.py        # how fast twins catch up with ten requests a second and more
 $ python3 lab/gate.py         # what the gate costs on an ordinary day
 ```
 
@@ -40,7 +41,8 @@ $ python3 lab/forge.py same   # nothing is patched, so nothing may differ: five 
 $ python3 lab/forge.py update # the release goes in under them
 ```
 
-Each prints what it checked, exits with 1 when a check failed, and adds its result to `results.jsonl`.
+Each prints what it checked, exits with 1 when a check failed, and adds its result to `results.jsonl`. One line only
+informs: whether replaying reads side by side is worth it (S4 of `speed.py`), which depends on the server's processors.
 
 What the checks rest on:
 

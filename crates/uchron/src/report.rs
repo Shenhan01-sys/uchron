@@ -376,6 +376,14 @@ pub fn text(r: &Value) -> String {
             let look = if how.starts_with("still") { ": look whether that is a no" } else { "" };
             out.push(format!("           {how}, for {}{look}", numbers(all)));
         }
+        let silent: Vec<u64> = attack["silent"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        if !silent.is_empty() {
+            out.push(format!(
+                "           turned away then and answered alike now, or never known: {}. These do not show whether the \
+                 hole is closed",
+                numbers(&silent)
+            ));
+        }
         out.push(format!(
             "  undone   {} the patched twin gave as in the history without the attack",
             count(attack["undone"].as_u64().unwrap_or(0), "answer")

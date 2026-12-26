@@ -5,11 +5,14 @@
 //! - `L s` sets the clock to `s` and lets it run again.
 //!
 //! Holding sets the clock back every 40 ms, so a request replayed under it sees at most that much drift. It needs the
-//! right to set the clock (CAP_SYS_TIME), which root inside a virtax machine has. The port is 9 unless given.
+//! right to set the clock (CAP_SYS_TIME), which root inside a virtax machine has.
+//!
+//! `uchron-clock [PORT]`: the port is 9 unless given. Everybody outside the machine is answered, so nothing but the gate
+//! should reach the port: not a neighbour on its network, and not a container in it.
 
 use std::{
     io::{self, BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, TcpListener, TcpStream, UdpSocket},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,9 +35,15 @@ fn set(secs: f64) -> io::Result<()> {
     }
 }
 
+/// Whether an address is one of this machine's own, all of 127.0.0.0/8 among them: only such a one can be bound to.
+/// The gate asks from outside. Something inside the machine, such as an intruder's shell, has no business here, whichever
+/// of the machine's addresses it calls from.
+fn own(ip: IpAddr) -> bool {
+    UdpSocket::bind((ip, 0)).is_ok()
+}
+
 fn serve(s: TcpStream, held: Arc<Mutex<Option<f64>>>) -> io::Result<()> {
-    // The gate asks from outside. Something inside the machine, such as an intruder's shell, has no business here.
-    if s.peer_addr()?.ip() == s.local_addr()?.ip() {
+    if own(s.peer_addr()?.ip()) {
         return Ok(());
     }
     s.set_nodelay(true)?;
@@ -82,4 +91,30 @@ fn main() -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_inside_the_machine_is_answered_whatever_address_they_call_from() {
+        for inside in ["127.0.0.1", "127.0.0.2", "127.9.8.7"] {
+            // A Mac has only the first of these unless it is told of more.
+            assert!(own(inside.parse().unwrap()) || cfg!(not(target_os = "linux")), "{inside}");
+        }
+        assert!(!own("192.0.2.1".parse().unwrap()), "the gate calls from outside");
+    }
+
+    #[test]
+    fn a_call_from_inside_ends_without_a_word() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut caller = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let held = Arc::new(Mutex::new(None));
+        serve(listener.accept().unwrap().0, held.clone()).unwrap();
+        let _ = caller.write_all(b"T 0\n");
+        let mut said = String::new();
+        let _ = BufReader::new(caller).read_line(&mut said);
+        assert!(said.is_empty() && held.lock().unwrap().is_none());
+    }
 }

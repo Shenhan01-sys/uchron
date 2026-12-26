@@ -42,7 +42,7 @@ const SPARE_FILES: usize = 128;
 /// A body from this size on is one of only a few that are held at once.
 const LARGE: usize = 1 << 20;
 const LARGE_AT_ONCE: usize = 16;
-/// The largest body a replay reads back, the same as the gate's default.
+/// The largest body the gate passes on, and a replay reads back, unless told otherwise.
 pub const MAX_BODY: usize = 64 << 20;
 
 /// The machine the gate sends requests to, and the helper that tells its time.
@@ -100,6 +100,8 @@ pub struct Gate {
 /// What follows the head of a stream of events, and the news that ends it.
 struct Stream {
     rest: Reader<OwnedReadHalf>,
+    /// Nothing more is sent on it, but many a server takes a half that is closed for a visitor who left.
+    _open: OwnedWriteHalf,
     moved: watch::Receiver<()>,
 }
 
@@ -213,7 +215,7 @@ impl Gate {
             let close = !req.keep_alive();
             let (res, stream) = self.answer(&req).await;
             if let Some(stream) = stream {
-                return pass_by(&res, stream, &mut wr).await;
+                return pass_by(&res, stream, &mut wr, &mut rd).await;
             }
             in_time(TRANSFER, wr.write_all(&res.encode(req.is_head(), close))).await?;
             if close {
@@ -254,10 +256,10 @@ impl Gate {
                     Err(e) => (false, Err(e)),
                 };
                 match answer {
-                    Ok((res, rest)) => {
+                    Ok((res, rest, open)) => {
                         let t1 = up.clock.read().await.ok();
                         self.journal.answer(no, t1, self.since(), &res);
-                        stream = res.streams().then_some(Stream { rest, moved });
+                        stream = res.streams().then_some(Stream { rest, _open: open, moved });
                         res
                     }
                     Err(e) => {
@@ -324,6 +326,11 @@ impl Gate {
         old
     }
 
+    /// The largest body the gate passes on, and so the largest a replay has to read back.
+    pub fn max_body(&self) -> usize {
+        self.max_body
+    }
+
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -353,14 +360,21 @@ impl Gate {
     }
 }
 
-/// Passes a stream of events on. It ends when another machine takes over, and browsers then ask for a new one.
-async fn pass_by(head: &Response, mut stream: Stream, wr: &mut OwnedWriteHalf) -> io::Result<()> {
+/// Passes a stream of events on. It ends when another machine takes over, and browsers then ask for a new one; and when
+/// the visitor leaves, which only their side of the connection tells while the stream is quiet.
+async fn pass_by(
+    head: &Response,
+    mut stream: Stream,
+    wr: &mut OwnedWriteHalf,
+    visitor: &mut Reader<OwnedReadHalf>,
+) -> io::Result<()> {
     wr.write_all(&head.encode_stream()).await?;
     let (early, mut rest) = stream.rest.into_parts();
     wr.write_all(&early).await?;
     tokio::select! {
         copied = tokio::io::copy(&mut rest, wr) => copied.map(drop),
         _ = stream.moved.changed() => Ok(()),
+        () = visitor.hung_up() => Ok(()),
     }
 }
 
@@ -386,8 +400,12 @@ async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
     in_time(CONNECT, TcpStream::connect(addr)).await
 }
 
-/// The answer, and the connection, on which more comes when it is a stream.
-async fn ask(sock: TcpStream, req: &Request, max: usize) -> io::Result<(Response, Reader<OwnedReadHalf>)> {
+/// The answer, and both halves of the connection, on which more comes when it is a stream.
+async fn ask(
+    sock: TcpStream,
+    req: &Request,
+    max: usize,
+) -> io::Result<(Response, Reader<OwnedReadHalf>, OwnedWriteHalf)> {
     let _ = sock.set_nodelay(true);
     let (rd, mut wr) = sock.into_split();
     let mut rd = Reader::new(rd);
@@ -400,7 +418,7 @@ async fn ask(sock: TcpStream, req: &Request, max: usize) -> io::Result<(Response
         }
     };
     let res = in_time(ANSWER, whole).await?;
-    Ok((res, rd))
+    Ok((res, rd, wr))
 }
 
 #[cfg(test)]
@@ -552,6 +570,26 @@ mod tests {
         let mut page = String::new();
         timeout(Duration::from_secs(2), s.read_to_string(&mut page)).await.unwrap().unwrap();
         assert!(page.contains("Content-Length: ") && gate.requests() == 3, "a page is one, whatever was asked for");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_visitor_who_leaves_a_quiet_stream_leaves_nothing_behind() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let (_gate, addr, _) = gate("left", server).await;
+        let mut visitor = TcpStream::connect(addr).await.unwrap();
+        visitor.write_all(b"GET /events HTTP/1.1\r\nHost: t\r\n\r\n").await.unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = s.read(&mut [0; 2048]).await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await.unwrap();
+        assert!(visitor.read(&mut [0; 2048]).await.unwrap() > 0, "the stream has begun");
+        assert!(
+            timeout(Duration::from_millis(200), s.read(&mut [0; 8])).await.is_err(),
+            "and lasts while it is quiet, for the server too"
+        );
+        drop(visitor);
+        let ends = timeout(Duration::from_secs(2), s.read(&mut [0; 8])).await;
+        assert!(matches!(ends, Ok(Ok(0) | Err(_))), "the gate hangs up on the server too");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

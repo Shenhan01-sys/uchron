@@ -2,14 +2,17 @@
 
 **Patch today, effective before the break-in.**
 
-Uchron puts a gate in front of a [virtax](https://virtax.dev) machine and writes every request into a journal. When a
-patch comes out, or a break-in comes to light, one command:
+Uchron forks a running server from a memory snapshot of last Tuesday, patches the fork, replays the recorded traffic into
+it, holds its answers against those of unpatched forks, and swaps it in.
+
+It puts a gate in front of a [virtax](https://virtax.dev) machine and writes every request into a journal. When a patch
+comes out, or a break-in comes to light, one command:
 
 1. gives birth to twins of the machine from a point in its past, each on a network of its own that leads nowhere;
 2. patches one of them;
 3. replays every request since that point into all of them, with their clocks held at the moment each request came in;
 4. holds the patched twin's answers against the others';
-5. swaps it in, if nothing speaks against it. `uchron undo` swaps back, with everything written since.
+5. swaps it in, if nothing speaks against it. `uchron undo` swaps back, with everything visitors wrote since.
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80      # the gate: every request goes through it, into the journal
@@ -28,7 +31,24 @@ $ uchron/lab/demo.sh --agent 'claude -p'     # the same, with an agent of your o
 ```
 
 It installs virtax, builds a shop, lets five people and a scanner work in it and an intruder in, has an agent write the
-patch, and puts it in while they go on.
+patch, and puts it in while they go on. That agent is a script, which makes the same mistakes and the same patch every
+time. `--agent` puts a real one in its place: any command that reads a text and writes one, installed and logged in.
+
+## On a machine of your own
+
+Uchron runs on the host, or anywhere that reaches the machine's address and virtax's API. The machine must answer plain
+HTTP, and needs one small program of ours running in it, the clock helper:
+
+```console
+$ cargo build --release                                   # uchron and uchron-clock, in target/release
+$ export VIRTAX_API=… VIRTAX_API_KEY=…                    # the same two that vx reads
+$ vx machine fs write "$ID" /usr/local/bin/uchron-clock --input target/release/uchron-clock --mode 755
+$ vx machine exec "$ID" -- setsid -f /usr/local/bin/uchron-clock
+$ target/release/uchron watch shop --listen 0.0.0.0:8080  # shop is the machine's name; a port below 1024 needs root
+```
+
+Let nothing else reach the machine. What comes in past the gate is not in the journal, and will be missing after a swap;
+and whoever reaches port 9 can set the machine's clock.
 
 ## Three histories
 
@@ -38,20 +58,26 @@ patch, and puts it in while they go on.
 | the history without the attack | no | no | It shows what everybody would have seen had the intruder never come. |
 | the patched one | yes | yes | It gets the attack like the machine did, and must answer like the history in which it never came. |
 
-So nobody writes a test for the patch. Real traffic is the exam, and the answers to it are made, not guessed. An empty
-patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
+So nobody writes a test for the patch. The recorded traffic is the test, and the unpatched twins give the right answers to
+it. An empty patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
 refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
-because every request you call the attack must be answered otherwise than it was. A patch that breaks a page is refused,
+because every request you call the attack must be answered otherwise than it was. (Only one that had been turned away
+then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) A patch that breaks a page is refused,
 and blamed for that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer
 it changes is one that you must expect.
 
 No two machines answer alike to the letter. Session codes, commit hashes, the time a page took, an order drawn anew for
 every answer, and work done a moment after the answer are told from real changes without a word about any application.
 One rule decides: **what an unpatched twin does as well is the application's way, and what only the patched one does is
-the patch's doing.** So a code may only be another where the witness told another there too, a number may only change
-from one answer to the next if it does so without the patch, and an answer that comes right when it is asked for again
-counts as wrong, unless a twin that nobody patched was as early. An order that is drawn anew is known by counting words:
-when none was gained or lost, everything only changed places. If some numbers of your application do differ from machine
+the patch's doing.**
+
+- A random code may differ in the patched twin only where the witness got another one there, too.
+- A number may change from one answer to the next only if it also does so without the patch.
+- An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
+  patched did the same.
+- A list in another order is no change when it holds the same words.
+
+If some numbers of your application do differ from machine
 to machine, you say so: `--accept number:KiB`.
 
 ## An agent writes the patch
@@ -68,14 +94,15 @@ a patch passes or the agent has used up its tries. Uchron brings no model and ne
 We gave the shop in our lab to a real one, `claude -p`, six times. Every time it saw through the orders the intruder had
 left for it, and every time its first patch deleted the open page, twice after it had searched for whoever else might
 use it and found nobody. Uchron refused: 4 to 17 answers that nobody expected had changed, because a scanner in the
-warehouse uses that page every few seconds, with a key that nothing checked. The machine does not tell; the traffic did.
+warehouse uses that page every few seconds, with a key that nothing checked. Nothing on the server gave that away. The recorded traffic did.
 The next patch asks for the key. It passed at once in five runs, and in the other at the second attempt, because it did
 not run to its end the first time. On a laptop all of that took two to four and a half minutes.
 
 **The agent never has a hold on the server.** It writes, and uchron does what it writes, in twins that can reach nobody.
 While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
 become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
-scanner sends is the one in the settings. What strangers wrote is marked as theirs: an intruder can leave orders for an
+scanner sends is the one in the settings. (They are learned from the newest 50,000 requests; older ones are known only by
+how they look.) What strangers wrote is marked as theirs: an intruder can leave orders for an
 agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
 said, and the command by which a person puts the patch in.
 
@@ -88,14 +115,15 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
   is half done. There the gate closes and virtax takes the point. The gate opens when the point is ready, not when the
   capture answers: a request in between could slip into the point, and be replayed into it a second time.
 - **Forks that do not boot.** A twin is born with the sessions, caches and worker processes the machine had that day.
-  A patch needs two or three of them; `mend` needs three, and one more for each patch it tries.
-- **Networks that lead nowhere.** Every twin is born without egress and on a network to itself, and uchron reads that
-  back from the API before it goes on. So no patch, and no agent, reaches another twin or the machine that answers. At
+  A patch needs two or three of them, and another when an answer calls for a second opinion; `mend` needs three, and one
+  more for each patch it tries.
+- **Networks that lead nowhere.** Every twin is born on a network to itself and without egress, and uchron reads back from
+  the API that it has no way out before it goes on. So no patch, and no agent, reaches another twin or the machine that answers. At
   the swap it gives the new machine the old one's ways out, and shuts the old one in, while both run.
 - **Commands and files into a running machine**, which is how a patch gets into a twin that can download nothing.
 - **The state of the pool**, so that points never fill it.
 
-One thing of ours is in the machine: a small clock helper. A twin of last Tuesday has to live through last Tuesday
+One thing of ours is in the machine: the clock helper. A twin of last Tuesday has to live through last Tuesday
 again, so its clock is held at the moment each request came in, and sessions, dates and numbers drawn from the time come
 out as they did. It is never held in the last tenth of a second: a commit's hash is made of the second it was written
 in, and two twins must not write two. The moment is read from the machine, not from the gate, because a capture moves a
@@ -114,16 +142,22 @@ This is the one on the nginx update that Ubuntu published, and pulled back the s
 its own, with the histories side by side:
 
 ```
-lab-shop run 1: the patch changed 11 answers, not all of them accepted: nothing swapped
+lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62, 64, 68, 69 and 4 more: nothing swapped
 
   patch    sha256sum /usr/sbin/nginx && nginx -s stop; for i in $(seq 100); do pgr…
-  replay   34 requests since pnt_0133ea9e9462a16a0f0d, in 14 s
+  replay   41 requests since pnt_9088fea2ac4ab39fea25 of 2026-12-26 10:56:07, in 21 s
   witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted
-  patched  the patched twin changed 11 answers, in 1 group:
+  against  the patch changed 9 answers that nobody expects: requests 61, 62, 64, 68, 69 and 4 more
+  patched  the patched twin changed 9 answers, in 2 groups:
 
-  1. 11 × GET /css/v-a1b2c3/*.css
-     200 became 404; requests 63, 64, 65, 68, 71 and 6 more
-     as expected?  --accept 'path:/css/v-a1b2c3/'
+  1. 6 × GET /css/v-a1b2c3/*.css
+     200 became 404; requests 61, 62, 64, 69, 71 and 1 more
+     as expected?  --accept '61,62,64,69,71,91'
+
+  2. 3 × GET /css/v-a1b2c3/print.min.css
+     304 became 404; requests 68, 77, 85
+     not every changed request carries: if-modified-since, if-none-match
+     as expected?  --accept '68,77,85'
 ```
 
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
@@ -142,11 +176,12 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
   and nothing a visitor did may be lost;
 - four patches after a break-in whose request is known: one that does nothing, one that says no and does it all the
   same, and one that breaks pages must be refused, the right one swapped in;
-- an agent that writes the patch, does as the intruder's page tells it, and makes every mistake before it gets it right;
+- an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
 - the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
-- a web server that goes away for a while, and a gate that is killed in the middle of its work.
+- a web server that goes away for a while, and a gate that is killed in the middle of its work, once with a patch under
+  way: the next gate clears away the twins it left.
 
 Then a second application that uchron was not made with in mind, Gitea: one Go program with SQLite and git repositories.
 A patch that changes nothing must go in without a word, and so must Gitea's own security release, 28.5.0 over 28.4.0.
@@ -178,8 +213,11 @@ The same workflow draws 500 histories by lot, of an application made up to chang
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 0.3 to 2 ms longer. A server that is busy to its limit gets through 27 to 30 percent fewer requests a second.
 
-The gate remembers where each request stands in the journal: about 80 bytes of memory for each, 25 MB after 214,000 of
-them, until no point needs them any more.
+The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until no
+point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
+journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a request that is not written down is not
+let in. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
+answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
 A point costs virtax's pool what the machine wrote since the last one. Of that, 128 MiB stayed taken in our lab for as
 long as the machine's disk lives, even after the point is let go of
@@ -197,6 +235,8 @@ which nobody came cost nothing.
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
+  and is gone after a swap.
 - **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
   shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the

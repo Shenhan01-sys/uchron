@@ -57,6 +57,21 @@ def loose_disks():
     return {d["id"] for d in vx("disk", "list").get("disks", []) if not d["frozen"]}
 
 
+# What somebody inside a machine hears from uchron's clock helper when they ask it to stop the clock, from each address
+# the machine has for them. Nothing, or an intruder could.
+STOP_THE_CLOCK = """
+import socket, sys
+for source in ("127.0.0.1", "127.0.0.2", sys.argv[1]):
+    for target in ("127.0.0.1", sys.argv[1]):
+        s = socket.socket(); s.settimeout(2)
+        try:
+            s.bind((source, 0)); s.connect((target, 9)); s.sendall(b"T 0\\n"); print(s.recv(64).decode(), end="")
+        except OSError:
+            pass
+        s.close()
+"""
+
+
 def inside(machine, *command, stdin=None, timeout=300):
     return vx("machine", "exec", *(["--input"] if stdin else []), machine, "--", *command, stdin=stdin, as_json=False, timeout=timeout)
 

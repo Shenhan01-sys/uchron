@@ -53,6 +53,8 @@ pub struct Judged {
     /// The attack's requests, and those of them the patched twin answered otherwise, with what became of the answer.
     pub attack: Vec<u64>,
     pub fended: BTreeMap<u64, Change>,
+    /// Those that were turned away as it was, or whose answer nobody knows, and that got no other now: they tell nothing.
+    pub silent: Vec<u64>,
     /// The answers that differ because the attack never happened.
     pub undone: Vec<u64>,
     /// Where the attack's work still shows.
@@ -95,6 +97,8 @@ pub fn judge(
                 j.fended.insert(*no, Change { diffs, ..c.clone() });
             }
         }
+        j.silent =
+            spared.iter().filter(|(no, b)| !b.landed() && !j.fended.contains_key(no)).map(|(no, _)| *no).collect();
         // Somebody who names a request of the attack in --accept as well says that its answer tells nothing.
         let excused = |no: &u64, b: &Blow| accept.iter().any(|r| r.names(*no, &b.target, &b.marks));
         let mut open: BTreeSet<u64> = BTreeSet::new();
@@ -309,6 +313,10 @@ pub mod tests {
         };
         assert!(says(&[], vec![fended()], "none").is_empty());
         assert!(says(&[(4, 403)], vec![fended()], "none").is_empty(), "the machine had said no itself");
+        let spared = BTreeMap::from([(3, blow("/old/rename.php", 200)), (4, blow("/old/x", 404))]);
+        let without = Without { changed: &nothing, spared: &spared, apart: BTreeMap::new() };
+        let j = judge(&BTreeMap::from([fended()]), Some(without), &Rule::attack("path:/old/").unwrap(), &[]);
+        assert_eq!(j.silent, [4], "but whoever reads the report is told which one says nothing");
         let open = says(&[(4, 200), (7, 500)], vec![fended()], "none");
         assert!(
             open.len() == 1 && open[0].contains("still open: requests 4 and 7. Those that did no harm"),

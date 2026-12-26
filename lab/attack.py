@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from box import FIRST, SHOP, address, cannot_reach, clear, log, loose_disks, machines, promises, tasks, twin_networks
+from box import FIRST, SHOP, STOP_THE_CLOCK, address, cannot_reach, clear, inside, log, loose_disks, machines, promises, tasks, twin_networks
 from round import CLOSE_HOLE, DATA, FILE, HOLE, PORT, UCHRON, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
 
@@ -52,6 +52,7 @@ def play(seed):
         point = uchron("point").get("point", "")
         time.sleep(4)
         log("an intruder renames a task on everybody's board:", rename(RENAMED))
+        heard = inside(shop, "python3", "-c", STOP_THE_CLOCK, ip).decode().strip()
         time.sleep(6)
         found = uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or [{}]
         nothing = uchron("patch", "--json", "--from", point, "--attack", "path:/nobody/asked/this", "--", "true")
@@ -100,6 +101,7 @@ def play(seed):
         "J5 no twin had a way out": len(seen) == 12 and all(out and not any(out) for _, out in seen.values()),
         "J5 no twin reached the machine that answers": [(r.get("patch") or {}).get("exit") for r in (tried["empty"], later)] == [0, 0],
         "J5 only the machine that answers is left": len(left) == 1 and len(disks_left) == 1 and len(nets_left) == 1,
+        "J7 nobody inside the shop has a say over its clock": heard == "",
         "J6 an attack nobody made is an error, and nothing is born for it": nothing["exit"] == 1 and "no request" in nothing.get("error", "") and not born_for_nothing,
     }, {"kind": "attack", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after,
         "why": {name: r.get("why") or r.get("error") for name, r in tried.items()}, "seconds": [r.get("seconds") for r in tried.values()],

@@ -288,6 +288,16 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         read
     }
 
+    /// Waits until the other side hangs up. What it still says is read by nobody.
+    pub async fn hung_up(&mut self) {
+        loop {
+            self.pos = self.buf.len();
+            if !matches!(self.fill().await, Ok(1..)) {
+                return;
+            }
+        }
+    }
+
     async fn exact(&mut self, n: usize) -> io::Result<Vec<u8>> {
         self.buf.reserve(n.saturating_sub(self.pending().len()));
         while self.pending().len() < n {

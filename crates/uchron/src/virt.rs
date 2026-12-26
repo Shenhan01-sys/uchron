@@ -2,7 +2,15 @@
 //! from a point on a network it cannot leave, run a command inside, and clear the twin away.
 
 use crate::Res;
-use std::{collections::HashSet, future::IntoFuture, net::IpAddr, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    future::IntoFuture,
+    io,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 use tokio_stream::StreamExt;
 use virtax::{Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, Written};
 
@@ -23,6 +31,39 @@ pub struct Virt {
     /// What the networks made for twins are called, each with its twin's name behind it.
     nets: String,
     client: Client,
+    passing: Passing,
+}
+
+/// The names of the twins that are only there for a flow, kept in a file next to the journal. A name is written down
+/// before its twin is born and goes when the twin is cleared away, or when it takes the machine's place. So whatever
+/// ends the gate in between, the next one knows what nobody needs, and never takes another machine for it.
+#[derive(Default)]
+struct Passing {
+    file: Option<PathBuf>,
+    names: Mutex<BTreeSet<String>>,
+}
+
+impl Passing {
+    fn at(dir: &Path) -> io::Result<Self> {
+        let file = dir.join("twins");
+        let names = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            read => read?,
+        };
+        Ok(Passing { file: Some(file), names: Mutex::new(names.lines().map(str::to_string).collect()) })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeSet<String>) -> bool) -> io::Result<()> {
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if !change(&mut names) {
+            return Ok(());
+        }
+        let Some(file) = &self.file else { return Ok(()) };
+        let half = file.with_extension("half");
+        std::fs::write(&half, names.iter().map(|n| format!("{n}\n")).collect::<String>())?;
+        std::fs::File::open(&half)?.sync_all()?;
+        std::fs::rename(&half, file)
+    }
 }
 
 /// The nets of a machine, and what it may send to the outside through each.
@@ -66,7 +107,40 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
-        Ok(Virt { nets: format!("{nets}-"), client: Client::from_env().await? })
+        Ok(Virt { nets: format!("{nets}-"), client: Client::from_env().await?, passing: Passing::default() })
+    }
+
+    /// Writes down in this folder, from now on, which twins are only passing, and reads what an earlier gate wrote there.
+    pub fn remember_in(&mut self, dir: &Path) -> Res<()> {
+        self.passing = Passing::at(dir).map_err(|e| format!("{}: {e}", dir.join("twins").display()))?;
+        Ok(())
+    }
+
+    /// The names of the twins that were born and neither cleared away nor kept.
+    pub fn leftovers(&self) -> BTreeSet<String> {
+        self.passing.names.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// This twin takes the machine's place, and is passing no more. Called before it does.
+    pub fn keep(&self, name: &str) -> Res<()> {
+        self.passing.change(|names| names.remove(name)).map_err(|e| format!("{name} could not be kept: {e}").into())
+    }
+
+    /// Clears away the networks of twins that were never born, or are gone.
+    pub async fn clear_networks(&self, twins: impl Iterator<Item = &String>) {
+        let mut names: BTreeSet<String> = twins.cloned().collect();
+        let Ok(there) = within(CLEAR, "the list of networks", self.client.networks().list()).await else { return };
+        for n in there {
+            if let Some(name) = n.name.strip_prefix(&self.nets).filter(|name| names.contains(*name)).map(str::to_string)
+                && self.client.network(n.id).remove().await.is_err()
+            {
+                names.remove(&name); // next time
+            }
+        }
+        let _ = self.passing.change(|all| {
+            all.retain(|name| !names.contains(name));
+            true
+        });
     }
 
     /// The running machine of this name.
@@ -145,6 +219,7 @@ impl Virt {
         if !self.named(|n| n == name).await?.is_empty() {
             return Err(format!("there is a machine named {name} already").into());
         }
+        self.passing.change(|names| names.insert(name.to_string())).map_err(|e| format!("{name} is not born: {e}"))?;
         let network = within(CLEAR, "a network", self.client.networks().create().name(format!("{}{name}", self.nets)));
         let network = network.await?.id;
         let born = self.born(point, name, &network).await;
@@ -244,8 +319,9 @@ impl Virt {
     pub async fn remove(&self, machine: &str) -> Option<String> {
         let id: virtax::MachineId = machine.parse().ok()?;
         let handle = self.client.machine(id);
+        let seen = handle.get().await.ok();
         let nets: Vec<virtax::NetworkId> =
-            handle.get().await.map(|m| m.shape.nets().map(|n| n.network.clone()).collect()).unwrap_or_default();
+            seen.iter().flat_map(|m| m.shape.nets().map(|n| n.network.clone()).collect::<Vec<_>>()).collect();
         let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
         let gone = within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All)).await;
         for net in nets {
@@ -254,6 +330,9 @@ impl Virt {
                 let _ = handle.remove().await;
             }
         }
+        if gone.is_ok() {
+            let _ = self.passing.change(|names| seen.is_some_and(|m| names.remove(&m.name)));
+        }
         gone.err().map(|e| e.to_string())
     }
 }
@@ -261,6 +340,22 @@ impl Virt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_twins_are_only_passing_outlives_the_gate() {
+        let dir = std::env::temp_dir().join(format!("uchron-passing-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let passing = Passing::at(&dir).unwrap();
+        for name in ["shop-control-1", "shop-candidate-1", "shop-without-1"] {
+            passing.change(|names| names.insert(name.into())).unwrap();
+        }
+        passing.change(|names| names.remove("shop-candidate-1")).unwrap(); // swapped in
+        passing.change(|names| names.remove("shop-control-1")).unwrap(); // cleared away
+        drop(passing); // the gate broke off
+        let left = Passing::at(&dir).unwrap().names.into_inner().unwrap();
+        assert_eq!(left.into_iter().collect::<Vec<_>>(), ["shop-without-1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn what_never_ends_is_given_up_with_a_word_on_where_to_look() {
