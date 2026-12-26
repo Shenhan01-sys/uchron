@@ -18,6 +18,7 @@ use std::{
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// What is known of how the server answered a request.
@@ -53,14 +54,16 @@ pub struct Point {
     pub own: bool,
     /// The machine it was taken of.
     pub of: Option<String>,
+    /// What that machine had by then in the place of visitors' tokens from the machine before.
+    pub tokens: Arc<Tokens>,
     /// Where its line stands in the journal, and the first request that machine got when a swap had put it in.
     pub line: u64,
     pub swapped: Option<u64>,
 }
 
 /// What somebody must know who reads the journal from a point on, because the lines before it are gone.
-fn base(p: &Point, tokens: Option<&Tokens>) -> Value {
-    let pairs = tokens.into_iter().flatten().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)]));
+fn base(p: &Point) -> Value {
+    let pairs = p.tokens.iter().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)]));
     json!({"line": p.line, "next": p.next, "at": p.at, "is": p.of, "swapped": p.swapped, "tokens": pairs.collect::<Vec<_>>()})
 }
 
@@ -138,7 +141,7 @@ pub struct Tail {
     pub machine: Option<String>,
     pub points: Vec<Point>,
     /// What each machine that a swap put in has in the place of visitors' tokens from the machine before.
-    pub tokens: HashMap<String, Tokens>,
+    pub tokens: HashMap<String, Arc<Tokens>>,
     /// The first request the machine that answers now got, when a swap put it in.
     pub swapped: Option<u64>,
     pub window: Window,
@@ -209,7 +212,7 @@ impl Tail {
                 (tail.complete, tail.next) = (tail.first, tail.first);
                 (tail.swapped, tail.latest) = (base["swapped"].as_u64(), base["at"].as_f64().unwrap_or(0.0));
                 tail.machine = base["is"].as_str().map(String::from);
-                tail.tokens.insert(tail.machine.clone().unwrap_or_default(), pairs(&base["tokens"])?);
+                tail.tokens.insert(tail.machine.clone().unwrap_or_default(), Arc::new(pairs(&base["tokens"])?));
                 tail.begun = tail.whole;
                 tail.reader.seek(SeekFrom::Start(tail.whole))?;
             }
@@ -229,10 +232,9 @@ impl Tail {
         if gone < least.max(1) {
             return Ok(0);
         }
-        let tokens = p.of.as_ref().and_then(|of| self.tokens.get(of));
         let (to, new) = (beginning(path), beginning(path).with_extension("new"));
         let mut file = File::options().create(true).write(true).truncate(true).mode(0o600).open(&new)?;
-        file.write_all(base(p, tokens).to_string().as_bytes())?;
+        file.write_all(base(p).to_string().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&new, &to)?;
         self.begun = p.line;
@@ -301,6 +303,7 @@ impl Tail {
                     at: v["at"].as_f64().unwrap_or(self.latest),
                     own: v["own"] == true,
                     of: self.machine.clone(),
+                    tokens: self.tokens.get(self.machine.as_deref().unwrap_or_default()).cloned().unwrap_or_default(),
                     line: place.at,
                     swapped: self.swapped,
                 }),
@@ -309,7 +312,7 @@ impl Tail {
                     self.machine = v["is"].as_str().map(String::from);
                     if k == "swap" {
                         self.swapped = v["next"].as_u64();
-                        self.tokens.insert(self.machine.clone().unwrap_or_default(), pairs(&v["tokens"])?);
+                        self.tokens.insert(self.machine.clone().unwrap_or_default(), Arc::new(pairs(&v["tokens"])?));
                     }
                     self.latest = self.latest.max(v["at"].as_f64().unwrap_or(0.0));
                 }
@@ -438,6 +441,32 @@ mod tests {
         assert!(tail.point("pnt_1").is_none(), "nobody can go back to a point that was let go of");
     }
 
+    /// A machine that undo put back has learned what visitors were told in its absence. A twin born from before that
+    /// lives through those requests itself, and would be taken for a liar when it gives them names of its own.
+    #[test]
+    fn a_point_knows_no_name_that_its_machine_learned_later() {
+        let path = std::env::temp_dir().join(format!("uchron-names-test-{}.jsonl", std::process::id()));
+        let swap = |next: u64, is: &str, tokens: Value| json!({"k": "swap", "next": next, "to": is, "is": is, "tokens": tokens});
+        let point = |id: &str, next: u64| json!({"k": "point", "id": id, "next": next, "at": 5.0, "own": true});
+        let (first, later) = (json!([["YQ==", "Yg=="]]), json!([["YQ==", "Yg=="], ["Yw==", "ZA=="]]));
+        let lines = [
+            json!({"k": "start", "is": "shop", "at": 5.0}),
+            point("before", 0),
+            swap(0, "patched", first),
+            point("patched", 0),
+            swap(0, "shop", later),
+            point("after", 0),
+        ];
+        std::fs::write(&path, lines.map(|l| l.to_string() + "\n").concat()).unwrap();
+        let mut tail = Tail::open(&path).unwrap();
+        tail.poll().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            tail.points.iter().map(|p| (p.id.as_str(), p.tokens.len())).collect::<Vec<_>>(),
+            [("before", 0), ("patched", 1), ("after", 2)]
+        );
+    }
+
     #[test]
     fn a_journal_forgets_what_no_point_needs_and_says_the_same_as_before() {
         use std::os::unix::fs::MetadataExt;
@@ -483,7 +512,7 @@ mod tests {
                 t.points.iter().map(|p| (p.id.as_str(), p.next)).collect::<Vec<_>>(),
                 [("pnt_25", 25), ("pnt_35", 35)]
             );
-            assert_eq!(t.tokens["mch_2"][&b"a"[..]], b"b");
+            assert!(t.points.iter().all(|p| p.tokens[&b"a"[..]] == b"b"));
             assert!(t.record(24).unwrap().is_none());
             assert_eq!(t.record(25).unwrap().unwrap().request.target, "/25");
             assert_eq!(t.since(0, 0.0).count(), 15);

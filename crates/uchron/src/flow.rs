@@ -394,7 +394,7 @@ struct Birth {
     at: f64,
     next: u64,
     up: Arc<Upstream>,
-    tokens: Tokens,
+    tokens: Arc<Tokens>,
     at_once: usize,
     late: Arc<Late>,
     /// What the operator does not count, on no machine: that is not the patch's doing.
@@ -411,7 +411,7 @@ impl Birth {
     fn twin(&self, role: &'static str, name: String, born: Born) -> Twin {
         let addr = SocketAddr::new(born.ip, self.up.addr.port());
         let twin = Twin::new(role, name, born.id, addr, self.up.clock.port(), self.next)
-            .knowing(self.tokens.clone())
+            .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
             .not_counting(&self.units)
             .going_by(&self.shown);
@@ -623,7 +623,8 @@ impl Flow {
             let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
             return Err(format!("the point could not be written down: {e}").into());
         }
-        Ok(Point { id, next, at, own, of: Some(up.is()), ..Default::default() })
+        let tokens = Arc::new(up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        Ok(Point { id, next, at, own, of: Some(up.is()), tokens, ..Default::default() })
     }
 
     /// Why nothing new should go into virtax's pool, when it is nearly full.
@@ -884,7 +885,8 @@ impl Flow {
     /// Everything that must hold before a twin is born for a patch, and what the twins are born with.
     async fn prepare(&self, ask: &PatchAsk, slowly: bool, to: &Say) -> Res<Birth> {
         let up = self.gate.upstream();
-        let Point { id: point, next, at, of, .. } = self.find_point(&ask.from, to).await?;
+        // Visitors may still carry tokens from the machine before the one the point holds.
+        let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
         if of.as_ref() != Some(&up.is()) {
             let gap = format!(
                 "{point} is from before another machine took the place of the one it holds, so the twins have no patch \
@@ -899,8 +901,6 @@ impl Flow {
             }
             say(to, gap);
         }
-        // Visitors may still carry tokens from the machine before the one the point holds.
-        let tokens = self.tail.lock().await.tokens.get(&of.unwrap_or_default()).cloned().unwrap_or_default();
         self.came(next, &ask.attack).await?;
         if let Some(full) = self.full().await? {
             return Err(format!("no twin is born: {full}").into());
