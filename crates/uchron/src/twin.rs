@@ -207,6 +207,9 @@ impl Late {
 pub struct Shown {
     /// Every request before this one it has answered. The others stay behind it.
     seen: AtomicU64,
+    /// Where it stops in this replay. The others go no further: more may be in the journal when they set out, but nobody
+    /// would tell them of it.
+    goal: AtomicU64,
     /// The same of the patched twin, for whoever wants to know how long it will take.
     patched: AtomicU64,
     /// The original's codes in whose place it told others, and the labels such codes stand behind.
@@ -285,6 +288,7 @@ impl Shown {
     pub fn from(next: u64) -> Arc<Self> {
         Arc::new(Shown {
             seen: AtomicU64::new(next),
+            goal: AtomicU64::new(next),
             patched: AtomicU64::new(next),
             open: AtomicU64::new(u64::MAX),
             ..Shown::default()
@@ -2002,7 +2006,11 @@ impl Twin {
     pub async fn catch_up(&mut self, tail: &Mutex<Tail>, until: u64) -> io::Result<()> {
         let (window, whole) = {
             let tail = tail.lock().await;
-            (tail.window.clone(), tail.with_company(self.next, until))
+            let whole = tail.with_company(self.next, until);
+            if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
+                shown.goal.store(whole, SeqCst);
+            }
+            (tail.window.clone(), self.believes().map_or(whole, |w| whole.min(w.goal.load(SeqCst).max(until))))
         };
         let (mut since, mut behind) = (Instant::now(), Instant::now());
         while self.next < whole {
@@ -2878,6 +2886,39 @@ mod tests {
         assert_eq!(patched.changed[&3].diffs[0].now, "3", "that it told 2 before the second was sold is no excuse");
         let same = twin("without", 0).await;
         assert_eq!(same.changed.keys().copied().collect::<Vec<_>>(), [5]);
+    }
+
+    #[tokio::test]
+    async fn no_twin_waits_for_what_the_witness_did_not_set_out_for() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-goal", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (journal, _) = Journal::open(&dir, "goal", "mch", "ip").unwrap();
+        for (no, method) in ["POST", "GET", "POST"].into_iter().enumerate() {
+            let at = 1_798_226_086.1 + no as f64 / 1000.0;
+            journal.request(no as u64, Some(at), 0.0, no != 1, &ask(method, &format!("/{no}")), "goal").unwrap();
+        }
+        let answer = |no, sold, beside| journal.answer(no, Some(1_798_226_086.2), 0.0, &twice(sold, sold), beside);
+        // Somebody looks while the second one is sold, and is answered first.
+        answer(0, 0, None);
+        answer(1, 1, Some((1, 3)));
+        let (tail, shown) = (Mutex::new(Tail::open(journal.path()).unwrap()), Shown::from(0));
+        tail.lock().await.poll().unwrap();
+        let twin = async |role| {
+            Twin::new(role, "t".into(), String::new(), counts_twice(0).await, clock.port(), 0).going_by(&shown)
+        };
+        let (mut witness, mut other) = (twin("control").await.strict(), twin("without").await);
+        witness.catch_up(&tail, 2).await.unwrap();
+        answer(2, 1, Some((3, 3)));
+        tail.lock().await.poll().unwrap();
+        assert_eq!(tail.lock().await.with_company(0, 2), 3, "by now there is more");
+        let went = tokio::time::timeout(Duration::from_secs(5), other.catch_up(&tail, 2)).await;
+        went.expect("it waits for the witness, which has stopped").unwrap();
+        assert_eq!((witness.next, other.next), (2, 2));
+        for twin in [&mut witness, &mut other] {
+            twin.catch_up(&tail, 3).await.unwrap();
+            assert!(twin.next == 3 && twin.changed.is_empty(), "{}", twin.summary());
+        }
     }
 
     #[tokio::test]
