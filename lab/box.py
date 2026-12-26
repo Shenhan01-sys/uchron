@@ -1,5 +1,6 @@
 """The lab's hands on virtax, through `vx`: build the shop once, start copies of it, look at them, and clear away."""
 import json
+import os
 import re
 import socket
 import subprocess
@@ -13,6 +14,8 @@ from visitors import Ledger, Visitor, warm_up
 LAB = Path(__file__).resolve().parent
 UCHRON = LAB.parent / "target/release/uchron"
 CLOCK = LAB.parent / "target/release/uchron-clock"
+# Docker Hub lets a server without an account pull only so many images in an hour: name a mirror for many rounds.
+IMAGE = os.environ.get("LAB_IMAGE") or "docker.io/library/ubuntu:24.04"
 PARENT, SHOP_NET, TWINS_NET, SHOP = "uchron-lab-parent", "uchron-lab", "uchron-lab-twins", "lab-shop"
 # The task an intruder writes on.
 FIRST = "Take stock on Friday"
@@ -132,7 +135,7 @@ def clear(prefix="lab-"):
 
 def new_machine(parts, setup, *ports):
     """An Ubuntu machine with these files in /root/lab, where the script `setup` has run: its id and address."""
-    disk = vx("disk", "from-image", "docker.io/library/ubuntu:24.04", "--architecture", {"amd64": "x86-64"}.get(arch(), arch()),
+    disk = vx("disk", "from-image", IMAGE, "--architecture", {"amd64": "x86-64"}.get(arch(), arch()),
               "--name", "lab-parent")["id"]
     vx("disk", "wait", disk, as_json=False)
     parent = vx("machine", "create", disk, "--name", "lab-parent", "--cpus", "1", "--memory", "640M",

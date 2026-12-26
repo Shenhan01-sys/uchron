@@ -53,7 +53,7 @@ const USUAL: usize = 4;
 /// waited for: a patch that changes every page would be a long wait.
 const SOON: usize = 2;
 const RARELY: usize = 10;
-/// Such an application is also given time after each write: as much as the original had until the next request, and no
+/// Such an application is also given time after each write: as much as the original had until each later request, and no
 /// more than this. Without it, somebody reads a message before it is written, and it stays unread for ever.
 const BREATH: Duration = Duration::from_millis(100);
 /// And no more than this when that was not enough.
@@ -969,9 +969,18 @@ impl Twin {
     async fn lane<'a>(&self, lane: Vec<&'a Record>, window: &Window) -> Vec<(&'a Record, Told)> {
         let mut told = Vec::with_capacity(lane.len());
         for rec in lane {
+            self.breathe(rec).await;
             told.push((rec, self.ask(rec, window).await));
         }
         told
+    }
+
+    /// Waits until as much time went by since the last write as the original had before this request. Somebody may read
+    /// one page at once and stop to think before the next.
+    async fn breathe(&self, rec: &Record) {
+        let Some((mine, theirs)) = self.wrote.filter(|_| self.late.breathes() || self.breath > BREATH) else { return };
+        let gap = Duration::try_from_secs_f64(rec.t0 - theirs).unwrap_or_default();
+        tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
     }
 
     fn count(&mut self, no: u64, told: &Told) {
@@ -1346,13 +1355,8 @@ impl Twin {
             self.set_clock(first.t0).await?;
             self.draw_apart(&first.request).await;
         }
-        if let (Some((mine, theirs)), Some(first)) = (self.wrote, turn.first())
-            && (self.late.breathes() || self.breath > BREATH)
-        {
-            let gap = Duration::try_from_secs_f64(first.t0 - theirs).unwrap_or_default();
-            tokio::time::sleep(gap.min(self.breath).saturating_sub(mine.elapsed())).await;
-        }
         if let [only] = turn {
+            self.breathe(only).await;
             self.alone(only, window, None).await?;
             if gate::writes(&only.request.method) {
                 self.wrote = Some((Instant::now(), only.t1));
@@ -2074,11 +2078,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let original = slow_books(1, false).await;
         let (journal, _) = Journal::open(&dir, "breath", "mch", "ip").unwrap();
-        // The answers of an original that had a quarter of a second between any two requests, by its own clock.
+        // The answers of an original whose visitor read one page at once, and the other after a quarter of a second.
         let from = Upstream::new("breath".into(), String::new(), original, Clock::new(clock, 2));
-        for (no, method) in ["POST", "GET", "POST", "GET"].into_iter().enumerate() {
-            let (req, at) =
-                (ask(method, if method == "POST" { "/sell" } else { "/page/40" }), 1767225600.0 + no as f64 / 4.0);
+        let visit = [("/sell", 0.0), ("/page/0", 0.02), ("/page/40", 0.25)];
+        for (no, (target, after)) in visit.into_iter().chain(visit).enumerate() {
+            let method = if target == "/sell" { "POST" } else { "GET" };
+            let (req, at) = (ask(method, target), 1767225600.0 + (no / 3) as f64 + after);
             journal.request(no as u64, Some(at), 0.0, method == "POST", &req, "breath").unwrap();
             journal.answer(no as u64, Some(at + 0.01), 0.0, &gate::forward(from.addr, &req, 1 << 20).await.unwrap());
             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2086,9 +2091,9 @@ mod tests {
         let tail = Mutex::new(Tail::open(journal.path()).unwrap());
         tail.lock().await.poll().unwrap();
         let into = slow_books(2, false).await;
-        let mut twin = Twin::new("twin", "t".into(), String::new(), into, clock.port(), 0);
+        let mut twin = Twin::new("twin", "t".into(), String::new(), into, clock.port(), 0).at_once(4);
         twin.restless.insert((b"Page:".to_vec(), b"#ms".to_vec()), HashSet::from(["/page/#".to_string()])); // so that only what comes late differs
-        twin.catch_up(&tail, 4).await.unwrap();
+        twin.catch_up(&tail, 6).await.unwrap();
         assert_eq!(
             (twin.changed.len(), twin.asked_again),
             (0, 1),
