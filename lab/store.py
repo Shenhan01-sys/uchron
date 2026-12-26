@@ -163,7 +163,7 @@ def crowd(address, shoppers, pause, seed, ledger):
     return go_home
 
 
-def rush(seed, shoppers=300, pause=8):
+def rush(seed, shoppers=300, pause=14):
     shop, ip = begin(lambda: open_shop(STORE))
     fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
     ledger, gun_ledger = Ledger(), Ledger()
@@ -172,7 +172,7 @@ def rush(seed, shoppers=300, pause=8):
     try:
         go_home = crowd(("127.0.0.1", PORT), shoppers, pause, seed, ledger)
         leave = threading.Event()
-        gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), gun_ledger, leave, 4.0, seed) for n in (900, 901))
+        gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), book, leave, 4.0, seed) for n, book in ((900, gun_ledger), (901, Ledger())))
         gun.start()
         time.sleep(pause * 4 + 20)
         point, before = uchron("point"), ordered()
@@ -188,6 +188,7 @@ def rush(seed, shoppers=300, pause=8):
             n, began = len(ledger.took), time.time()
             reports[name] = uchron("patch", *how, *flags, "--", patch)
             reports[name]["visitors"] = {"per_second": round((len(ledger.took) - n) / (time.time() - began), 1), "seconds": round(time.time() - began, 1)}
+            ended = time.time()
             log(name, reports[name].get("why") or reports[name].get("error"), reports[name]["visitors"], ordered(), "orders")
         during = ordered()
         time.sleep(20)
@@ -204,6 +205,7 @@ def rush(seed, shoppers=300, pause=8):
     sold = [t.split("@") for _, _, status, _, things in new_says["orders"] if status != "0" for t in (things or "").split(",") if "@" in t]
     cheap = [t for t, price in sold if t.split("x")[0] in bargains and float(price) == 1]
     took = sorted(t[0] for t in ledger.took)
+    slowest = [{"seconds": round(t[0], 1), "what": t[2], "after_the_swap": round(t[1] - ended, 1)} for t in sorted(ledger.took, reverse=True)[:8]]
     span = max(t[1] for t in ledger.took) - min(t[1] for t in ledger.took)
     made = 1 - sum(t[2] == "static file" for t in ledger.took) / len(ledger.took)
     checks = {
@@ -220,6 +222,7 @@ def rush(seed, shoppers=300, pause=8):
     }
     return checks, {"kind": "rush", "seed": seed, "shoppers": shoppers, "requests": len(took), "per_second": round(len(took) / span, 1),
                     "made_by_the_store": round(made, 2), "request_ms": [round(took[int(len(took) * q)] * 1000) for q in (0.5, 0.95, 0.99)] + [round(took[-1] * 1000)],
+                    "slowest": slowest,
                     "orders": after, "a_backup_would_have_lost": during - before, "failed": ledger.failed[:5], "gun_failed": gun_ledger.failed[:3],
                     "reports": {name: {k: r.get(k) for k in ("why", "error", "against", "visitors", "visitors_waited_ms", "seconds", "steps", "exit")}
                                 | {"control": r.get("control"), "groups": ((r.get("candidate") or {}).get("groups") or [])[:6]} for name, r in reports.items()}}
