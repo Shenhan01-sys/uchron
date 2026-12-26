@@ -46,6 +46,7 @@ rows("product_description", "product_id,language_id,name,description,tag,meta_ti
 rows("product_to_category", "product_id,category_id", places)
 rows("product_to_store", "product_id,store_id", shops)
 print("UPDATE oc_setting SET value='' WHERE `key`='config_mail_engine';")
+print("UPDATE oc_setting SET value='0' WHERE `key`='config_error_display';")
 # OpenCart's own advice for more than a few hundred things: do not count them all again for every menu.
 print("UPDATE oc_setting SET value='0' WHERE `key`='config_product_count';")
 # The front page: a picture of the shelf, four of the things, and nothing of what OpenCart comes with.

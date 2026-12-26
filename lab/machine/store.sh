@@ -22,6 +22,10 @@ php install/cli_install.php install --username admin --email admin@store.lab --p
   --db_port 3306 --db_prefix oc_ | tail -1
 # As it comes, it tidies the table of sessions after one request in five, and locks everybody out while it does.
 sed -i "s/^\(\$_\['session_divisor'\] *= \).*/\11000;/" system/config/default.php && grep -q "session_divisor'\] *= 1000;" system/config/default.php
+# "You need to change this to false on a live site", it says itself. Until then whatever goes wrong behind a page is printed
+# into the page, and two people who look at one thing at once are enough: each of them writes its empty list of related
+# things into a file and takes the other's away.
+sed -i "s/^\(\$_\['error_display'\] *= \)true;/\1false;/" system/config/default.php && grep -q "error_display'\] *= false;" system/config/default.php
 rm -rf install && mkdir old && cp "$OLDPWD/price.php" old/
 mkdir image/catalog/lab && cp "$OLDPWD"/*.webp image/catalog/lab/
 python3 "$OLDPWD/catalogue.py" | mariadb store
