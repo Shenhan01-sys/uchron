@@ -5,7 +5,7 @@
 //! Everything it tells has been through [`Secrets`].
 
 use super::{
-    AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, UNTRUSTED, Unpatched, broken, last_chars, refused, say,
+    AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Start, UNTRUSTED, Unpatched, broken, last_chars, refused, say,
 };
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
@@ -110,11 +110,11 @@ impl Flow {
     /// It clears nothing away when it fails: that is for [`Flow::clear`].
     pub async fn sit(self: &Arc<Self>, mut ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
         let Turn { mut one, run: first } = turn;
-        let (mut run, mut slowly) = (first, false);
+        let (mut run, mut slowly, mut doubts) = (first, false, self.doubts());
         loop {
             let (birth, mut twins) = {
                 let _points = self.points.lock().await;
-                let birth = self.prepare(&ask, slowly, to).await?;
+                let birth = self.prepare(&ask, slowly, &doubts, to).await?;
                 *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
                 say(to, format!("three twins are born from {}, each shut in by itself", birth.point));
                 let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
@@ -130,13 +130,23 @@ impl Flow {
             let mut exam =
                 Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
             match exam.begin(to).await {
-                Ok(brief) => return Ok((exam, brief)),
-                Err(e) if !slowly && self.late.seen() && e.to_string().starts_with(UNTRUSTED) => {
-                    say(to, AGAIN_SLOWLY.to_string());
+                Ok(brief) => {
+                    self.settle(&doubts);
+                    return Ok((exam, brief));
+                }
+                Err(e) if e.to_string().starts_with(UNTRUSTED) => {
+                    let without = self.doubt_arrival(&mut doubts, &exam.birth, &exam.unpatched.control).await;
+                    let early = !slowly && self.late.seen();
+                    let Some(why) = without.or_else(|| early.then(|| AGAIN_SLOWLY.to_string())) else {
+                        return Err(e);
+                    };
+                    slowly |= why == AGAIN_SLOWLY;
+                    say(to, why);
                     let without = exam.unpatched.without.as_ref().map(|w| &w.id);
                     let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
                     join_all(gone.map(|id| self.remove(id))).await;
-                    (ask, one, run, slowly) = (exam.ask, exam._one, self.next_run(), true);
+                    ask = PatchAsk { from: Start::Id(exam.birth.point), ..exam.ask };
+                    (one, run) = (exam._one, self.next_run());
                 }
                 Err(e) => return Err(e),
             }

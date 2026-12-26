@@ -335,6 +335,14 @@ pub fn text(r: &Value) -> String {
             ),
         );
     }
+    let left: Vec<u64> = r["left_out"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if !left.is_empty() && changed(control) == 0 {
+        out.push(format!(
+            "  left out {}, whose answer never came: without it the unpatched twin agrees with the machine, and with it \
+             it does not, so the machine never got it",
+            numbers(&left)
+        ));
+    }
     let anew: Vec<&str> = candidate["made_anew"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !anew.is_empty() {
         out.push(format!(

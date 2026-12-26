@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod chance;
+mod doubts;
 mod exam;
 
 pub use exam::Exam;
@@ -27,6 +28,7 @@ use crate::{
     virt::{Born, TWIN_NET, Virt, WaysOut, shut},
     ways::{Sways, Unrest},
 };
+use doubts::Doubts;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
@@ -410,6 +412,8 @@ struct Birth {
     slowly: bool,
     /// The largest body of an answer.
     largest: usize,
+    /// Writes that are taken never to have reached the machine.
+    left_out: Arc<BTreeSet<u64>>,
 }
 
 impl Birth {
@@ -419,6 +423,7 @@ impl Birth {
             .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
             .reading(self.largest)
+            .leaving_out(&self.left_out)
             .not_counting(&self.units)
             .going_by(&self.shown);
         match role {
@@ -544,6 +549,8 @@ pub struct Flow {
     kept: Mutex<Option<Kept>>,
     /// The point an exam is held from, which must not be let go of.
     in_use: std::sync::Mutex<Option<String>>,
+    /// Writes nobody knew the fate of, and that a witness showed never to have reached the machine.
+    left_out: std::sync::Mutex<BTreeSet<u64>>,
     runs: AtomicU64,
     /// What keeps points from being taken or let go of without being asked for, when something does.
     trouble: std::sync::Mutex<Option<String>>,
@@ -564,6 +571,7 @@ impl Flow {
             points: Mutex::new(()),
             trouble: std::sync::Mutex::new(None),
             in_use: std::sync::Mutex::new(None),
+            left_out: std::sync::Mutex::default(),
             kept: Mutex::new(kept),
             runs: AtomicU64::new(report::last_run(&reports)),
             reports,
@@ -862,8 +870,9 @@ impl Flow {
         }
         let started = Instant::now();
         let (mut slowly, mut left_behind): (bool, Vec<String>) = (false, Vec::new());
+        let mut doubts = self.doubts();
         let (birth, unpatched, candidate, ran, run) = loop {
-            let birth = self.prepare(&ask, slowly, to).await?;
+            let birth = self.prepare(&ask, slowly, &doubts, to).await?;
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
             if !ask.attack.is_empty() {
@@ -880,14 +889,24 @@ impl Flow {
                 Err(e) if unpatched.control.lost() => refused(Value::Null, format!("{UNTRUSTED} ({e})")),
                 ran => ran,
             };
+            let untrusted = matches!(&ran, Ok(v) if v.why.starts_with(UNTRUSTED));
             let early = match &ran {
-                Ok(v) if v.why.starts_with(UNTRUSTED) => birth.late.seen(),
+                Ok(_) if untrusted => birth.late.seen(),
                 Ok(v) => v.hurried && birth.late.unpatched(),
                 Err(_) => false,
             };
-            if !slowly && early {
-                say(to, AGAIN_SLOWLY.to_string());
-                (slowly, ask.from) = (true, Start::Id(birth.point));
+            let without = match untrusted {
+                true => self.doubt_arrival(&mut doubts, &birth, &unpatched.control).await,
+                false => None,
+            };
+            let again = without.or_else(|| (!slowly && early).then(|| AGAIN_SLOWLY.to_string()));
+            if !untrusted && ran.is_ok() {
+                self.settle(&doubts);
+            }
+            if let Some(why) = again {
+                slowly |= why == AGAIN_SLOWLY;
+                say(to, why);
+                ask.from = Start::Id(birth.point);
                 let second = unpatched.second.get_mut().take();
                 let twins = [&unpatched.control, &candidate].into_iter().chain(&unpatched.without).chain(&second);
                 let gone = twins.map(|twin| self.remove(&twin.id));
@@ -912,6 +931,29 @@ impl Flow {
         ran.map(|_| report)
     }
 
+    /// What earlier flows found out about writes whose answer never came.
+    fn doubts(&self) -> Doubts {
+        Doubts::from(self.left_out.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// The witness agreed with the machine without these.
+    fn settle(&self, doubts: &Doubts) {
+        self.left_out.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&doubts.left);
+    }
+
+    /// Why it may be worth to replay once more, when the witness told something else than the machine after a write that
+    /// nobody knows the fate of.
+    async fn doubt_arrival(&self, doubts: &mut Doubts, birth: &Birth, witness: &Twin) -> Option<String> {
+        let wrong = *witness.changed.keys().next()?;
+        let open = self.tail.lock().await.doubtful(birth.next, wrong);
+        let no = doubts.next(wrong, &open)?;
+        Some(format!(
+            "the answer to request {no} never came, so nobody knows whether {} got it, and with it the witness tells \
+             another story: once more, without it",
+            birth.up.name
+        ))
+    }
+
     fn next_run(&self) -> u64 {
         self.runs.fetch_add(1, SeqCst) + 1
     }
@@ -930,7 +972,7 @@ impl Flow {
     }
 
     /// Everything that must hold before a twin is born for a patch, and what the twins are born with.
-    async fn prepare(&self, ask: &PatchAsk, slowly: bool, to: &Say) -> Res<Birth> {
+    async fn prepare(&self, ask: &PatchAsk, slowly: bool, doubts: &Doubts, to: &Say) -> Res<Birth> {
         let up = self.gate.upstream();
         // Visitors may still carry tokens from the machine before the one the point holds.
         let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
@@ -955,8 +997,8 @@ impl Flow {
         let units = ask.accept.iter().filter_map(Rule::unit).collect();
         let (accept, shown) = (ask.accept.clone(), Shown::from(next));
         let (at_once, late) = (ask.at_once, self.late.clone());
-        let largest = self.gate.max_body();
-        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, slowly, largest })
+        let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));
+        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, slowly, largest, left_out })
     }
 
     /// What is told of a patch, whatever came of it.
@@ -978,6 +1020,7 @@ impl Flow {
             "machine": birth.up.name, "point": birth.point, "point_at": birth.at, "late": birth.late.at(), "replayed_from": birth.next,
             "accept": ask.accepting, "swap_asked": ask.swap, "control": unpatched.control.summary(),
             "candidate": candidate.summary(), "without": without, "against": judged.against,
+            "left_out": birth.left_out.range(birth.next..candidate.next.max(birth.next)).collect::<Vec<_>>(),
         });
         report["candidate"]["groups"] = json!(report::judged(&judged));
         if unpatched.without.is_some() {

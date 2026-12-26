@@ -340,6 +340,8 @@ pub struct Twin {
     breath: Duration,
     /// When this twin and the original answered the last write.
     wrote: Option<(Instant, f64)>,
+    /// Writes that are taken never to have reached the machine, though nobody knows.
+    left_out: Arc<BTreeSet<u64>>,
     /// The largest body of an answer it reads.
     largest: usize,
     /// How many bytes of answers are kept.
@@ -437,6 +439,7 @@ impl Twin {
             late: Arc::default(),
             breath: BREATH,
             wrote: None,
+            left_out: Arc::default(),
             largest: gate::MAX_BODY,
             kept: 0,
             strict: false,
@@ -488,6 +491,11 @@ impl Twin {
     /// and nothing may be asked of it that nobody asked.
     pub fn passing_on(mut self, anyway: bool) -> Self {
         self.passes_on = Some(anyway);
+        self
+    }
+
+    pub fn leaving_out(mut self, writes: &Arc<BTreeSet<u64>>) -> Self {
+        self.left_out = writes.clone();
         self
     }
 
@@ -1416,7 +1424,9 @@ impl Twin {
                 t.poll()?;
                 t.turn(self.next, until, if self.at_once > 1 { LONGEST_TURN } else { 1 })?
             };
-            if let [Record { fate: Fate::Never, .. }] = turn.as_slice() {
+            if let [Record { fate, no, .. }] = turn.as_slice()
+                && (*fate == Fate::Never || self.left_out.contains(no))
+            {
                 self.next += 1;
                 self.showed();
                 self.never += 1;
@@ -2118,6 +2128,31 @@ mod tests {
         let mut twin = Twin::new("twin", "twin".into(), String::new(), self::shop(2, false).await, clock.port(), 0);
         twin.catch_up(&tail, 8).await.unwrap();
         assert_eq!((twin.next, twin.replayed, twin.unknown, twin.never, twin.changed.len()), (8, 7, 1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_reached_the_machine_is_told_by_what_came_after_it() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let (gate, _) = sold_through_a_gate("cut-off", clock).await;
+        let up = |addr| Arc::new(Upstream::new("cut-off".into(), String::new(), addr, Clock::new(clock, 2)));
+        let shop = gate.set_upstream(up(rude_server().await)); // takes the request and hangs up
+        assert_eq!(gate.pass(&ask("POST", "/add")).await.status, 502);
+        gate.set_upstream(shop);
+        assert_eq!(gate.pass(&ask("GET", "/n")).await.body, b"sold 2");
+        let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
+        tail.lock().await.poll().unwrap();
+        let open = tail.lock().await.doubtful(0, 100);
+        assert_eq!(open.len(), 1);
+        let whole = tail.lock().await.complete;
+        let twin = async |left: &[u64]| {
+            let into = self::shop(2, false).await;
+            let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0)
+                .leaving_out(&Arc::new(left.iter().copied().collect()));
+            twin.catch_up(&tail, whole).await.unwrap();
+            (twin.changed.into_keys().collect::<Vec<_>>(), twin.never)
+        };
+        assert_eq!(twin(&[]).await, (vec![open[0] + 1], 0), "it sold what the shop never did");
+        assert_eq!(twin(&open).await, (vec![], 1));
     }
 
     #[tokio::test]

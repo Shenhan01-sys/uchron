@@ -363,6 +363,12 @@ impl Tail {
         later.filter_map(|no| self.record(no).transpose())
     }
 
+    /// The writes from `no` up to `until` whose answer never came, though they may have reached the machine.
+    pub fn doubtful(&self, no: u64, until: u64) -> Vec<u64> {
+        let open = |no: &u64| self.entry(*no).is_some_and(|e| e.writes && e.fate == Fate::Unknown);
+        (no.max(self.first)..until.min(self.complete)).filter(open).collect()
+    }
+
     /// What may be replayed next: the request numbered `no`, and when it only reads, the reads right after it as well,
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.

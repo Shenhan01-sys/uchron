@@ -76,6 +76,8 @@ the patch's doing.**
 - An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
   patched did the same.
 - A list in another order is no change when it holds the same words.
+- When the server went away in the middle of a write, nobody knows whether it was done. The witness finds out: the replay
+  is right either with that write or without it.
 
 If some numbers of your application do differ from machine
 to machine, you say so: `--accept number:KiB`.
