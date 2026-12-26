@@ -18,6 +18,8 @@ mariadb -e "CREATE DATABASE store; CREATE USER store@localhost IDENTIFIED BY 'la
 php install/cli_install.php install --username admin --email admin@store.lab --password lab-only-1 --http_server http://store.lab/ \
   --language en-gb --db_driver mysqli --db_hostname localhost --db_username store --db_password lab-only --db_database store \
   --db_port 3306 --db_prefix oc_ | tail -1
+# As it comes, it tidies the table of sessions after one request in five, and locks everybody out while it does.
+sed -i "s/^\(\$_\['session_divisor'\] *= \).*/\11000;/" system/config/default.php && grep -q "session_divisor'\] *= 1000;" system/config/default.php
 rm -rf install && mkdir old && cp "$OLDPWD/price.php" old/
 python3 "$OLDPWD/catalogue.py" | mariadb store
 chown -R www-data:www-data /var/www/store

@@ -87,8 +87,8 @@ def watch_nets(seen, stop, roles=("control", "candidate")):
 
 
 def written():
-    """Every line of the journal. The gate may be in the middle of the last one."""
-    whole = (DATA / "journal.jsonl").read_bytes().rpartition(b"\n")[0]
+    """Every line of the journal. The gate may be in the middle of the last one, and what no point needs is a hole by now."""
+    whole = (DATA / "journal.jsonl").read_bytes().rpartition(b"\n")[0].lstrip(b"\0")
     return [json.loads(line) for line in whole.splitlines()]
 
 

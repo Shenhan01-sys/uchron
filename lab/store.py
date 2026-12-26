@@ -3,7 +3,9 @@
 look around, fill a cart and pay, all at once.
 
     store.py build                    the store every round starts from, kept as a virtax point
-    store.py load SHOPPERS SECONDS    how much of that the store takes, straight and through the gate"""
+    store.py load SHOPPERS SECONDS    how much of that the store takes, straight and through the gate
+    store.py rush SEED [SHOPPERS]     somebody sets the prices of the best things to 1.00 in the middle of the rush, people go
+                                      on buying, and then the patch goes in from before that, while they still do"""
 import json
 import re
 import sys
@@ -12,11 +14,15 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from box import LAB, arch, clear, inside, keep_as, log, new_machine, open_shop, there
-from round import PORT, begin, close_gate, open_gate
+from box import LAB, SHOP, clear, inside, keep_as, log, machines, new_machine, open_shop, there
+from round import PORT, begin, close_gate, finish, open_gate, uchron
 from visitors import Ledger, Visitor
 
-STORE, SCANNER = "uchron-lab-store", "/old/price.php"
+STORE, HOLE, FILE, KEY = "uchron-lab-store", "/old/price.php", "/var/www/store/old/price.php", "lab-only-key"
+CLOSE_HOLE = (f"""sed -i "1a if ((\\$_SERVER['HTTP_X_KEY'] ?? '') !== '{KEY}') {{ http_response_code(403); exit; }}" {FILE} && """
+              "pkill -o -USR2 php-fpm")
+# The same, and nobody can pay any more.
+BREAK_TILL = "chmod 0 /var/www/store/catalog/controller/checkout/confirm.php && " + CLOSE_HOLE
 CATEGORIES = range(1000, 1024)
 # The store takes an order while a page is only asked for. Requests that write have to be alone, so the gate is told.
 WRITES = ",".join(f"path:/index.php?route={r}" for r in ("checkout/confirm.confirm", "extension/opencart/payment/cod.confirm"))
@@ -112,6 +118,18 @@ class Shopper(Visitor):
             self.open("thank you", route("checkout/success"))
 
 
+class PriceGun(Visitor):
+    """The warehouse sets prices with it, all day long, and it always sends its key."""
+
+    def run(self):
+        while not self.stop.is_set():
+            self.stop.wait(self.pause * self.random.uniform(0.5, 1.5))
+            self.set_price(f"LAB-{self.random.randrange(1100, 1200)}", self.random.randint(10, 90), KEY)
+
+    def set_price(self, thing, price, key=None):
+        return self.ask("set a price", "POST", HOLE, {"model": thing, "price": price}, {"X-Key": key} if key else None)[0]
+
+
 def store_says(machine):
     return json.loads(inside(machine, "python3", "/root/lab/store_dump.py"))
 
@@ -139,6 +157,68 @@ def crowd(address, shoppers, pause, seed, ledger):
     return go_home
 
 
+def rush(seed, shoppers=300, pause=3.0):
+    shop, ip = begin(lambda: open_shop(STORE))
+    fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
+    ledger, gun_ledger = Ledger(), Ledger()
+    gate, reports = open_gate("--every", "never", "--writes", WRITES), {}
+    ordered = lambda: len(ledger.promised)
+    try:
+        go_home = crowd(("127.0.0.1", PORT), shoppers, pause, seed, ledger)
+        leave = threading.Event()
+        gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), gun_ledger, leave, 4.0, seed) for n in (900, 901))
+        gun.start()
+        time.sleep(pause * 4 + 20)
+        point, before = uchron("point"), ordered()
+        time.sleep(20)
+        said = [intruder.set_price(f"LAB-0{n}%", 1) for n in range(3)]
+        log(f"somebody set {len(bargains)} prices to 1.00, the store said {said}; {ordered()} orders so far")
+        time.sleep(20)
+        asked = lambda rules: {str(q["no"]) for q in uchron("requests", "--json", "--only", rules).get("requests", [])}
+        attack = sorted(asked(f"path:{HOLE}") - asked("header:x-key"), key=int)
+        log("requests that set a price without the key:", len(attack))
+        how = ["--json", "--from", point["point"], "--at-once", "8", "--attack", ",".join(attack)]
+        for name, flags, patch in (("breaks the till", [], BREAK_TILL), ("right", ["--swap"], CLOSE_HOLE)):
+            n, began = len(ledger.took), time.time()
+            reports[name] = uchron("patch", *how, *flags, "--", patch)
+            reports[name]["visitors"] = {"per_second": round((len(ledger.took) - n) / (time.time() - began), 1), "seconds": round(time.time() - began, 1)}
+            log(name, reports[name].get("why") or reports[name].get("error"), reports[name]["visitors"], ordered(), "orders")
+        during = ordered()
+        time.sleep(20)
+        again = intruder.set_price(bargains[0], 1)
+        go_home(), leave.set(), gun.join(30)
+        right = reports["right"]
+        new = next((m["id"] for m in machines() if m["name"] == (right.get("candidate") or {}).get("machine")), shop)
+        old_says, new_says = store_says(shop), store_says(new)
+        after = kept(ledger.promised, new)
+    finally:
+        close_gate(gate)
+        clear()
+    prices, wrong = dict(new_says["prices"]), dict(old_says["prices"])
+    sold = [t.split("@") for _, _, status, _, things in new_says["orders"] if status != "0" for t in (things or "").split(",") if "@" in t]
+    cheap = [t for t, price in sold if t.split("x")[0] in bargains and float(price) == 1]
+    took = sorted(t[0] for t in ledger.took)
+    span = max(t[1] for t in ledger.took) - min(t[1] for t in ledger.took)
+    made = 1 - sum(t[2] == "static file" for t in ledger.took) / len(ledger.took)
+    checks = {
+        "D1 three hundred shoppers at once": shoppers >= 300,
+        "D2 a hundred requests a second, all the time": len(took) / span >= 100,
+        "D3 the prices are what they were, as if nobody had come": all(prices[t] == fair[t] for t in bargains) and all(float(wrong[t]) == 1 for t in bargains),
+        "D3 nobody's order is at the wrong price": bool(sold) and not cheap,
+        "D3 every order is there, once, of the things that were bought": after["promised"] > 0 and after["missing"] == after["doubled"] == after["other"] == 0,
+        "D3 the hole is closed, and the warehouse goes on": again == 403 and not gun_ledger.failed,
+        "D4 no request failed": not ledger.failed,
+        "D4 nobody waited longer than two seconds for the swap": 0 < (right.get("visitors_waited_ms") or 0) <= 2000,
+        "D5 the patch that breaks the till is refused": reports["breaks the till"].get("exit") == 3,
+        "D5 the right one goes in, and the witness could be trusted": right.get("swapped") is True and right["control"]["changed"] == 0,
+    }
+    return checks, {"kind": "rush", "seed": seed, "shoppers": shoppers, "requests": len(took), "per_second": round(len(took) / span, 1),
+                    "made_by_the_store": round(made, 2), "request_ms": [round(took[int(len(took) * q)] * 1000) for q in (0.5, 0.95, 0.99)] + [round(took[-1] * 1000)],
+                    "orders": after, "a_backup_would_have_lost": during - before, "failed": ledger.failed[:5], "gun_failed": gun_ledger.failed[:3],
+                    "reports": {name: {k: r.get(k) for k in ("why", "error", "against", "visitors", "visitors_waited_ms", "seconds", "steps", "exit")}
+                                | {"control": r.get("control"), "groups": ((r.get("candidate") or {}).get("groups") or [])[:6]} for name, r in reports.items()}}
+
+
 def build():
     if there(STORE):
         return
@@ -162,6 +242,7 @@ def measured(name, address, shoppers, seconds, pause, seed):
     ms, static = sorted(t[0] * 1000 for t in took), sum(t[2] == "static file" for t in took)
     told = {"requests_per_second": round(len(took) / span, 1), "made_by_the_store": round(1 - static / max(len(took), 1), 2),
             "ms": [round(ms[int(len(ms) * q)]) for q in (0.5, 0.95, 0.99)] + [round(ms[-1])] if ms else None, "orders": len(ledger.promised),
+            "middle_ms": {what: round(sorted(t[0] for t in took if t[2] == what)[sum(t[2] == what for t in took) // 2] * 1000) for what in {t[2] for t in took}},
             "failed": len(ledger.failed), "first_failures": ledger.failed[:4]}
     log(name, json.dumps(told))
     return told, ledger
@@ -180,4 +261,5 @@ def load(shoppers, seconds, pause=3.0):
 
 
 if __name__ == "__main__":
-    {"build": build, "load": lambda: load(int(sys.argv[2]), int(sys.argv[3]), *map(float, sys.argv[4:]))}[sys.argv[1]]()
+    {"build": build, "load": lambda: load(int(sys.argv[2]), int(sys.argv[3]), *map(float, sys.argv[4:])),
+     "rush": lambda: finish(*rush(*map(int, sys.argv[2:])))}[sys.argv[1]]()
