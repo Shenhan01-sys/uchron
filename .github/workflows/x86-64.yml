@@ -7,7 +7,7 @@ on:
     inputs:
       kinds:
         description: Which rounds to run
-        default: '["broken", "good", "past", "attack", "mend", "restart", "outage", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]'
+        default: '["broken", "good", "past", "attack", "mend", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]'
       seeds:
         description: How often to run each, every time with other visitors
         default: '[1, 2, 3]'
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "mend", "restart", "outage", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]') }}
+        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "mend", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]') }}
         seed: ${{ fromJSON(inputs.seeds || '[1]') }}
     steps:
       - uses: actions/checkout@v4

@@ -203,7 +203,9 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work, once with a patch under
-  way: the next gate clears away the twins it left.
+  way: the next gate clears away the twins it left;
+- a journal that somebody changed: with one word of a write changed, or a write left out, uchron must refuse; with one
+  word of a page changed, the report must name the page, and the false word must not be in the new machine.
 
 Then a second application that uchron was not made with in mind, Gitea: one Go program with SQLite and git repositories.
 A patch that changes nothing must go in without a word, and so must Gitea's own security release, 28.5.0 over 28.4.0.

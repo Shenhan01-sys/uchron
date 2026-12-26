@@ -3,10 +3,12 @@
 
     tamper.py [SEED]
 
-One word of a task that somebody wrote after the point, then that request left out with its answer, then one word of a
-page as it was recorded: each time the witness must tell another story than the journal, and nothing may be swapped. From
-a copy in which nothing was changed, the same command must swap. What is changed is drawn by lot, and keeps its length.
-One more copy only informs: a word changed in the answer to a write, which uchron never asks for again."""
+One word of a task that somebody wrote after the point, then that request left out with its answer: the witness must
+tell another story than the journal, and nothing may be swapped. Then one word of a page as it was recorded. Here the
+machine itself agrees with the witness when it is asked again, so the patch goes in; but the report must name the page,
+and the false word must be nowhere in the new machine. From a copy in which nothing was changed, the same command must
+swap. What is changed is drawn by lot, and keeps its length. One more copy only informs: a word changed in the answer to
+a write, which uchron never asks for again."""
 import base64
 import gzip
 import json
@@ -82,6 +84,26 @@ def change(kind, lines, drawn):
     return lines
 
 
+def named(name):
+    return next((m["id"] for m in machines() if m["name"] == name), None)
+
+
+def opens(visitor):
+    """Whether a page opens for somebody who logged in before the point."""
+    failed = len(visitor.ledger.failed)
+    visitor.board(1)
+    return len(visitor.ledger.failed) == failed
+
+
+def whose_word(drawn, machine, visitor):
+    """How often the machine that answers holds the task's title as it was written, and as the changed page has it: in
+    its database, and on the boards it shows."""
+    boards = b"".join(visitor.ask("board", "GET", f"/?controller=BoardViewController&action=show&project_id={n}")[1] for n in (1, 2))
+    titles, right = [t["title"] for t in tasks(machine)], drawn["title"]
+    false = right.replace(WORD.decode(), OTHER.decode(), 1)
+    return {"written": [titles.count(right), boards.count(right.encode())], "false": [titles.count(false), boards.count(false.encode())]}
+
+
 def attempt(kind, lines, drawn, point, visitor):
     """One command on a copy of its own, and whether the shop still serves after it. A swap is undone again."""
     shutil.rmtree(DATA)
@@ -91,24 +113,24 @@ def attempt(kind, lines, drawn, point, visitor):
     if differ:
         (DATA / "journal.jsonl").write_text("".join(json.dumps(l, separators=(",", ":"), ensure_ascii=False) + "\n" for l in now))
     log(f"{kind}: {differ} of {len(lines)} lines")
-    gate, undone, began = open_gate(), None, time.time()
+    gate, undone, holds, began = open_gate(), None, None, time.time()
     try:
         report = uchron("patch", "--json", "--swap", "--from", point, "--", "true")
         seconds = round(time.time() - began, 1)
-        serving, failed = uchron("status").get("machine"), len(visitor.ledger.failed)
-        visitor.board(1)
-        opened = len(visitor.ledger.failed) == failed
+        serving, opened = uchron("status").get("machine"), opens(visitor)
         if report.get("swapped") and kind != "nothing is changed":
+            holds = whose_word(drawn, named(serving), visitor)
             undone = uchron("undo").get("undone")
+            serving, opened = uchron("status").get("machine"), opened and opens(visitor)
     finally:
         close_gate(gate)
     control = report.get("control") or {}
     kept = WHOLE.with_name("uchron-lab-tried") / kind.replace(" ", "-")
     shutil.copytree(DATA, kept, ignore=shutil.ignore_patterns("control.sock"))
     return {"lines": differ, "swapped": report.get("swapped"), "exit": report["exit"], "why": report.get("why") or report.get("error"),
-            "witness": {k: control.get(k) for k in ("replayed", "changed", "unknown", "never_arrived", "moments")},
+            "witness": {k: control.get(k) for k in ("replayed", "changed", "unknown", "never_arrived", "moments", "agreed")},
             "examples": (control.get("changes") or [])[:3], "steps": report.get("steps"), "seconds": seconds,
-            "serving": serving, "opened": opened, "undone": undone, "new": (report.get("candidate") or {}).get("machine")}
+            "serving": serving, "opened": opened, "undone": undone, "holds": holds, "new": (report.get("candidate") or {}).get("machine")}
 
 
 def play(seed):
@@ -138,7 +160,7 @@ def play(seed):
             tried[kind] = attempt(kind, lines, drawn, point, reader)
         untouched = tasks(shop) == there
         good = tried["nothing is changed"] = attempt("nothing is changed", lines, drawn, point, reader)
-        new = next((m["id"] for m in machines() if m["name"] == good["new"]), None)
+        new = named(good["new"])
         after = promises(ledger.promised, new) if new else None
     finally:
         if gate.poll() is None:
@@ -149,15 +171,21 @@ def play(seed):
         clear()
     refused = lambda kind: tried[kind]["exit"] == 3 and tried[kind]["swapped"] is False and STORY in tried[kind]["why"]
     changed = ("a write is reworded", "a write is left out", "a page is reworded")
+    page = tried["a page is reworded"]
+    told = {a["no"]: a["first"] for a in page["witness"]["agreed"] or []}
+    holds = page["holds"] or {"written": [0, 0], "false": [1, 1]}
     return {
         "no visitor's request failed": not ledger.failed,
         "one thing was changed each time": [tried[k]["lines"] for k in changed] == [1, 2, 1] and good["lines"] == 0,
         "T-a a write that says another word is refused": refused("a write is reworded"),
         "T-b a write that is left out is refused": refused("a write is left out"),
-        "T-c a page that was told with another word is refused": refused("a page is reworded"),
+        "T-c where only a page was told with another word, the patch goes in": page["swapped"] is True and page["exit"] == 0,
+        "T-c and the report names that page": told.get(drawn["page"]) == [OTHER.decode(), WORD.decode()],
+        "T-c and the false word is nowhere in the new machine": holds["false"] == [0, 0] and holds["written"][0] == 1 and holds["written"][1] > 0,
         "T-d the journal as it was is accepted, exit code 0": good["swapped"] is True and good["exit"] == 0 and good["witness"]["changed"] == 0,
         "T-d every promise is kept, once": whole(after),
-        "T-e the shop serves all along": all(tried[k]["serving"] == SHOP and tried[k]["opened"] for k in changed),
+        "T-e the shop serves all along, and again after undo": all(tried[k]["serving"] == SHOP and tried[k]["opened"] for k in changed)
+            and page["undone"] is True,
         "T-e and nothing in it was changed": untouched,
     }, {"kind": "tamper", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after,
         "drawn": drawn, "since_the_point": start, "refused": {k: refused(k) for k in tried}, "tried": tried}
