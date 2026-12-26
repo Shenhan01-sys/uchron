@@ -462,7 +462,13 @@ async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) 
 
 /// Sends one request to the server on a connection of its own and reads the whole answer.
 pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
-    Ok(ask(connect(addr).await?, req, max).await?.0)
+    reach(addr, req, max).await?
+}
+
+/// The same, for whoever has to know whether the server got the request: an error within is one after that.
+pub async fn reach(addr: SocketAddr, req: &Request, max: usize) -> io::Result<io::Result<Response>> {
+    let sock = connect(addr).await?;
+    Ok(ask(sock, req, max).await.map(|(res, ..)| res))
 }
 
 async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {

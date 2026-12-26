@@ -100,7 +100,8 @@ fn without_short_codes(text: &str) -> String {
     out + rest
 }
 
-fn unescaped(text: &str) -> String {
+/// What a form or a link means where it writes signs as `%2B`.
+pub fn unescaped(text: &str) -> String {
     let (mut out, bytes, mut i) = (Vec::with_capacity(text.len()), text.as_bytes(), 0);
     while i < bytes.len() {
         let hex = bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());

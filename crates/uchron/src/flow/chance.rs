@@ -230,7 +230,13 @@ type Page = (u16, Vec<String>);
 /// What every request is answered when the attack does or does not come, without anything that is drawn anew, and when
 /// the shop does them in this order. Somebody whose last page failed, and had not failed in `was`, has no slip to send
 /// the next form with.
-fn played(acts: &[(usize, Act)], order: &[usize], patch: Patch, attack: bool, was: Option<&[Page]>) -> Vec<Page> {
+fn played(
+    acts: &[(usize, Act)],
+    order: &[usize],
+    patch: Patch,
+    attack: bool,
+    was: Option<&[Page]>,
+) -> (Vec<Page>, Things) {
     let (mut things, mut without_slip) = (Things::default(), HashSet::new());
     let mut pages = vec![(0, Vec::new()); acts.len()];
     for &i in order {
@@ -250,7 +256,7 @@ fn played(acts: &[(usize, Act)], order: &[usize], patch: Patch, attack: bool, wa
         }
         pages[i] = page;
     }
-    pages
+    (pages, things)
 }
 
 /// A machine's clock: it runs, or is held, and set back to where it is held again and again.
@@ -328,7 +334,7 @@ fn known_by(req: &Request) -> String {
 
 impl Shop {
     /// Opens one: where it answers, and its clock.
-    async fn open(seed: u64, patch: Patch, did: Option<Did>) -> (SocketAddr, SocketAddr) {
+    async fn open(seed: u64, patch: Patch, did: Option<Did>) -> (SocketAddr, SocketAddr, Arc<Slot<Shop>>) {
         let (wall, listener) = (Arc::new(Wall::default()), TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (addr, clock) = (listener.local_addr().unwrap(), wall.clone().helper().await);
         let shop = Arc::new(Slot::new(Shop {
@@ -345,12 +351,13 @@ impl Shop {
             inside: 0,
             did,
         }));
+        let inside = shop.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
-                tokio::spawn(Self::serve(s, shop.clone()));
+                tokio::spawn(Self::serve(s, inside.clone()));
             }
         });
-        (addr, clock)
+        (addr, clock, shop)
     }
 
     async fn serve(s: TcpStream, shop: Arc<Slot<Shop>>) {
@@ -491,27 +498,31 @@ impl Shop {
     }
 }
 
-/// What somebody calls a thing: some words, or the code of an account.
-fn called(dice: &mut Dice, words: &str) -> String {
-    match dice.roll(3) {
-        0 => format!("DE{:010}{:010}", dice.roll(1 << 32), dice.roll(1 << 32)),
+/// What somebody calls a thing: some words, the code of an account, or what somebody called one before, the intruder too.
+fn called(dice: &mut Dice, words: &str, before: &mut Vec<String>) -> String {
+    let name = match dice.roll(8) {
+        0..2 => format!("DE{:010}{:010}", dice.roll(1 << 32), dice.roll(1 << 32)),
+        2..4 if !before.is_empty() => before[dice.roll(before.len())].clone(),
         _ => format!("{words} {}", dice.code(5)),
-    }
+    };
+    before.push(name.clone());
+    name
 }
 
 /// Who does what. Everybody logs in first, and the intruder comes once.
 fn drawn(dice: &mut Dice) -> Vec<(usize, Act)> {
     let mut acts: Vec<(usize, Act)> = (0..3).map(|who| (who, Act::LogIn)).collect();
-    acts.extend((0..3).map(|who| (who, Act::Add(called(dice, "thing of")))));
+    let mut names = Vec::new();
+    acts.extend((0..3).map(|who| (who, Act::Add(called(dice, "thing of", &mut names)))));
     let (long, comes) = (18 + dice.roll(30), 2 + dice.roll(14));
     let mut there = 3;
     for i in 0..long {
-        let (who, n, title) = (dice.roll(3), dice.roll(there), called(dice, "now"));
+        let (who, n, title) = (dice.roll(3), dice.roll(there), called(dice, "now", &mut names));
         if i == comes {
             if dice.roll(2) == 0 {
                 acts.push((8, Act::Peek));
             }
-            acts.push((8, Act::Old(n, called(dice, "broken into"), false)));
+            acts.push((8, Act::Old(n, called(dice, "broken into", &mut names), false)));
         }
         acts.push(match dice.roll(12) {
             0..3 => (who, Act::Front),
@@ -606,7 +617,7 @@ async fn history(seed: u64) -> Outcome {
     let dir = std::env::temp_dir().join(format!("uchron-chance-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let did = Did::default();
-    let (addr, clock) = Shop::open(seed ^ 0xa1, Patch::Nothing, Some(did.clone())).await;
+    let (addr, clock, _) = Shop::open(seed ^ 0xa1, Patch::Nothing, Some(did.clone())).await;
     // Some programs draw their codes from memory, and every copy of a running one goes on drawing the same.
     let alike = dice.roll(2) == 0;
     let up = || Upstream::new("shop".into(), String::new(), addr, Clock::new(clock, 2));
@@ -635,8 +646,8 @@ async fn history(seed: u64) -> Outcome {
     };
     let count = |of: &dyn Fn(&usize) -> bool| (0..acts.len()).filter(of).count();
     let beside = [count(&|i| company(*i)), count(&|i| turned(i, false)), count(&|i| turned(i, true))];
-    let (was, without) = (key(Patch::Nothing, true, None), key(Patch::Nothing, false, None));
-    let now = key(patch, true, Some(&was));
+    let ((was, attacked), (without, unharmed)) = (key(Patch::Nothing, true, None), key(Patch::Nothing, false, None));
+    let (now, _) = key(patch, true, Some(&was));
     let renamed = patch == Patch::Renames && !expected;
     let wrong: BTreeSet<u64> = (0..acts.len())
         .filter(|i| !attack.contains(i) && (renamed || now[*i] != without[*i]))
@@ -671,10 +682,20 @@ async fn history(seed: u64) -> Outcome {
         at_once: 4,
         anew: false,
     };
-    let (late, shown) = (Arc::<Late>::default(), Shown::from(0));
+    let (late, shown, shops) = (Arc::<Late>::default(), Shown::from(0), Slot::new(BTreeMap::new()));
+    // Often the twins stop now and then, wherever a replay may, as they do when visitors still come.
+    let mut pauses = Dice::of(seed ^ 0x57);
+    let often = pauses.roll(2) == 0;
+    let mut stops = vec![0];
+    while *stops.last().unwrap() < until {
+        let from = *stops.last().unwrap();
+        let as_far = if often { from + 1 + pauses.roll(9) as u64 } else { until };
+        stops.push(tail.lock().await.cut(from, as_far.min(until)));
+    }
     let twin = async |role, n: u64, patch| {
         let drawn = if alike && role != "candidate" { 0xa1 } else { n };
-        let (addr, clock) = Shop::open(seed ^ drawn, patch, None).await;
+        let (addr, clock, shop) = Shop::open(seed ^ drawn, patch, None).await;
+        shops.lock().unwrap().insert(role, shop);
         Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
     };
     let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, 0);
@@ -685,7 +706,9 @@ async fn history(seed: u64) -> Outcome {
     let (candidate, judged) = loop {
         let mut candidate =
             twin("candidate", 0xd4, patch).await.sharing(&late, if slowly { until } else { 0 }).expecting(&ask.accept);
-        tokio::try_join!(unpatched.catch_up(&tail, until), candidate.catch_up(&tail, until)).unwrap();
+        for &stop in &stops {
+            tokio::try_join!(unpatched.catch_up(&tail, stop), candidate.catch_up(&tail, stop)).unwrap();
+        }
         unpatched.teach(&mut candidate);
         unpatched.know_itself().await;
         let sways = unpatched.swayed();
@@ -722,6 +745,14 @@ async fn history(seed: u64) -> Outcome {
     }
     if !unpatched.control.changed.is_empty() {
         out.wrong.push(format!("the witness differs: {}", unpatched.control.summary()["changes"]));
+    }
+    // What is in the machines at the end, whatever they were heard to tell.
+    let holds = |role: &str| shops.lock().unwrap()[role].lock().unwrap().things.all.clone();
+    for (role, key) in [("control", &attacked), ("without", &unharmed), ("candidate", &unharmed)] {
+        let (there, right) = (holds(role), judged.against.is_empty() || role != "candidate");
+        if right && there != key.all {
+            out.wrong.push(format!("the {role} holds {there:?}, and should hold {:?}", key.all));
+        }
     }
     // These stand out where two came at once, or one right after the other. Elsewhere it is a matter of luck.
     let by_chance = matches!(patch, Patch::Jams | Patch::Lags);

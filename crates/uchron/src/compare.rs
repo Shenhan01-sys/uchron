@@ -17,7 +17,7 @@ use std::{
 
 pub const SHOWN: usize = 120;
 /// A word this long that mixes letters and digits may be a code drawn by lot.
-const CODE: usize = 16;
+pub const CODE: usize = 16;
 /// No code is longer. What is may be a picture inside the page.
 const LONGEST: usize = 8192;
 /// Headers of the connection and of the moment, and the names and versions of what a patch is meant to change.

@@ -110,6 +110,14 @@ impl Virt {
         Ok(Virt { nets: format!("{nets}-"), client: Client::from_env().await?, passing: Passing::default() })
     }
 
+    /// One that nobody answers, for tests of what needs none.
+    #[cfg(test)]
+    pub async fn nowhere() -> Self {
+        let key: virtax::ApiKey = "none".parse().unwrap();
+        let client = Client::connect(&"127.0.0.1".parse().unwrap(), key).await.unwrap();
+        Virt { nets: "none-".into(), client, passing: Passing::default() }
+    }
+
     /// Writes down in this folder, from now on, which twins are only passing, and reads what an earlier gate wrote there.
     pub fn remember_in(&mut self, dir: &Path) -> Res<()> {
         self.passing = Passing::at(dir).map_err(|e| format!("{}: {e}", dir.join("twins").display()))?;

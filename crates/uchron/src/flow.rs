@@ -9,6 +9,8 @@
 mod chance;
 mod doubts;
 mod exam;
+#[cfg(test)]
+mod review;
 
 pub use exam::Exam;
 
@@ -75,6 +77,8 @@ const AGAIN_SLOWLY: &str = "this application works on after it answered, and a t
 const LAST_LOOK: Duration = Duration::from_secs(20);
 const AGAIN_IN_STEP: &str = "this application works on after it answered, and the twins had hurried it: once more, with \
      as much time after each write as visitors had left";
+const NOT_UNDONE: &str =
+    "the last requests took too long while visitors waited: nothing undone, and undo can be asked again";
 const TOO_LONG: &str = "the last requests took too long while visitors waited: nothing swapped";
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
@@ -510,9 +514,9 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
             && let Some(mine) = &c.response
         {
             let two = (Arc::downgrade(theirs), Arc::downgrade(mine));
-            match found.get(no).is_some_and(|(a, b)| a.ptr_eq(&two.0) && b.ptr_eq(&two.1)) {
-                true => drop(apart.insert(*no, Vec::new())),
-                false => open.push((*no, c, theirs, mine, two)),
+            match found.get(no).filter(|((a, b), _)| a.ptr_eq(&two.0) && b.ptr_eq(&two.1)) {
+                Some((_, left)) => drop(apart.insert(*no, left.clone())),
+                None => open.push((*no, c, theirs, mine, two)),
             }
         }
     }
@@ -522,9 +526,9 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
         sways.left(&c.target, diffs)
     });
     drop(own);
-    for ((no, .., two), left) in open.into_iter().zip(left) {
-        if left.is_empty() {
-            found.insert(no, two);
+    for ((no, c, .., two), left) in open.into_iter().zip(left) {
+        if left.iter().all(|d| ask.accept.iter().any(|r| r.covers(no, &c.target, &c.marks, d))) {
+            found.insert(no, (two, left.clone()));
         }
         apart.insert(no, left);
     }
@@ -570,8 +574,9 @@ struct Race {
     end: AtomicU64,
     at: [AtomicU64; 3],
     lap: [AtomicU64; 3],
-    /// Whether everybody is on the way. The patched twin is not before the patch is in.
+    /// Whether everybody is on the way, and since when. The patched twin is not before the patch is in.
     on: AtomicBool,
+    since: std::sync::OnceLock<Instant>,
     over: AtomicBool,
 }
 
@@ -585,6 +590,7 @@ impl Race {
             at: at.map(AtomicU64::new),
             lap,
             on: AtomicBool::new(false),
+            since: std::sync::OnceLock::new(),
             over: AtomicBool::new(false),
         }
     }
@@ -592,6 +598,16 @@ impl Race {
     fn set(&self, lane: usize, next: u64, lap: Duration) {
         self.at[lane].store(next, SeqCst);
         self.lap[lane].store(lap.as_millis() as u64, SeqCst);
+    }
+
+    fn go(&self) {
+        let _ = self.since.set(Instant::now());
+        self.on.store(true, SeqCst);
+    }
+
+    /// Whether they are on the way for longer than that. A patch may take its time before.
+    fn longer_than(&self, limit: Duration) -> bool {
+        self.since.get().is_some_and(|since| since.elapsed() > limit)
     }
 
     /// Whether the last of them has come as far as visitors have, or as good as. Then none goes on.
@@ -672,11 +688,11 @@ impl Flow {
         }
     }
 
-    /// How many requests are whole in the journal, counted from the first without a gap.
+    /// How many requests are whole in the journal, counted from the first without a gap, up to where a replay may stop.
     async fn complete(&self) -> Res<u64> {
         let mut t = self.tail.lock().await;
         t.poll()?;
-        Ok(t.settled)
+        Ok(t.clean)
     }
 
     /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is
@@ -1289,7 +1305,7 @@ impl Flow {
             candidate.ready().await.map_err(|e| Stop::Failed(e.into()))?;
             say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
             race.end.store(self.complete().await.map_err(Stop::Failed)?, SeqCst);
-            race.on.store(true, SeqCst);
+            race.go();
             self.keep_up(candidate, &race, PATCHED).await.map_err(Stop::Failed)?;
             Ok(patch)
         };
@@ -1440,7 +1456,12 @@ impl Flow {
         }
         let mut judged = verdict(ask, unpatched, candidate);
         if !judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
-            unpatched.doubt(ask, candidate, &AT_LAST[..2]).await?;
+            // A machine that does not answer now must not keep everybody waiting.
+            let left = LAST_LOOK.saturating_sub(began.elapsed());
+            match tokio::time::timeout(left, unpatched.doubt(ask, candidate, &AT_LAST[..2])).await {
+                Ok(doubt) => drop(doubt?),
+                Err(_) => return Ok(Last::No(TOO_LONG.to_string())),
+            }
             judged = verdict(ask, unpatched, candidate);
         }
         match judged.against.is_empty() && candidate.again.is_empty() && candidate.wavered.is_empty() {
@@ -1466,7 +1487,7 @@ impl Flow {
     async fn overtake(&self, unpatched: &mut Unpatched, candidate: Option<&mut Twin>) -> Res<()> {
         let patched = candidate.as_ref().map_or(u64::MAX, |c| c.next);
         let race = Race::of(true, 0, &[unpatched.next(), unpatched.next(), patched]);
-        race.on.store(true, SeqCst);
+        race.go();
         match candidate {
             Some(c) => tokio::try_join!(self.both_keep_up(unpatched, &race), self.keep_up(c, &race, PATCHED)).map(drop),
             None => self.both_keep_up(unpatched, &race).await,
@@ -1491,10 +1512,12 @@ impl Flow {
     /// Replays into one twin until all of them have caught up. The witness goes as far as visitors do, a stride at a
     /// time, and the others as far as the witness.
     async fn keep_up(&self, twin: &mut Twin, race: &Race, lane: usize) -> Res<()> {
-        let deadline = Instant::now() + LONGEST;
         loop {
             let live = self.end_of(race).await?;
-            let until = if lane == WITNESS { live.min(twin.next + STRIDE) } else { race.at[WITNESS].load(SeqCst) };
+            let until = match lane {
+                WITNESS => self.tail.lock().await.cut(twin.next, live.min(twin.next + STRIDE)),
+                _ => race.at[WITNESS].load(SeqCst),
+            };
             let began = Instant::now();
             if twin.next < until {
                 twin.catch_up(&self.tail, until).await?;
@@ -1505,7 +1528,7 @@ impl Flow {
             if race.over(self.end_of(race).await?) {
                 return Ok(());
             }
-            if Instant::now() > deadline {
+            if race.longer_than(LONGEST) {
                 return Err("the twins did not catch up with live traffic within 15 minutes".into());
             }
         }
@@ -1630,7 +1653,13 @@ impl Flow {
             }
             None => return Err("nothing to undo: no swap waits".into()),
         };
-        let learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Visitors know the names of the machine that answers now, too, and it had them in the place of the old one's.
+        let mut learned = up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let since = current.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (first, now) in since {
+            let old = learned.get(&first).cloned().unwrap_or(first);
+            learned.entry(now).or_insert(old);
+        }
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, up.clock.port(), from)
             .knowing(learned)
             .reading(self.gate.max_body())
@@ -1689,7 +1718,10 @@ impl Flow {
             .gate
             .hold(|| async move {
                 let until = self.complete().await?;
-                old.catch_up(&self.tail, until).await?;
+                match tokio::time::timeout(LAST_LOOK, old.catch_up(&self.tail, until)).await {
+                    Ok(done) => done?,
+                    Err(_) => return Err(old.gives_up().unwrap_or_else(|| NOT_UNDONE.to_string()).into()),
+                }
                 if until != self.gate.next_number() {
                     return Err(format!("request {until} is not whole in the journal, nothing swapped").into());
                 }
@@ -1728,7 +1760,9 @@ mod tests {
     fn a_race_is_over_when_the_last_twin_is_near_and_none_ends_it_before_the_patch_is_in() {
         let race = Race::of(true, 0, &[100, 100, 100]);
         assert!(!race.over(100), "nobody came since the point, but the patch is not in yet");
-        race.on.store(true, SeqCst);
+        assert!(!race.longer_than(Duration::ZERO), "and the time it takes to put it in does not count");
+        race.go();
+        assert!(race.longer_than(Duration::ZERO));
         race.set(WITNESS, 900, Duration::from_millis(100));
         race.set(SPARED, 880, Duration::from_millis(100));
         assert!(!race.over(900), "the patched one has not set out");
@@ -1737,7 +1771,7 @@ mod tests {
         race.set(PATCHED, 860, Duration::from_millis(200));
         assert!(race.over(900) && race.over(5000), "and once it is over none goes on");
         let rehearsal = Race::of(false, 900, &[100, u64::MAX, 100]);
-        rehearsal.on.store(true, SeqCst);
+        rehearsal.go();
         rehearsal.set(WITNESS, 900, Duration::from_millis(100));
         rehearsal.set(PATCHED, 899, Duration::from_millis(100));
         assert!(!rehearsal.over(900), "a rehearsal is to see all of them");

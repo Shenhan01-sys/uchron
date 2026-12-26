@@ -6,10 +6,14 @@
 //! tells of something else.
 
 use crate::{
-    compare::{beginnings, substitute},
+    compare::{CODE, beginnings, substitute, words},
     http1::Response,
+    secrets::unescaped,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 /// Names on one side, and in their place those on the other.
 pub type Tokens = HashMap<Vec<u8>, Vec<u8>>;
@@ -89,6 +93,23 @@ impl Names {
             _ => Ok(true),
         }
     }
+}
+
+/// The words of a request that may be codes, also as they were before a form or a link wrote signs as `%2B`.
+pub fn codes(part: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let plain = part.contains(&b'%').then(|| unescaped(&String::from_utf8_lossy(part)));
+    let of = |part: &[u8]| -> Vec<Vec<u8>> {
+        words(part).into_iter().filter(|w| w.len() >= CODE).map(<[u8]>::to_vec).collect()
+    };
+    let mut all = of(part);
+    all.extend(plain.iter().flat_map(|plain| of(plain.as_bytes())));
+    all.into_iter()
+}
+
+pub fn hash(code: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// An answer in the original's names, out of its compression.
