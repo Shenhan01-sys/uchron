@@ -78,6 +78,8 @@ One rule decides: **what an unpatched twin does as well is the application's way
 the patch's doing.**
 
 - A random code may differ in the patched twin only where the witness got another one there, too.
+- What a visitor wrote before any server told it is no random code, however much it looks like one: an account to pay to,
+  the number of a parcel.
 - A number may change from one answer to the next only if it also does so without the patch.
 - An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
   patched did the same.
@@ -191,7 +193,8 @@ lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
 out: whoever broke into it may still be there. `undo` passes on to it every request since the swap, once each, and stops
-with everything as it was when it does not take a write.
+with everything as it was when it does not take a write. When it does not even say whether it took one, somebody has to
+look, for it is never given the same write twice.
 
 ## Status
 
