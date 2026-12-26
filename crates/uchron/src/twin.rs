@@ -1855,7 +1855,10 @@ impl Twin {
             let told = if rec.writes { told } else { self.at_its_second(rec, window, told).await?.0 };
             if !told.names.is_empty() {
                 let mut again = self.ask_as(rec, window, true).await;
-                again.names.retain(|c| told.names.iter().any(|t| t.was == c.was && t.now != c.now));
+                // And somebody whom nobody knew has another cookie by now, which that code belongs to.
+                let cookie = |c: &Code| gives_as_cookie(&again.res, &c.now);
+                let anew = |c: &Code| cookie(c) || told.names.iter().any(|t| t.was == c.was && t.now != c.now);
+                again.names = std::mem::take(&mut again.names).into_iter().filter(anew).collect();
                 self.learn_names(rec, &mut again);
             }
             return self.pass_on(rec, told, anyway);

@@ -165,6 +165,9 @@ pub struct Tail {
     pub written: Written,
 }
 
+/// How many codes from before the beginning of the journal are still known to be a visitor's own: a few dozen megabytes.
+const RECALLED: usize = 1_000_000;
+
 /// The codes that visitors wrote, as hashes, and in which request first. A clone sees the same.
 #[derive(Default, Clone)]
 pub struct Written(Arc<RwLock<HashMap<u64, u64>>>);
@@ -183,8 +186,24 @@ impl Written {
         self.0.read().unwrap_or_else(|e| e.into_inner()).get(&names::hash(code)).is_some_and(|first| *first < no)
     }
 
-    fn forget_before(&self, no: u64) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).retain(|_, first| *first >= no);
+    /// Of what was written before that request, keeps no more than the newest codes. Gives them, the oldest first, for
+    /// whoever reads a journal whose beginning is gone.
+    fn recall(&self, no: u64, most: usize) -> Vec<u64> {
+        let mut all = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut old: Vec<(u64, u64)> =
+            all.iter().map(|(code, first)| (*first, *code)).filter(|(first, _)| *first < no).collect();
+        old.sort_unstable();
+        for (_, code) in old.drain(..old.len().saturating_sub(most)) {
+            all.remove(&code);
+        }
+        old.into_iter().map(|(_, code)| code).collect()
+    }
+
+    /// The same read again, by a journal that begins with that request.
+    fn recalled(v: &Value, begins: u64) -> Self {
+        let codes = v.as_array().into_iter().flatten().filter_map(Value::as_u64).zip(0..);
+        let all = codes.map(|(code, i): (u64, u64)| (code, i.min(begins.saturating_sub(1))));
+        Written(Arc::new(RwLock::new(all.collect())))
     }
 }
 
@@ -253,6 +272,7 @@ impl Tail {
                 (tail.swapped, tail.latest) = (base["swapped"].as_u64(), base["at"].as_f64().unwrap_or(0.0));
                 tail.machine = base["is"].as_str().map(String::from);
                 tail.tokens.insert(tail.machine.clone().unwrap_or_default(), Arc::new(pairs(&base["tokens"])?));
+                tail.written = Written::recalled(&base["written"], tail.first);
                 tail.begun = tail.whole;
                 tail.reader.seek(SeekFrom::Start(tail.whole))?;
             }
@@ -274,13 +294,14 @@ impl Tail {
         }
         let (to, new) = (beginning(path), beginning(path).with_extension("new"));
         let mut file = File::options().create(true).write(true).truncate(true).mode(0o600).open(&new)?;
-        file.write_all(base(p).to_string().as_bytes())?;
+        let mut base = base(p);
+        base["written"] = json!(self.written.recall(p.next, RECALLED));
+        file.write_all(base.to_string().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&new, &to)?;
         self.begun = p.line;
         self.entries.drain(..(p.next - self.first) as usize);
         self.first = p.next;
-        self.written.forget_before(p.next);
         punch(&File::options().write(true).open(path)?, p.line)?;
         Ok(gone)
     }
@@ -534,6 +555,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn the_newest_codes_from_a_part_of_the_journal_that_is_gone_are_still_known() {
+        let written = Written::default();
+        let code = |n: u64| format!("account{n:013}").into_bytes();
+        (0..5).for_each(|no| written.add(no, &code(no)));
+        let kept = json!(written.recall(4, 3));
+        let again = Written::recalled(&kept, 4);
+        for (all, last) in [(&written, true), (&again, false)] {
+            let known: Vec<bool> = (0..5).map(|no| all.before(5, &code(no))).collect();
+            assert_eq!(known, [false, true, true, true, last], "three from before, and what came since");
+        }
+        assert!(!written.before(4, &code(4)), "that was written later");
+        assert_eq!(
+            json!(again.recall(4, 2)),
+            json!([names::hash(&code(2)), names::hash(&code(3))]),
+            "the oldest goes first"
+        );
+    }
 
     #[test]
     fn a_clock_that_jumps_while_a_request_is_inside_explains_no_time() {
