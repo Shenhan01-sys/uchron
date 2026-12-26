@@ -832,6 +832,13 @@ impl Twin {
             out.diffs.retain(|d| !known(d, names.mine()) && !known(d, &short));
             out.diffs.extend(others);
         }
+        if rec.writes {
+            // A write is asked only once, so where the original took seconds for it, nobody knows in which of them it did
+            // its work. A cookie tells that by when it runs out.
+            let before = out.diffs.len();
+            out.diffs.retain(|d| !compare::as_time_goes(d, rec.t1.floor() - rec.t0.floor()));
+            out.times += (before - out.diffs.len()) as u64;
+        }
         let raw = out.diffs.clone();
         self.leave_out(page(&rec.request).as_deref(), &mut out.diffs);
         Told { out, raw, names: unknown, res, answer, compare: read.elapsed() }
@@ -2723,6 +2730,34 @@ mod tests {
     fn twice(first: u64, then: u64) -> Response {
         let body = format!("<p>sold: <b>{first}</b></p><p>in all: <b>{then}</b></p>").into_bytes();
         Response { status: 200, reason: "OK".into(), headers: vec![], body }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_took_seconds_may_have_been_done_in_any_of_them() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let shop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let into = shop.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = shop.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let mut rd = Reader::new(rd);
+                let Ok(Some(head)) = rd.request_head().await else { continue };
+                let _ = rd.request_body(head, 1 << 20).await;
+                let _ =
+                    wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\n\r\nSun, 27 Dec 2026 19:55:06 GMT").await;
+            }
+        });
+        // It runs out an hour after it was made, and that was between 18:55:06 and 18:55:10.
+        let t0 = 1_798_397_706.4;
+        for (told, t1, differs) in [("10", t0 + 4.0, false), ("11", t0 + 4.0, true), ("07", t0 + 0.2, true)] {
+            let body = format!("Sun, 27 Dec 2026 19:55:{told} GMT").into_bytes();
+            let response = Response { status: 200, reason: "OK".into(), headers: vec![], body };
+            let request = ask("POST", "/cart");
+            let rec = Record { no: 0, t0, t1, request, response, fate: Fate::Answered, writes: true, beside: None };
+            let mut twin = Twin::new("control", "c".into(), String::new(), into, clock.port(), 0);
+            twin.replay(&[rec], &Window::default()).await.unwrap();
+            assert_eq!(!twin.changed.is_empty(), differs, "{told} {:?}", twin.summary());
+        }
     }
 
     #[tokio::test]
