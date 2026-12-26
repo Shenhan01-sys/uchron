@@ -253,10 +253,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = done {
-        eprintln!("uchron: {e}");
-        std::process::exit(1);
-    }
+    // Not by coming to an end here, or a flow that is still at work would be waited for.
+    std::process::exit(match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("uchron: {e}");
+            1
+        }
+    });
 }
 
 async fn watch(raw: &[String]) -> Res<()> {

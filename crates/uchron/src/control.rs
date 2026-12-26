@@ -9,19 +9,30 @@ use crate::{
     rules::Rule,
 };
 use serde_json::{Value, json};
-use std::{fs, io, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{fs, io, os::unix::fs::PermissionsExt, path::Path, sync::Arc, thread, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{
         UnixListener, UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::mpsc,
+    runtime::Handle,
+    sync::{mpsc, oneshot},
 };
 
 const LONGEST_HOLD_MS: u64 = 60_000;
 /// How many patches are tried side by side at most, each in a twin of its own.
 pub const ABREAST: usize = 3;
+
+/// Does work on a thread of its own. A flow that holds thousands of answers against each other thinks for seconds without
+/// a pause, and while one of the threads that serve visitors does that, the others may not hear of anything new.
+fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> oneshot::Receiver<T> {
+    let ((tx, rx), runtime) = (oneshot::channel(), Handle::current());
+    thread::spawn(move || {
+        let _ = tx.send(runtime.block_on(work)); // nobody has to wait for it
+    });
+    rx
+}
 
 pub fn listen(gate: Arc<Gate>, flow: Option<Arc<Flow>>, path: &Path) -> io::Result<()> {
     if path.exists() {
@@ -32,9 +43,7 @@ pub fn listen(gate: Arc<Gate>, flow: Option<Arc<Flow>>, path: &Path) -> io::Resu
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
             let (gate, flow) = (gate.clone(), flow.clone());
-            tokio::spawn(async move {
-                let _ = answer(gate, flow, s).await;
-            });
+            drop(aside(async move { answer(gate, flow, s).await }));
         }
     });
     Ok(())
@@ -189,7 +198,7 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
     };
     let (word, anyway) = (word.to_string(), rest.trim() == "anyway");
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let job = tokio::spawn(async move {
+    let job = aside(async move {
         let to = Say::new(tx);
         match (word.as_str(), ask) {
             ("patch", Some(ask)) => flow.patch(ask, &to).await,
@@ -204,7 +213,7 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
     match job.await {
         Ok(Ok(done)) => done,
         Ok(Err(e)) => json!({"error": e.to_string()}),
-        Err(e) => json!({"error": format!("the flow broke off: {e}")}),
+        Err(_) => json!({"error": "the flow broke off: the gate's own output says why"}),
     }
 }
 
@@ -240,4 +249,44 @@ impl Line {
 /// Sends one command to a running gate, on a line of its own.
 pub async fn ask(path: &Path, command: &str, heard: impl FnMut(&str)) -> io::Result<Value> {
     Line::open(path).await?.ask(command, heard).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flow_that_thinks_hard_keeps_no_visitor_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move { s.write_all(b"ok").await });
+            }
+        });
+        // Whoever comes is in the hands of the runtime's threads, like a visitor of the gate.
+        let visitor = tokio::spawn(async move {
+            let mut longest = Duration::ZERO;
+            for _ in 0..100 {
+                let came = Instant::now();
+                TcpStream::connect(addr).await.unwrap().readable().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                longest = longest.max(came.elapsed());
+            }
+            longest
+        });
+        let thought = aside(async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                thread::sleep(Duration::from_millis(400)); // as good as thinking
+            }
+            "done"
+        });
+        let longest = visitor.await.unwrap();
+        assert!(longest < Duration::from_millis(200), "somebody waited {longest:?}");
+        assert_eq!(thought.await, Ok("done"));
+        assert!(aside(async { panic!("a flow that breaks off") }).await.map(|()| ()).is_err());
+    }
 }

@@ -228,6 +228,7 @@ def rush(seed, shoppers=300, pause=14):
         "D3 the hole is closed, and the warehouse goes on": again == 403 and not gun_ledger.failed,
         "D4 no request failed": not ledger.failed,
         "D4 nobody waited longer than two seconds for the swap": 0 < (right.get("visitors_waited_ms") or 0) <= 2000,
+        "D4 nobody waited longer than four seconds for anything": took[-1] <= 4,
         "D5 the patch that breaks the till is refused": reports["breaks the till"].get("exit") == 3,
         "D5 the right one goes in, and the witness could be trusted": right.get("swapped") is True and right["control"]["changed"] == 0,
     }
