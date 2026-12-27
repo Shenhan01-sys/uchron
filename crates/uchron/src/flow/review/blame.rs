@@ -77,7 +77,7 @@ async fn blamed(
     points: &[(&str, u64)],
 ) -> (Res<Found>, usize) {
     let until = day.whole().await;
-    let found = gaps(day.tail.lock().await.reads(0.0, until), sign, false, |_| true).unwrap().remove(0);
+    let found = gaps(day.tail.lock().await.reads(0.0, until), sign, false, |_| true).unwrap();
     let points: Vec<Point> =
         points.iter().map(|(id, next)| Point { id: id.to_string(), next: *next, at: AT, ..Point::default() }).collect();
     let to = Say::new(mpsc::unbounded_channel().0);
@@ -85,10 +85,10 @@ async fn blamed(
     // Once with every twin on the whole way, and once with the first one as a point.
     for long in [Duration::from_secs(600), Duration::ZERO] {
         let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new() };
-        let (tail, seen) = (&day.tail, found.seen);
+        let (tail, seen) = (&day.tail, found[0].seen);
         let mut search =
             Search { tail, sign, seen, to: &to, cradle, twins: 0, halfway: None, long, whole: false, idle: 0 };
-        let blamed = search.search(&found, &points).await;
+        let blamed = search.any_of(&found, &points).await.map(|(_, found)| found);
         assert_eq!(search.cradle.halfway.is_empty(), !long.is_zero());
         told.push((blamed, search.twins));
     }
@@ -177,11 +177,13 @@ async fn a_page_that_many_open_says_better_since_when_than_one_that_hardly_anybo
         ("/news", ""),
         ("/note", "x"),
         ("/", ""),
+        ("/late", ""), // opened last before it, and not again for long
         ("/steal", EVE),
         ("/rare", ""),
         ("/note", "x"),
         ("/", ""),
         ("/news", ""),
+        ("/late", ""),
         ("/account", ANA),
         ("/", ""),
         ("/steal", EVE),
@@ -192,7 +194,42 @@ async fn a_page_that_many_open_says_better_since_when_than_one_that_hardly_anybo
     let tail = day.tail.lock().await;
     let found = gaps(tail.reads(0.0, until), &Sign::new(true, EVE), false, |_| true).unwrap();
     let gap = |seen: u64, clean: u64| Gap { seen: at(seen), clean: Some(at(clean)), own: Some(at(clean)) };
-    assert_eq!(found, [gap(8, 4), gap(6, 0)], "and not what came when the sign was long there");
+    assert_eq!(found, [gap(9, 4), gap(7, 0)], "and not what came when the sign was long there");
+}
+
+#[tokio::test]
+async fn who_did_the_same_to_a_page_that_more_people_open_is_not_taken_for_the_one_who_was_first() {
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/other" => page("1.0", &shop.blocked, 0),
+        _ => plain(shop, req),
+    };
+    let story = [
+        ("/", ""),
+        ("/note", "x"),
+        ("/note", "x"),
+        ("/note", "x"),
+        ("/other", ""),
+        ("/steal", EVE),
+        ("/", ""),
+        ("/block", EVE),
+        ("/other", ""),
+    ];
+    let day = day_of("two-pages", two, &story).await;
+    let (found, twins) = blamed(&day, two, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins), (vec![5], 4), "both pages are looked into");
+}
+
+#[tokio::test]
+async fn a_twin_is_never_asked_what_nobody_needs_of_it() {
+    let story = [("/", ""), ("/x", ""), ("/news", ""), ("/note", "x"), ("/", ""), ("/x", ""), ("/note", "x")];
+    let day = day_of("idle", plain, &story).await;
+    let shop = open(plain).await;
+    let until = day.whole().await;
+    let idle = Arc::new(BTreeSet::from([0, 2, 4, 5]));
+    let twin = Twin::new("search", "s".into(), String::new(), shop.addr, shop.clock, 0).at_once(4);
+    let mut twin = twin.passing_on(true).without(&idle);
+    twin.catch_up(&day.tail, until).await.unwrap();
+    assert_eq!((twin.next, twin.replayed), (7, 3), "a read that stands between two of those is asked all the same");
 }
 
 #[tokio::test]
@@ -264,19 +301,19 @@ fn wrote(day: &Day, no: u64, asked: (&str, &str, &str), told: (&str, &str)) {
 #[tokio::test]
 async fn only_the_reads_that_told_what_somebody_brought_back_are_needed() {
     let day = Day::new("needed");
-    let (guest, ana) = ("sid=guest5551212aa", "sid=ana99887766bbcc");
+    let (guest, ana, bob) = ("sid=guest5551212aa", "sid=ana99887766bbcc", "sid=bob11223344dd");
     wrote(&day, 0, ("/login", "", ""), (guest, "<input value=\"form1111aaaa\">"));
-    wrote(&day, 1, ("/", "", ""), ("", "nothing2222news"));
+    wrote(&day, 1, ("/", bob, ""), (bob, "nothing2222news")); // told again what he had from before
     wrote(&day, 2, ("/login", guest, "code=form1111aaaa"), (ana, ""));
-    wrote(&day, 3, ("/form", ana, ""), ("", "<input value=\"q1W2e3R4t5+Y6u7I8o9/p0==\">"));
-    wrote(&day, 4, ("/form", ana, ""), ("", "<input value=\"q1W2e3R4t5+Y6u7I8o9/p0==\">")); // the same again
+    wrote(&day, 3, ("/form", ana, ""), ("", "<input value=\"+Y6u7I8o9/p0==\">"));
+    wrote(&day, 4, ("/form", ana, ""), ("", "<input value=\"+Y6u7I8o9/p0==\">")); // the same again
     wrote(&day, 5, ("/news", ana, ""), ("", "<a href=\"/item77778888x\">"));
     wrote(&day, 6, ("/item77778888x", ana, ""), ("", "sold out")); // only a read came by that link
     wrote(&day, 7, ("/key", ana, ""), ("", "key1234abcd"));
     wrote(&day, 8, ("/door?key1234abcd", ana, ""), ("", "pass9876zyxw")); // and this one tells what a write brings
     wrote(&day, 9, ("/last", ana, ""), ("", "late5678code"));
-    wrote(&day, 10, ("/save", ana, "a=pass9876zyxw&b=q1W2e3R4t5%2BY6u7I8o9%2Fp0%3D%3D"), ("", ""));
-    wrote(&day, 11, ("/late5678code", ana, ""), ("", "")); // behind the way every read counts
+    wrote(&day, 10, ("/save", ana, "a=pass9876zyxw&b=%2BY6u7I8o9%2Fp0%3D%3D"), ("", ""));
+    wrote(&day, 11, ("/late5678code", bob, ""), ("", "")); // behind the way every read counts
     day.whole().await;
     let tail = day.tail.lock().await;
     let question = |target: &str| Request { target: target.into(), ..tail.request(1).unwrap().unwrap() };

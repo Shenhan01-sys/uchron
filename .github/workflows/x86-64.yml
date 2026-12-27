@@ -96,7 +96,7 @@ jobs:
       - name: Install virtax, fetch the shop's parts
         if: matrix.kind != 'demo'
         run: |
-          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || 'shop' }} &
+          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || matrix.kind == 'store' && 'store' || 'shop' }} &
           # Eighty points take more room than the rest of the lab together.
           POOL_SIZE=${{ matrix.kind == 'many' && '40GiB' || '16GiB' }} lab/install-virtax.sh
           wait $!
@@ -104,7 +104,7 @@ jobs:
         if: matrix.kind != 'demo'
         run: |
           . ~/virtax-lab/env
-          python3 lab/${{ startsWith(matrix.kind, 'forge') && 'forge' || 'box' }}.py build
+          python3 lab/${{ startsWith(matrix.kind, 'forge') && 'forge' || matrix.kind == 'store' && 'store' || 'box' }}.py build
       - name: One round, ${{ matrix.kind }} ${{ matrix.seed }}
         if: matrix.kind != 'demo'
         run: |
@@ -112,6 +112,8 @@ jobs:
           case ${{ matrix.kind }} in
             broken | good | past) python3 lab/round.py ${{ matrix.kind }} ${{ matrix.seed }} ;;
             forge-*) python3 lab/forge.py $(echo ${{ matrix.kind }} | cut -d- -f2) ${{ matrix.seed }} ;;
+            # As many shoppers as four processors can serve. The lab's own store has three hundred of them.
+            store) python3 lab/store.py blame ${{ matrix.seed }} 60 6000 ;;
             unasked | second | many) python3 lab/points.py ${{ matrix.kind }} ${{ matrix.seed }} ;;
             *) python3 lab/${{ matrix.kind }}.py ${{ matrix.seed }} ;;
           esac

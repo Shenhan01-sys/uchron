@@ -129,6 +129,11 @@ struct Way {
 }
 
 impl Gap {
+    /// How many requests a twin has to live through between the two.
+    fn wide(&self) -> u64 {
+        self.seen.to - self.clean.map_or(0, |clean| clean.from)
+    }
+
     /// Whoever saw both is asked for. When nobody did, the one who saw it last without: of somebody who came later, the
     /// login would seem to have done it.
     fn ways(&self) -> Vec<Way> {
@@ -183,8 +188,7 @@ pub(super) fn gaps(
             came = Some(found);
             continue;
         };
-        let best = shorter.as_ref().unwrap_or(first).clean.map_or(0, |look| look.from);
-        if without.no < first.seen.no && without.from > best {
+        if without.no < first.seen.no && found.wide() < shorter.as_ref().unwrap_or(first).wide() {
             shorter = Some(found);
         }
     }
@@ -331,9 +335,33 @@ impl<C: Cradle> Search<'_, C> {
         self.tail.lock().await.writes(from, self.seen.to)
     }
 
+    /// Looks into one stretch after the other, of which the last is where the sign was first seen. Who did it later is not
+    /// the one who brought it, though a page that was opened more often leads there.
+    pub(super) async fn any_of<'g>(&mut self, gaps: &'g [Gap], points: &[Point]) -> Res<(&'g Gap, Found)> {
+        let first_seen = gaps.last().map_or(0, |gap| gap.seen.no);
+        let mut answer = Err("nothing was looked for".into());
+        for gap in gaps {
+            let (page, sign, seen) = (self.record(gap.seen.no).await?.request.target, self.sign, gap.seen.no);
+            say(
+                self.to,
+                match &gap.clean {
+                    Some(c) => format!("GET {page} {sign} in request {seen}, and in request {} not yet", c.no),
+                    None => format!("GET {page} {sign} in the first answer that is known, request {seen}"),
+                },
+            );
+            self.seen = gap.seen;
+            answer = self.search(gap, points).await.map(|found| (gap, found));
+            self.forget_halfway().await;
+            if answer.as_ref().is_ok_and(|(_, found)| found.blamed.first().is_some_and(|no| *no < first_seen)) {
+                break;
+            }
+        }
+        answer
+    }
+
     /// First the short way, on which the twins are not asked what nobody needs. When that leads nowhere it may be for that
     /// very reason, so only the whole way can tell that there is no answer.
-    pub(super) async fn search(&mut self, gap: &Gap, points: &[Point]) -> Res<Found> {
+    async fn search(&mut self, gap: &Gap, points: &[Point]) -> Res<Found> {
         self.whole = false;
         let found = self.look(gap, points).await;
         let Some(why) = found.as_ref().err().filter(|_| self.idle > 0) else { return found };
@@ -630,25 +658,7 @@ impl Flow {
         let (tail, sign, seen) = (&self.tail, &ask.sign, gaps[0].seen);
         let mut search =
             Search { tail, sign, seen, to, cradle, twins: 0, halfway: None, long: LONG, whole: false, idle: 0 };
-        let first_seen = gaps[gaps.len() - 1].seen.no;
-        let mut answer = Err("nothing was looked for".into());
-        for gap in &gaps {
-            let page = one(gap.seen.no).await?.0;
-            say(
-                to,
-                match &gap.clean {
-                    Some(c) => format!("GET {page} {sign} in request {}, and in request {} not yet", gap.seen.no, c.no),
-                    None => format!("GET {page} {sign} in the first answer that is known, request {}", gap.seen.no),
-                },
-            );
-            search.seen = gap.seen;
-            answer = search.search(gap, &points).await.map(|found| (gap, found));
-            search.forget_halfway().await;
-            // One that came after the sign was first seen is not the one who brought it.
-            if answer.as_ref().is_ok_and(|(_, found)| found.blamed.first().is_some_and(|no| *no < first_seen)) {
-                break;
-            }
-        }
+        let answer = search.any_of(&gaps, &points).await;
         let (twins, left_behind) = (search.twins, search.cradle.left_behind);
         let (gap, found) = answer?;
         let ((page, seen), mut clean) = (one(gap.seen.no).await?, Value::Null);

@@ -287,7 +287,7 @@ def blame(seed, shoppers=300, enough=50_000, pause=20):
     per_second, slowest = round(len(busy) / seconds, 1), max(t[0] for t in busy)
     log(f"request {told.get('blamed')} by {told.get('twins')} twins in {seconds:.1f} s, {per_second} requests a second meanwhile")
     checks = {
-        "C9 three hundred shoppers, and so many requests behind the point": shoppers >= 300 and before["requests"] - first >= enough,
+        f"C9 {shoppers} shoppers, and {enough} requests behind the point": before["requests"] - first >= enough,
         "C9 the one request is found": len(did) == 1 and [b["no"] for b in told.get("blamed") or []] == did,
         "C9 in three minutes": seconds <= 180,
         "C12 in one minute, for nobody needs most of the reads": seconds <= 60 and told.get("idle", 0) > enough / 2,
