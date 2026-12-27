@@ -30,7 +30,7 @@ use crate::{
     rules::Rule,
     serving::{Owed, Serving},
     twin::{self, AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
-    virt::{Born, TWIN_NET, Virt, WaysOut, shut},
+    virt::{self, Born, Virt, WaysOut, for_twins, shut},
     ways::{Sways, Unrest},
 };
 use doubts::Doubts;
@@ -152,6 +152,8 @@ pub struct PatchAsk {
     pub with: Vec<PathBuf>,
     /// How many reads a twin replays at once.
     pub at_once: usize,
+    /// The machine it runs in, of those that belong together: the one that visitors reach, unless said.
+    pub inside: Option<String>,
     /// The command does everything again that earlier patches did, so the point may be from before them.
     pub anew: bool,
 }
@@ -443,7 +445,7 @@ impl Birth {
     fn twin(&self, role: &'static str, name: String, born: Born) -> Twin {
         let addr = SocketAddr::new(born.ip, self.up.addr.port());
         let twin = Twin::new(role, name, born.id, addr, 0, self.next)
-            .told_the_time_like(&self.up.clock)
+            .timed_by(self.up.clock.like(born.ip, &born.others, 1))
             .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
             .reading(self.largest)
@@ -841,7 +843,7 @@ impl Flow {
         let there = self.virt.points().await?;
         let mut t = self.tail.lock().await;
         t.poll()?;
-        Ok(t.points.iter().filter(|p| there.contains(&p.id)).cloned().collect())
+        Ok(t.points.iter().filter(|p| virt::there(&there, &p.id)).cloned().collect())
     }
 
     async fn find_point(&self, from: &Start, to: &Say) -> Res<Point> {
@@ -1016,6 +1018,7 @@ impl Flow {
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
+        self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
         let started = Instant::now();
         let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
         let (mut doubts, mut in_haste) = (self.doubts(), Vec::new());
@@ -1257,22 +1260,23 @@ impl Flow {
 
     /// Carries the patch into a twin and runs it there: what it was, how it ended, and what it said.
     async fn put_in(&self, ask: &PatchAsk, twin: &Twin) -> Res<Value> {
-        let mut patch = self.carry_in(&ask.command, &ask.with, twin).await?;
+        let mut patch = self.carry_in(ask, &ask.command, &ask.with, twin).await?;
         patch["said"] = json!(last_chars(patch["said"].as_str().unwrap_or(""), SAID));
         Ok(patch)
     }
 
-    async fn carry_in(&self, command: &str, with: &[PathBuf], twin: &Twin) -> Res<Value> {
+    async fn carry_in(&self, ask: &PatchAsk, command: &str, with: &[PathBuf], twin: &Twin) -> Res<Value> {
+        let machine = self.virt.one_of(&twin.id, ask.inside.as_deref())?;
         for file in with {
             let name = file.file_name().and_then(|n| n.to_str()).ok_or("--with needs the name of a file")?;
             let bytes = tokio::fs::read(file).await.map_err(|e| format!("{}: {e}", file.display()))?;
-            self.virt.put(&twin.id, PATCH_FOLDER, name, &bytes).await?;
+            self.virt.put(machine, PATCH_FOLDER, name, &bytes).await?;
         }
         let folder = (!with.is_empty()).then_some(PATCH_FOLDER);
-        let (code, said) = tokio::time::timeout(LONGEST, self.virt.exec(&twin.id, command, folder))
+        let (code, said) = tokio::time::timeout(LONGEST, self.virt.exec(machine, command, folder))
             .await
             .map_err(|_| "the patch did not end within 15 minutes; it cannot be asked anything while it runs")??;
-        Ok(json!({"command": command, "exit": code, "said": said}))
+        Ok(json!({"command": command, "in": ask.inside, "exit": code, "said": said}))
     }
 
     async fn run(
@@ -1508,8 +1512,7 @@ impl Flow {
             return Ok(Last::No(TOO_LONG.to_string()));
         }
         candidate.clock.set(up.clock.read().await?, false).await?;
-        let same_way = ways.first().map(|(_, egress)| (TWIN_NET.to_string(), egress.clone()));
-        self.virt.let_out(&candidate.id, same_way.into_iter().collect()).await?;
+        self.virt.let_out(&candidate.id, for_twins(&ways)).await?;
         let new = candidate.upstream();
         self.virt.keep(&candidate.name)?;
         let written = self.serving.write(&new, Some((up, Some(until), &Owed::default())));
@@ -1739,7 +1742,7 @@ impl Flow {
         };
         let learned = names_for_undo(&up, &current);
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, 0, from)
-            .told_the_time_like(&up.clock)
+            .timed_by(up.clock.again(1))
             .knowing(learned)
             .reading(self.gate.max_body())
             .passing_on(anyway);

@@ -102,6 +102,7 @@ impl Flow {
         if ask.attack.is_empty() {
             return Err("an exam needs --attack: with no attack to fend off, an empty patch is as good as any".into());
         }
+        self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
         let one = self.one.clone().try_lock_owned().map_err(|_| BUSY)?;
         self.count_on().await?;
         Ok(Turn { one, run: self.next_run() })
@@ -224,7 +225,11 @@ impl Exam {
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.
     pub async fn look(&mut self, command: &str) -> Value {
-        let ran = tokio::time::timeout(LOOK, self.flow.virt.exec(&self.workbench.id, command, None)).await;
+        let looked = async {
+            let machine = self.flow.virt.one_of(&self.workbench.id, self.ask.inside.as_deref())?;
+            self.flow.virt.exec(machine, command, None).await
+        };
+        let ran = tokio::time::timeout(LOOK, looked).await;
         let (exit, said) = match ran {
             Ok(Ok((code, said))) => (json!(code), said),
             Ok(Err(e)) => (Value::Null, format!("it could not be run: {e}")),
@@ -265,7 +270,7 @@ impl Exam {
             let mut candidate = flow.bear(&birth, run, &["candidate"]).await?.pop().ok_or("a twin was not born")?;
             let ran = async {
                 candidate.ready().await?;
-                let patch = flow.carry_in(&command, &with, &candidate).await?;
+                let patch = flow.carry_in(ask, &command, &with, &candidate).await?;
                 if patch["exit"] != 0 {
                     return broken(patch);
                 }

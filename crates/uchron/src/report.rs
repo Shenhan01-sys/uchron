@@ -351,7 +351,11 @@ pub fn text(r: &Value) -> String {
             r["why"].as_str().or(r["error"].as_str()).unwrap_or("?")
         ),
         String::new(),
-        format!("  patch    {}", short(r["patch"]["command"].as_str().unwrap_or("it did not run"), WIDE)),
+        format!(
+            "  patch    {}{}",
+            r["patch"]["in"].as_str().map(|machine| format!("in {machine}: ")).unwrap_or_default(),
+            short(r["patch"]["command"].as_str().unwrap_or("it did not run"), WIDE)
+        ),
         format!(
             "  replay   {} since {}{}, in {:.0} s",
             count(candidate["replayed"].as_u64().unwrap_or(0), "request"),

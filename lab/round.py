@@ -76,11 +76,11 @@ def update(kind):
             f"dpkg-deb -x {package(kind).name} / && nginx && sha256sum {nginx}")
 
 
-def watch_nets(seen, stop, roles=("control", "candidate")):
+def watch_nets(seen, stop, roles=("control", "candidate"), shops=(SHOP,)):
     """Reads every twin's way out from the API while it lives: uchron's own word for it is not enough."""
     while not stop.is_set():
         for m in machines():
-            if m["name"].startswith(tuple(f"{SHOP}-{role}-" for role in roles)) and m["id"] not in seen:
+            if m["name"].startswith(tuple(f"{shop}-{role}-" for shop in shops for role in roles)) and m["id"] not in seen:
                 nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
         stop.wait(1)

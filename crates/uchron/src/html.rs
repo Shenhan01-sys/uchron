@@ -195,10 +195,11 @@ pub fn page(r: &Value) -> String {
         (Some(0) | None, _) => "had nothing to answer, so nothing shows whether to trust the replay".into(),
         (Some(n), _) => format!("changed {n} answers: do not trust this replay"),
     };
+    let inside = r["patch"]["in"].as_str().map(|machine| format!("In {}: ", text(machine))).unwrap_or_default();
     let mut facts = vec![
         ("The unpatched twin", witness),
         ("The point", format!("{}, taken {}", word(&r["point"]), shown(r["point_at"].as_f64().unwrap_or(0.0)))),
-        ("The patch", format!("<pre>{}</pre>", word(&r["patch"]["command"]))),
+        ("The patch", format!("{inside}<pre>{}</pre>", word(&r["patch"]["command"]))),
     ];
     if let Some(said) = r["patch"]["said"].as_str().filter(|s| !s.trim().is_empty()) {
         facts.push(("What it said", format!("<pre>{}</pre>", text(said))));

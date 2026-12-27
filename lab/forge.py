@@ -84,7 +84,7 @@ def build():
     owner.api("POST", "/user/repos", name="shop", auto_init=True, default_branch="main")
     owner.api("POST", f"/repos{REPO}/issues", title="the first issue")
     warm(ip)
-    keep_as(FORGE, parent)
+    keep_as((FORGE, parent))
 
 
 def warm(ip):

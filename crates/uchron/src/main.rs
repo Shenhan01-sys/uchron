@@ -42,17 +42,17 @@ type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const USAGE: &str = "\
 usage:
-  uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--address IP] [--clock-port 9] [--clock-key FILE]
-                         [--twins-net uchron-twins] [--max-body MIB] [--writes RULES] [--beside]
+  uchron watch <machine> [--with MACHINE]... [--listen 127.0.0.1:8080] [--port 80] [--address IP] [--clock-port 9]
+                         [--clock-key FILE] [--twins-net uchron-twins] [--max-body MIB] [--writes RULES] [--beside]
                          [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
   uchron points <machine> [--json]
   uchron point <machine>
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
-                         [--with FILE]... [--at-once 4] [--anew] [--json] -- COMMAND...
+                         [--with FILE]... [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
-                        [--with FILE]... [--tries 5] [--looks 20] [--json]
+                        [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
@@ -66,6 +66,11 @@ unless given. Every command but watch and report asks the running watch.
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
 It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
 the two weeks before that the first of each day. A point taken with uchron point is never let go of.
+
+An application whose database runs in another machine is watched with --with DATABASE: points are taken of both in the
+same instant, twins are born as pairs on a network of their own, and both are swapped and undone together. The one must
+look for the other by a name that its network knows, not by an address. COMMAND runs in the machine that visitors reach,
+or in the one that --in names.
 
 The clock helper in the machine answers whoever says its key. When the cluster offers the guest service uchron-clock,
 watch gives it to the machine with a new key, and there is nothing to do. For one that was put there by hand with a key
@@ -136,7 +141,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Flags that take no value.
 const SWITCHES: [&str; 5] = ["swap", "json", "anew", "anyway", "beside"];
 
-const WATCHING: [&str; 12] = [
+const WATCHING: [&str; 13] = [
+    "with",
     "listen",
     "port",
     "clock-port",
@@ -150,7 +156,7 @@ const WATCHING: [&str; 12] = [
     "keep-all",
     "keep-daily",
 ];
-const MENDING: [&str; 9] = ["attack", "agent", "from", "accept", "with", "tries", "looks", "json", "at-once"];
+const MENDING: [&str; 10] = ["attack", "agent", "from", "accept", "with", "in", "tries", "looks", "json", "at-once"];
 
 struct Args {
     words: Vec<String>,
@@ -303,14 +309,38 @@ async fn watch(raw: &[String]) -> Res<()> {
     // Points and twins need virtax. A gate given its machine's address does without, and then it can only hold.
     let mut virt = virt::Virt::connect(&twins_net).await;
     let (dir, given) = (a.data(&machine), a.flag("address").is_some());
+    let names: Vec<String> = [machine.as_str()]
+        .into_iter()
+        .chain(a.flag("with").into_iter().flat_map(str::lines))
+        .map(String::from)
+        .collect();
+    if names.len() > 1 {
+        virt.as_mut().map_err(|e| format!("--with needs the virtax API: {e}"))?.belong_together(names.clone());
+    }
     let serving = serving::Serving::at(&dir);
     let mut last = if given { None } else { serving.last()? };
+    let running = async |v: &virt::Virt| -> Res<Vec<virtax::Machine>> {
+        let mut all = Vec::new();
+        for name in &names {
+            all.push(v.running(name).await?);
+        }
+        Ok(all)
+    };
     let found = match (&virt, &last) {
         (Ok(v), Some(l)) => match v.runs(&l.answers.id).await {
-            Ok(m) => Ok(m),
+            Ok(all) if all.len() != names.len() => {
+                let was = all.len();
+                return Err(format!(
+                    "an earlier watch of {machine} swapped {was} machines together, and this one names {}: give the \
+                     same --with",
+                    names.len()
+                )
+                .into());
+            }
+            Ok(all) => Ok(all),
             Err(_) if l.answers.name == machine => {
                 last = None; // the machine of this name is a new one
-                v.running(&machine).await
+                running(v).await
             }
             Err(e) => {
                 return Err(format!(
@@ -322,32 +352,41 @@ async fn watch(raw: &[String]) -> Res<()> {
                 .into());
             }
         },
-        (Ok(v), None) => v.running(&machine).await,
+        (Ok(v), None) => running(v).await,
         (Err(e), _) => Err(format!("the virtax API does not answer: {e}").into()),
     };
     let ip: IpAddr = match a.flag("address") {
         Some(ip) => ip.parse()?,
-        None => virt::address(found.as_ref().map_err(|e| e.to_string())?)?,
+        None => virt::address(&found.as_ref().map_err(|e| e.to_string())?[0])?,
     };
-    let (id, name) = found.as_ref().map_or((String::new(), machine.clone()), |m| (m.id.to_string(), m.name.clone()));
+    let (id, name) =
+        found.as_ref().map_or((String::new(), machine.clone()), |all| (virt::id(all), all[0].name.clone()));
     let addr = SocketAddr::new(ip, port);
+    let others = found.iter().flatten().skip(1).map(virt::address).collect::<Res<Vec<IpAddr>>>()?;
     let (key, given) = match (a.flag("clock-key"), &virt, &found) {
         (Some(file), ..) => (Some(key_in(Path::new(file))?.ok_or(format!("{file} is not there, or empty"))?), false),
-        (None, Ok(v), Ok(m)) => clock_service(v, m, &machine, SocketAddr::new(ip, clock_port), &dir).await?,
+        (None, Ok(v), Ok(all)) => {
+            let (mut key, mut given) = (None, false);
+            for ((m, name), ip) in all.iter().zip(&names).zip([ip].iter().chain(&others)) {
+                let (its, now) = clock_service(v, m, name, SocketAddr::new(*ip, clock_port), &dir).await?;
+                (key, given) = (its, given || now);
+            }
+            (key, given)
+        }
         _ => (key_in(&dir.join(KEY))?, false),
     };
-    let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4).keyed(key.map(Arc::from));
+    let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4).keyed(key.map(Arc::from)).like(ip, &others, 4);
     // One that virtax has only just been asked to start needs a moment.
     let until = Instant::now() + if given { STARTS } else { Duration::ZERO };
     let read = loop {
-        match clock.read().await {
+        match clock.all_answer().await {
             Err(_) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(200)).await,
             read => break read,
         }
     };
     let skew = read.map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
         - gate::now();
-    let of_old = clock.like(ip, 4);
+    let of_old = clock.again(4);
     let up = gate::Upstream::new(name.clone(), id, addr, clock);
     let (journal, tail) = journal::Journal::open(&dir, &name, &up.is(), &addr.to_string())?;
     if let Ok(v) = &mut virt {
@@ -360,20 +399,18 @@ async fn watch(raw: &[String]) -> Res<()> {
             eprintln!("uchron: {name} answers in the place of {machine} since an earlier swap");
         }
         if let Some(old) = l.replaced
-            && let Ok(m) = v.runs(&old.id).await
+            && let Ok(all) = v.runs(&old.id).await
         {
             let from = l.from.filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
             eprintln!("uchron: {} waits for undo or keep", old.name);
-            let addr = SocketAddr::new(virt::address(&m)?, port);
-            let clock = of_old.like(addr.ip(), 4);
+            let ips = all.iter().map(virt::address).collect::<Res<Vec<IpAddr>>>()?;
+            let addr = SocketAddr::new(ips[0], port);
+            let clock = of_old.like(ips[0], &ips[1..], 4);
             let tokens = old.tokens;
             let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
             *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
             // The machine that took its place got its way out, and it got none itself. Any other net it has stays shut.
-            let mut ways = v.ways_out(&old.id).await?;
-            if let (Some(shut), Some((_, egress))) = (ways.first_mut(), v.ways_out(&up.id).await?.into_iter().next()) {
-                shut.1 = egress;
-            }
+            let ways = virt::open_as(v.ways_out(&old.id).await?, &v.ways_out(&up.id).await?);
             kept = Some(flow::Kept { old, from, ways, owed: l.owed });
         }
     }
@@ -394,8 +431,9 @@ async fn watch(raw: &[String]) -> Res<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     control::listen(gate.clone(), flow.clone(), &dir.join("control.sock"))?;
     eprintln!(
-        "uchron {}: watching {name} at {addr}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
+        "uchron {}: watching {name} at {addr}{}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
         env!("CARGO_PKG_VERSION"),
+        names[1..].iter().map(|other| format!(" with {other}")).collect::<String>(),
         gate.journal_path().display(),
         if flow.is_some() { format!(", each twin on a network of its own, {twins_net}-…") } else { String::new() }
     );
@@ -604,13 +642,13 @@ fn asking(a: &Args) -> Res<Value> {
     };
     Ok(json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
-        "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with,
+        "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with, "in": a.flag("in"),
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
     }))
 }
 
 async fn patch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw, &["from", "attack", "accept", "swap", "with", "at-once", "anew", "json"], 1, true)?;
+    let a = Args::parse(raw, &["from", "attack", "accept", "swap", "with", "in", "at-once", "anew", "json"], 1, true)?;
     let machine = a.word(0, "machine")?;
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
@@ -665,7 +703,7 @@ async fn mend(raw: &[String]) -> Res<()> {
     };
     let name = Path::new(script).file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let mut put_in = format!("uchron patch {machine} --from {}", r["point"].as_str().unwrap_or("?"));
-    for flag in ["data", "attack", "accept", "at-once"] {
+    for flag in ["data", "attack", "accept", "in", "at-once"] {
         if let Some(v) = a.flag(flag) {
             put_in.push_str(&format!(" --{flag} {}", quoted(v)));
         }

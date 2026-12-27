@@ -313,7 +313,7 @@ def build():
     crowd((ip, 80), 12, 0.2, 0, ledger)
     time.sleep(60)
     log("warm:", ledger.requests, "requests,", len(ledger.promised), "orders,", len(ledger.failed), "failed", ledger.failed[:3])
-    keep_as(STORE, parent)
+    keep_as((STORE, parent))
 
 
 def measured(name, address, shoppers, seconds, pause, seed):

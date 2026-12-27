@@ -115,6 +115,7 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         attacking,
         with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
         accepting,
+        inside: v["in"].as_str().map(str::to_string),
         anew: v["anew"] == true,
         at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),

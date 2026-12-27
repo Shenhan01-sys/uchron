@@ -718,6 +718,7 @@ async fn history(seed: u64) -> Outcome {
         attacking: String::new(),
         command: String::new(),
         with: Vec::new(),
+        inside: None,
         at_once: 4,
         anew: false,
     };

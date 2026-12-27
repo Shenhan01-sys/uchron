@@ -284,6 +284,7 @@ fn looking(point: String, at_once: usize) -> PatchAsk {
         attacking: none(),
         command: String::new(),
         with: Vec::new(),
+        inside: None,
         at_once,
         anew: false,
     }

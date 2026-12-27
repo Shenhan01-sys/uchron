@@ -4,6 +4,7 @@
 //! The gate never writes its own clock down as the server's: a virtax capture pauses the machine, and its clock comes
 //! back tens of milliseconds off. Only the machine can say what time it wrote into its data.
 
+use futures_util::future::{join_all, try_join_all};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -26,18 +27,20 @@ const LAST: f64 = 7_258_118_400.0;
 /// No answer is longer.
 const LINE: u64 = 200;
 
-/// A few open lines to the helper, used in turn, so that requests side by side do not queue for the time.
+/// A few open lines to the helper, used in turn, so that requests side by side do not queue for the time. Where several
+/// machines belong together, the first one's clock is read, and all of them are set.
 pub struct Clock {
     addr: SocketAddr,
     lines: Vec<Mutex<Option<BufStream<TcpStream>>>>,
     next: AtomicUsize,
     key: Option<Arc<str>>,
+    others: Vec<Clock>,
 }
 
 impl Clock {
     pub fn new(addr: SocketAddr, lines: usize) -> Self {
         let lines = (0..lines.max(1)).map(|_| Mutex::new(None)).collect();
-        Clock { addr, lines, next: AtomicUsize::new(0), key: None }
+        Clock { addr, lines, next: AtomicUsize::new(0), key: None, others: Vec::new() }
     }
 
     pub fn keyed(mut self, key: Option<Arc<str>>) -> Self {
@@ -45,9 +48,21 @@ impl Clock {
         self
     }
 
-    /// The clock of another machine with the same helper in it: a twin has everything the machine had.
-    pub fn like(&self, ip: IpAddr, lines: usize) -> Self {
-        Clock::new(SocketAddr::new(ip, self.addr.port()), lines).keyed(self.key.clone())
+    /// The clock of another machine with the same helper in it, and of those that belong to it: a twin has everything the
+    /// machine had.
+    pub fn like(&self, ip: IpAddr, others: &[IpAddr], lines: usize) -> Self {
+        let one = |ip: &IpAddr| Clock::new(SocketAddr::new(*ip, self.addr.port()), lines).keyed(self.key.clone());
+        Clock { others: others.iter().map(one).collect(), ..one(&ip) }
+    }
+
+    /// The same clocks, by so many lines of their own.
+    pub fn again(&self, lines: usize) -> Self {
+        let others: Vec<IpAddr> = self.others.iter().map(|c| c.addr.ip()).collect();
+        self.like(self.addr.ip(), &others, lines)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Clock> {
+        [self].into_iter().chain(&self.others)
     }
 
     /// Seconds since the epoch, by the machine's wall clock.
@@ -57,20 +72,26 @@ impl Clock {
         secs.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}")))
     }
 
+    /// The same, once every one of the helpers answers.
+    pub async fn all_answer(&self) -> io::Result<f64> {
+        try_join_all(self.others.iter().map(Clock::read)).await?;
+        self.read().await
+    }
+
     /// Sets the machine's wall clock; with `hold` it stays there until the next call.
     pub async fn set(&self, secs: f64, hold: bool) -> io::Result<()> {
-        let answer = self.ask(&format!("{} {secs:.6}", if hold { "T" } else { "L" })).await?;
-        if answer.trim() == "ok" {
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}")))
+        let line = format!("{} {secs:.6}", if hold { "T" } else { "L" });
+        let said = try_join_all(self.all().map(|clock| clock.ask(&line))).await?;
+        match said.iter().find(|answer| answer.trim() != "ok") {
+            None => Ok(()),
+            Some(answer) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}"))),
         }
     }
 
     /// Tells the helper that a point of its machine is about to be taken, or that it was. An older one does not know what
     /// that is, and can do without.
     pub async fn point(&self, begins: bool) {
-        let _ = self.ask(if begins { "P 1" } else { "P 0" }).await;
+        join_all(self.all().map(|clock| clock.ask(if begins { "P 1" } else { "P 0" }))).await;
     }
 
     async fn ask(&self, line: &str) -> io::Result<String> {
@@ -110,4 +131,53 @@ async fn exchange(s: &mut BufStream<TcpStream>, line: &str) -> io::Result<String
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "it hung up: is the key another one?"));
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as Slot;
+    use tokio::net::TcpListener;
+
+    /// A helper that writes down what it is told, and tells this time.
+    async fn helper(ip: &str, port: u16, tells: &'static str) -> (SocketAddr, Arc<Slot<Vec<String>>>) {
+        let (at, told) = (TcpListener::bind((ip, port)).await.unwrap(), Arc::<Slot<Vec<String>>>::default());
+        let (addr, says) = (at.local_addr().unwrap(), told.clone());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = at.accept().await {
+                let (mut s, says) = (BufStream::new(s), says.clone());
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    while s.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                        let asked = std::mem::take(&mut line).trim().to_string();
+                        let answer = if asked.starts_with('B') { tells } else { "ok" };
+                        if !asked.starts_with('K') {
+                            s.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+                            s.flush().await.unwrap();
+                        }
+                        says.lock().unwrap().push(asked);
+                    }
+                });
+            }
+        });
+        (addr, told)
+    }
+
+    #[tokio::test]
+    async fn the_clocks_of_machines_that_belong_together_are_set_together_and_the_first_is_read() {
+        let (shop, by_shop) = helper("127.0.0.1", 0, "100.5").await;
+        let here = Clock::new(shop, 2).keyed(Some("secret".into()));
+        here.set(7.0, true).await.unwrap();
+        assert_eq!(*by_shop.lock().unwrap(), ["K secret", "T 7.000000"], "one that is alone");
+        // Another address of this machine, where there is one. Elsewhere nothing can be tried.
+        let Ok(there) = TcpListener::bind(("127.0.0.2", shop.port())).await else { return };
+        drop(there);
+        let (db, by_db) = helper("127.0.0.2", shop.port(), "200.5").await;
+        let both = here.like(shop.ip(), &[db.ip()], 1).again(1);
+        assert_eq!((both.read().await.unwrap(), both.all_answer().await.unwrap()), (100.5, 100.5));
+        both.set(9.5, false).await.unwrap();
+        both.point(true).await;
+        assert_eq!(*by_db.lock().unwrap(), ["K secret", "B 0", "L 9.500000", "P 1"]);
+        assert!(by_shop.lock().unwrap().ends_with(&["L 9.500000".into(), "P 1".into()]));
+    }
 }

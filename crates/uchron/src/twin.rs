@@ -720,9 +720,9 @@ impl Twin {
         }
     }
 
-    /// Asks its clock as this one is asked, of a machine with the same helper in it.
-    pub fn told_the_time_like(mut self, clock: &Clock) -> Self {
-        self.clock = clock.like(self.addr.ip(), 1);
+    /// Told the time by these, which are its own machine's and those of the machines that belong to it.
+    pub fn timed_by(mut self, clock: Clock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -2482,7 +2482,7 @@ impl Twin {
 
     /// The machine as the gate's upstream, with the tokens it gave in place of the earlier machine's.
     pub fn upstream(&self) -> Arc<Upstream> {
-        let clock = self.clock.like(self.addr.ip(), 4);
+        let clock = self.clock.again(4);
         let up = Upstream::new(self.name.clone(), self.id.clone(), self.addr, clock);
         *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = self.tokens();
         Arc::new(up)

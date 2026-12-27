@@ -1,7 +1,12 @@
 //! Everything uchron asks of virtax, through its Rust SDK: find a machine, take a point of it, give birth to a twin
 //! from a point on a network it cannot leave, run a command inside, and clear the twin away.
+//!
+//! An application may live in several machines, one that visitors reach and others that it asks: a database. They are
+//! taken, born, swapped and cleared away together, and have one id together: `mch_…+mch_…`, the one that visitors reach
+//! first. A point of all of them has one like it. Nobody but this file looks into such an id.
 
 use crate::Res;
+use futures_util::future::join_all;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -14,7 +19,7 @@ use std::{
 };
 use tokio_stream::StreamExt;
 use virtax::{
-    Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, UsesService, Written,
+    Arrival, Client, Egress, Ended, Exec, Machine, Net, Point, PointState, RemoveDisks, Typed, UsesService, Written,
 };
 
 /// How long virtax may take over a point, while visitors wait; over a twin; and over clearing a machine away.
@@ -23,7 +28,10 @@ const TWIN: Duration = Duration::from_secs(120);
 const CLEAR: Duration = Duration::from_secs(60);
 
 /// The one net a twin has.
-pub const TWIN_NET: &str = "eth0";
+const TWIN_NET: &str = "eth0";
+
+/// What stands between the ids of machines that belong together.
+const AND: &str = "+";
 
 /// What the clock helper is called in the cluster's configuration, when its operator offers it.
 pub const CLOCK_SERVICE: &str = "uchron-clock";
@@ -38,6 +46,9 @@ pub struct Virt {
     nets: String,
     client: Client,
     passing: Passing,
+    /// What the machines are called that belong together, the one that visitors reach first; or nothing when there is only
+    /// that one.
+    together: Vec<String>,
 }
 
 /// The names of the twins that are only there for a flow, kept in a file next to the journal. A name is written down
@@ -72,18 +83,63 @@ impl Passing {
     }
 }
 
-/// The nets of a machine, and what it may send to the outside through each.
-pub type WaysOut = Vec<(String, Egress)>;
+/// A net of a machine, and what may leave it there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Way {
+    /// Which of the machines that belong together.
+    machine: usize,
+    net: String,
+    egress: Egress,
+}
+
+/// Every net of machines that belong together. The first of each machine is the one it is reached by.
+pub type WaysOut = Vec<Way>;
 
 /// The same nets, with nothing allowed out.
 pub fn shut(ways: &WaysOut) -> WaysOut {
-    ways.iter().map(|(net, _)| (net.clone(), Egress::Nothing)).collect()
+    ways.iter().map(|way| Way { egress: Egress::Nothing, ..way.clone() }).collect()
+}
+
+fn firsts(ways: &WaysOut) -> impl Iterator<Item = &Way> {
+    ways.iter().enumerate().filter(|(i, way)| ways[..*i].iter().all(|w| w.machine != way.machine)).map(|(_, way)| way)
+}
+
+/// What twins get that take the place of the machines with these ways: each the first way of its own.
+pub fn for_twins(ways: &WaysOut) -> WaysOut {
+    firsts(ways).map(|way| Way { net: TWIN_NET.to_string(), ..way.clone() }).collect()
+}
+
+/// These nets again, open where those of the machines are that took their place. Whatever else they have stays shut.
+pub fn open_as(shut: WaysOut, theirs: &WaysOut) -> WaysOut {
+    let first: Vec<Way> = firsts(&shut).cloned().collect();
+    let opened = |way: Way| match firsts(theirs).find(|w| w.machine == way.machine && first.contains(&way)) {
+        Some(theirs) => Way { egress: theirs.egress.clone(), ..way },
+        None => way,
+    };
+    shut.into_iter().map(opened).collect()
+}
+
+/// The machines, or the points, that this id is of.
+fn each(id: &str) -> impl Iterator<Item = &str> {
+    id.split(AND)
+}
+
+/// The id of these machines together, the one that visitors reach first.
+pub fn id(machines: &[Machine]) -> String {
+    machines.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(AND)
+}
+
+/// Whether all of a point is there.
+pub fn there(points: &HashSet<String>, id: &str) -> bool {
+    each(id).all(|point| points.contains(point))
 }
 
 /// A twin as virtax made it.
 pub struct Born {
     pub id: String,
     pub ip: IpAddr,
+    /// Where the machines are that were born with it.
+    pub others: Vec<IpAddr>,
     /// Whether every net of it may send nothing to the outside, as the API reads it back.
     pub shut_in: bool,
 }
@@ -113,7 +169,8 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
-        Ok(Virt { nets: format!("{nets}-"), client: Client::from_env().await?, passing: Passing::default() })
+        let (nets, client) = (format!("{nets}-"), Client::from_env().await?);
+        Ok(Virt { nets, client, passing: Passing::default(), together: Vec::new() })
     }
 
     /// One that nobody answers, for tests of what needs none.
@@ -121,13 +178,40 @@ impl Virt {
     pub async fn nowhere() -> Self {
         let key: virtax::ApiKey = "none".parse().unwrap();
         let client = Client::connect(&"127.0.0.1".parse().unwrap(), key).await.unwrap();
-        Virt { nets: "none-".into(), client, passing: Passing::default() }
+        Virt { nets: "none-".into(), client, passing: Passing::default(), together: Vec::new() }
     }
 
     /// Writes down in this folder, from now on, which twins are only passing, and reads what an earlier gate wrote there.
     pub fn remember_in(&mut self, dir: &Path) -> Res<()> {
         self.passing = Passing::at(dir).map_err(|e| format!("{}: {e}", dir.join("twins").display()))?;
         Ok(())
+    }
+
+    /// From now on the first of these machines never goes anywhere without the others.
+    pub fn belong_together(&mut self, names: Vec<String>) {
+        self.together = names;
+    }
+
+    /// What the machines of a twin are called, or their points, when the first is called this: `shop-control-3` and
+    /// `db-control-3`.
+    fn called(&self, name: &str) -> Vec<String> {
+        let Some((first, others)) = self.together.split_first() else { return vec![name.to_string()] };
+        let rest = name.strip_prefix(first.as_str()).unwrap_or(name);
+        [name.to_string()].into_iter().chain(others.iter().map(|other| format!("{other}{rest}"))).collect()
+    }
+
+    /// The machine called this, of these that belong together; without a name, the one that visitors reach.
+    pub fn one_of<'a>(&self, machines: &'a str, name: Option<&str>) -> Res<&'a str> {
+        let at = match name {
+            None => 0,
+            Some(name) => self.together.iter().position(|known| known == name).ok_or_else(|| {
+                let known = self.together.join(", ");
+                format!(
+                    "{name} is no machine that this gate takes along, only {known}; uchron watch --with {name} would"
+                )
+            })?,
+        };
+        each(machines).nth(at).ok_or_else(|| format!("{machines} is one machine").into())
     }
 
     /// Whether the cluster offers uchron's clock helper as a guest service, and may put it into this machine.
@@ -160,7 +244,13 @@ impl Virt {
 
     /// This twin takes the machine's place, and is passing no more. Called before it does.
     pub fn keep(&self, name: &str) -> Res<()> {
-        self.passing.change(|names| names.remove(name)).map_err(|e| format!("{name} could not be kept: {e}").into())
+        let ours = self.called(name);
+        let kept = self.passing.change(|names| {
+            let before = names.len();
+            names.retain(|name| !ours.contains(name));
+            names.len() < before
+        });
+        kept.map_err(|e| format!("{name} could not be kept: {e}").into())
     }
 
     /// Clears away the networks of twins that were never born, or are gone.
@@ -198,15 +288,40 @@ impl Virt {
         Ok(all.into_iter().filter(|m| wanted(&m.name)).map(|m| (m.id.to_string(), m.name)).collect())
     }
 
-    /// The machine with this id, when it runs.
-    pub async fn runs(&self, id: &str) -> Res<Machine> {
-        let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
-        if m.phase.to_string() == "running" { Ok(m) } else { Err(format!("{} is {}", m.name, m.phase).into()) }
+    /// The machines with this id, when all of them run.
+    pub async fn runs(&self, id: &str) -> Res<Vec<Machine>> {
+        let mut all = Vec::new();
+        for id in each(id) {
+            let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
+            if m.phase.to_string() != "running" {
+                return Err(format!("{} is {}", m.name, m.phase).into());
+            }
+            all.push(m);
+        }
+        Ok(all)
+    }
+
+    /// Takes a point of all machines with this id at once, and waits until all of it is ready. Nobody may ask them
+    /// anything meanwhile, or one of them may hold what another has not heard of.
+    pub async fn capture(&self, machines: &str, name: &str) -> Res<String> {
+        let names = self.called(name);
+        let taken = join_all(each(machines).zip(&names).map(|(machine, name)| self.capture_one(machine, name))).await;
+        let (ready, failed): (Vec<_>, Vec<_>) = taken.into_iter().partition(Result::is_ok);
+        let ready = ready.into_iter().flatten().collect::<Vec<String>>().join(AND);
+        match failed.into_iter().find_map(Result::err) {
+            None => Ok(ready),
+            Some(why) => {
+                if !ready.is_empty() {
+                    let _ = self.forget(&ready).await;
+                }
+                Err(why)
+            }
+        }
     }
 
     /// Takes a point and waits until it is ready: only then is the instant it holds certain. A point that takes too
     /// long is given up, because every visitor waits for it.
-    pub async fn capture(&self, machine: &str, name: &str) -> Res<String> {
+    async fn capture_one(&self, machine: &str, name: &str) -> Res<String> {
         let machine = self.client.machine(machine.parse::<virtax::MachineId>()?);
         let point = match within(POINT, "the point", machine.capture().name(name).wait()).await {
             Ok(point) => point,
@@ -228,10 +343,10 @@ impl Virt {
 
     /// A point of a twin, for others to be born from. Like the twin it is only passing, and its name is written down.
     pub async fn halfway(&self, twin: &str, name: &str) -> Res<String> {
-        self.passing.change(|names| names.insert(name.to_string()))?;
+        self.passes(name)?;
         let point = self.capture(twin, name).await;
         if point.is_err() {
-            self.passing.change(|names| names.remove(name))?;
+            self.keep(name)?;
         }
         point
     }
@@ -239,7 +354,16 @@ impl Virt {
     /// Lets go of such a point when no twin is left that was born from it.
     pub async fn forget_halfway(&self, point: &str, name: &str) -> Res<()> {
         self.forget(point).await?;
-        Ok(self.passing.change(|names| names.remove(name))?)
+        self.keep(name)
+    }
+
+    /// Writes down that what is called this is only there for a flow.
+    fn passes(&self, name: &str) -> io::Result<()> {
+        let ours = self.called(name);
+        self.passing.change(|names| {
+            names.extend(ours);
+            true
+        })
     }
 
     /// Lets go of points of twins that nobody needs any more.
@@ -259,11 +383,15 @@ impl Virt {
 
     /// Lets go of a point. One that is gone already is no failure.
     pub async fn forget(&self, point: &str) -> Res<()> {
-        let id: virtax::PointId = point.parse()?;
-        match within(CLEAR, "letting go of a point", self.client.point(id).remove()).await {
-            Err(e) if self.points().await?.contains(point) => Err(e),
-            _ => Ok(()),
+        for one in each(point) {
+            let id: virtax::PointId = one.parse()?;
+            if let Err(e) = within(CLEAR, "letting go of a point", self.client.point(id).remove()).await
+                && self.points().await?.contains(one)
+            {
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
     /// The pool's size, how much of it is used, and what virtax keeps for what is new.
@@ -275,31 +403,85 @@ impl Virt {
 
     /// A machine that carries on from the point, on its own copy of the point's boot disk, and unable to send anything
     /// out. It has a network to itself: a twin that patches are tried on, or an agent looks around in, must not reach
-    /// another, and least of all one that answers visitors since a swap. A twin that fails halfway is cleared away,
-    /// disk, network and all.
+    /// another, and least of all one that answers visitors since a swap. Where several machines belong together, all of
+    /// them are born, and that network is theirs. A twin that fails halfway is cleared away, disk, network and all.
     pub async fn twin(&self, point: &str, name: &str) -> Res<Born> {
-        if !self.named(|n| n == name).await?.is_empty() {
+        let (names, points) = (self.called(name), each(point).collect::<Vec<_>>());
+        if points.len() != names.len() {
+            return Err(format!("{point} is not of {}: another watch took it", names.join(" and ")).into());
+        }
+        if let Some((_, name)) = self.named(|n| names.iter().any(|name| name == n)).await?.first() {
             return Err(format!("there is a machine named {name} already").into());
         }
-        self.passing.change(|names| names.insert(name.to_string())).map_err(|e| format!("{name} is not born: {e}"))?;
+        self.passes(name).map_err(|e| format!("{name} is not born: {e}"))?;
         let network = within(CLEAR, "a network", self.client.networks().create().name(format!("{}{name}", self.nets)));
         let network = network.await?.id;
-        let born = self.born(point, name, &network).await;
-        if born.is_err() {
-            let _ = self.client.network(network).remove().await;
+        let born = join_all(points.iter().zip(&names).map(|(point, name)| self.born(point, name, &network))).await;
+        let (alive, dead): (Vec<_>, Vec<_>) = born.into_iter().partition(Result::is_ok);
+        let alive: Vec<Born> = alive.into_iter().flatten().collect();
+        let id = alive.iter().map(|b| b.id.as_str()).collect::<Vec<_>>().join(AND);
+        let why = match dead.into_iter().find_map(Result::err) {
+            Some(why) => why,
+            None => match self.hang_up(&id, &points).await {
+                Ok(()) => {
+                    let shut_in = alive.iter().all(|b| b.shut_in);
+                    let mut all = alive.into_iter().map(|b| b.ip);
+                    let ip = all.next().ok_or("a twin was not born")?;
+                    return Ok(Born { id, ip, others: all.collect(), shut_in });
+                }
+                Err(why) => why,
+            },
+        };
+        if !id.is_empty() {
+            self.remove(&id).await;
         }
-        born
+        let _ = self.client.network(network).remove().await;
+        Err(why)
+    }
+
+    /// A connection that was open between the machines when the point was taken is still open in the memory of each, to an
+    /// address that nobody has on the new network. Whoever waits for an answer there waits for minutes. So each of them
+    /// gets the old addresses itself: there nobody knows of these connections, which ends them at once, and the
+    /// application connects anew, to a name.
+    async fn hang_up(&self, machines: &str, points: &[&str]) -> Res<()> {
+        if points.len() < 2 {
+            return Ok(());
+        }
+        let mut old = Vec::new();
+        for point in points {
+            let p = within(CLEAR, "a look at the point", self.client.point(point.parse::<virtax::PointId>()?).get())
+                .await?;
+            old.extend(p.shape.nets().filter_map(|n| n.address.clone()));
+        }
+        let old: Vec<IpAddr> = old.iter().filter_map(|a| a.split('/').next()?.parse().ok()).collect();
+        let add = old.iter().map(|ip| format!("ip address add {ip} dev lo")).collect::<Vec<_>>().join("; ");
+        for (code, said) in
+            join_all(each(machines).map(|m| self.exec(m, &add, None))).await.into_iter().collect::<Res<Vec<_>>>()?
+        {
+            // That it has one of them already is no failure.
+            if code == Some(127) || code.is_none() {
+                return Err(
+                    format!("a twin's connections from before the point cannot be ended: {}", said.trim()).into()
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn born(&self, point: &str, name: &str, network: &virtax::NetworkId) -> Res<Born> {
         let point: virtax::PointId = point.parse()?;
         let disk = within(TWIN, "a copy of the point's disk", self.client.point(point.clone()).boot_disk()).await?;
-        let net = Net::new(TWIN_NET, network.clone()).egress(Egress::Nothing);
+        let mut net = Net::new(TWIN_NET, network.clone()).egress(Egress::Nothing);
+        if !self.together.is_empty() {
+            let of: Point = within(CLEAR, "a look at the point", self.client.point(point.clone()).get()).await?;
+            let names = of.shape.nets().flat_map(|n| n.names.clone()).collect::<BTreeSet<String>>();
+            net = names.into_iter().fold(net, Net::found_as);
+        }
         let made = self.client.machines().create_from_point(point, disk.id.clone()).name(name).net(net).wait();
         let made = within(TWIN, &format!("the birth of {name}"), made).await;
         let born = match made {
             Ok(Arrival::Arrived(m)) => match (address(&m), self.shut_in(m.id.as_ref()).await) {
-                (Ok(ip), Ok(shut_in)) => return Ok(Born { id: m.id.to_string(), ip, shut_in }),
+                (Ok(ip), Ok(shut_in)) => return Ok(Born { id: m.id.to_string(), ip, others: Vec::new(), shut_in }),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             },
             Ok(other) => Err(format!("{name} did not come up: {:?}", other.machine().phase).into()),
@@ -318,29 +500,34 @@ impl Virt {
         born
     }
 
-    pub async fn shut_in(&self, machine: &str) -> Res<bool> {
+    async fn shut_in(&self, machine: &str) -> Res<bool> {
         let m = self.client.machine(machine.parse::<virtax::MachineId>()?).get().await?;
         Ok(m.shape.nets().all(|n| matches!(n.egress, Egress::Nothing)))
     }
 
-    /// The net visitors reach the machine by comes first.
-    pub async fn ways_out(&self, machine: &str) -> Res<WaysOut> {
-        let m = self.client.machine(machine.parse::<virtax::MachineId>()?).get().await?;
-        let mut nets: Vec<&Net> = m.shape.nets().collect();
-        nets.sort_by_key(|n| n.address.is_none());
-        Ok(nets.into_iter().map(|n| (n.name.clone(), n.egress.clone())).collect())
+    /// The net a machine is reached by comes first.
+    pub async fn ways_out(&self, machines: &str) -> Res<WaysOut> {
+        let mut all = Vec::new();
+        for (machine, id) in each(machines).enumerate() {
+            let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
+            let mut nets: Vec<&Net> = m.shape.nets().collect();
+            nets.sort_by_key(|n| n.address.is_none());
+            all.extend(nets.into_iter().map(|n| Way { machine, net: n.name.clone(), egress: n.egress.clone() }));
+        }
+        Ok(all)
     }
 
-    /// Changes what a running machine may send to the outside.
-    pub async fn let_out(&self, machine: &str, ways: WaysOut) -> Res<()> {
-        let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
-        for (net, egress) in ways {
-            within(CLEAR, "changing a machine's way out", handle.egress(&net, egress)).await?;
+    /// Changes what running machines may send to the outside.
+    pub async fn let_out(&self, machines: &str, ways: WaysOut) -> Res<()> {
+        let ids: Vec<&str> = each(machines).collect();
+        for Way { machine, net, egress } in ways {
+            let id = ids.get(machine).ok_or("there is no such machine to let out")?.parse::<virtax::MachineId>()?;
+            within(CLEAR, "changing a machine's way out", self.client.machine(id).egress(&net, egress)).await?;
         }
         Ok(())
     }
 
-    /// Puts a file into a folder inside the machine.
+    /// Puts a file into a folder inside the machine, or the one that visitors reach.
     pub async fn put(&self, machine: &str, folder: &str, name: &str, bytes: &[u8]) -> Res<()> {
         let receive = Exec::new(["sh", "-c", r#"mkdir -p "$1" && cat >"$1/$2""#, "sh", folder, name]);
         let typed = bytes.chunks(CHUNK).map(|c| Typed::Chunk(c.to_vec())).chain([Typed::End]).collect();
@@ -357,7 +544,7 @@ impl Virt {
     }
 
     async fn run(&self, machine: &str, exec: Exec, typed: Vec<Typed>) -> Res<(Option<i32>, String)> {
-        let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
+        let handle = self.client.machine(self.one_of(machine, None)?.parse::<virtax::MachineId>()?);
         let mut out = handle.exec(exec, tokio_stream::iter(typed)).await?;
         let (mut said, mut code) = (Vec::new(), None);
         while let Some(written) = out.next().await {
@@ -376,32 +563,75 @@ impl Virt {
         Ok((code, String::from_utf8_lossy(&said).into_owned()))
     }
 
-    /// Stops a machine and removes it with its disks, and the network it had to itself. Failures are only reported:
-    /// clearing away never stops the flow.
-    pub async fn remove(&self, machine: &str) -> Option<String> {
-        let id: virtax::MachineId = machine.parse().ok()?;
-        let handle = self.client.machine(id);
-        let seen = handle.get().await.ok();
-        let nets: Vec<virtax::NetworkId> =
-            seen.iter().flat_map(|m| m.shape.nets().map(|n| n.network.clone()).collect::<Vec<_>>()).collect();
-        let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
-        let gone = within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All)).await;
+    /// Stops machines and removes them with their disks, and the network they had to themselves. Failures are only
+    /// reported: clearing away never stops the flow.
+    pub async fn remove(&self, machines: &str) -> Option<String> {
+        let gone = join_all(each(machines).map(|machine| self.remove_one(machine))).await;
+        let (nets, why): (Vec<_>, Vec<_>) = gone.into_iter().unzip();
+        let why: Vec<String> = why.into_iter().flatten().collect();
+        let nets: HashSet<virtax::NetworkId> = nets.into_iter().flatten().collect();
         for net in nets {
             let handle = self.client.network(net);
-            if gone.is_ok() && handle.get().await.is_ok_and(|n| n.name.starts_with(&self.nets)) {
+            if why.is_empty() && handle.get().await.is_ok_and(|n| n.name.starts_with(&self.nets)) {
                 let _ = handle.remove().await;
             }
         }
+        (!why.is_empty()).then(|| why.join("; "))
+    }
+
+    /// The networks that the machine was on, and why it is still there when it is.
+    async fn remove_one(&self, machine: &str) -> (Vec<virtax::NetworkId>, Option<String>) {
+        let handle = self.client.machine(virtax::MachineId::from(machine));
+        let seen = handle.get().await.ok();
+        let nets = seen.iter().flat_map(|m| m.shape.nets().map(|n| n.network.clone()).collect::<Vec<_>>()).collect();
+        let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
+        let gone = within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All)).await;
         if gone.is_ok() {
             let _ = self.passing.change(|names| seen.is_some_and(|m| names.remove(&m.name)));
         }
-        gone.err().map(|e| e.to_string())
+        (nets, gone.err().map(|e| e.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn machines_that_belong_together_go_by_one_id_and_are_called_alike() {
+        let mut v = Virt::nowhere().await;
+        assert_eq!(v.called("shop-control-3"), ["shop-control-3"]);
+        assert_eq!(v.one_of("mch_a", None).unwrap(), "mch_a");
+        assert!(v.one_of("mch_a", Some("db")).unwrap_err().to_string().contains("--with db"));
+        v.belong_together(vec!["shop".into(), "db".into()]);
+        assert_eq!(v.called("shop-control-3"), ["shop-control-3", "db-control-3"]);
+        let of = |name: Option<&str>| v.one_of("mch_a+mch_b", name).map_err(|e| e.to_string());
+        assert_eq!((of(None), of(Some("shop")), of(Some("db"))), (Ok("mch_a"), Ok("mch_a"), Ok("mch_b")));
+        assert!(of(Some("mail")).unwrap_err().contains("only shop, db"));
+        assert!(v.one_of("mch_a", Some("db")).is_err(), "from before the two belonged together");
+        // What is written down of one is written down of both, and goes with both.
+        v.passes("shop-control-3").unwrap();
+        v.passes("shop-control-30").unwrap();
+        v.keep("shop-control-3").unwrap();
+        assert_eq!(v.leftovers().into_iter().collect::<Vec<_>>(), ["db-control-30", "shop-control-30"]);
+        let points = HashSet::from(["pnt_a".to_string(), "pnt_b".to_string()]);
+        assert!(there(&points, "pnt_a+pnt_b") && there(&points, "pnt_b") && !there(&points, "pnt_a+pnt_c"));
+    }
+
+    #[test]
+    fn each_machine_that_takes_a_place_gets_the_way_out_of_the_one_before_it() {
+        let way = |machine, net: &str, open| Way {
+            machine,
+            net: net.into(),
+            egress: if open { Egress::Everything } else { Egress::Nothing },
+        };
+        let was = vec![way(0, "eth0", true), way(0, "eth1", true), way(1, "lan", false)];
+        assert_eq!(for_twins(&was), [way(0, "eth0", true), way(1, "eth0", false)]);
+        assert_eq!(shut(&was), [way(0, "eth0", false), way(0, "eth1", false), way(1, "lan", false)]);
+        // A gate that starts again finds the old ones shut in, and reads what they had from those in their place.
+        let now = vec![way(0, "eth0", true), way(1, "eth0", false)];
+        assert_eq!(open_as(shut(&was), &now), [way(0, "eth0", true), way(0, "eth1", false), way(1, "lan", false)]);
+    }
 
     #[test]
     fn which_twins_are_only_passing_outlives_the_gate() {

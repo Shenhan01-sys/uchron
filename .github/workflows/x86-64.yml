@@ -113,7 +113,7 @@ jobs:
         if: matrix.kind != 'demo'
         run: |
           . ~/virtax-lab/env
-          python3 lab/${{ startsWith(matrix.kind, 'forge') && 'forge' || matrix.kind == 'store' && 'store' || 'box' }}.py build
+          python3 lab/${{ startsWith(matrix.kind, 'forge') && 'forge' || contains(fromJSON('["store", "pair"]'), matrix.kind) && matrix.kind || 'box' }}.py build
       - name: One round, ${{ matrix.kind }} ${{ matrix.seed }}
         if: matrix.kind != 'demo'
         run: |
