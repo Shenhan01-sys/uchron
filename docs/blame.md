@@ -38,5 +38,8 @@ the test: another twin lives through the same history without that one request, 
 - **It says so when it does not know**: when nobody was ever shown the text, when a twin with every request never shows it
   (then it did not come through the gate), when it came only because time went on, and when the oldest point has it already.
 
+One thing it cannot tell: when an old page is kept for ever, until somebody's request has it made anew, that request is
+named, and not the one that did it before.
+
 It finds what made the page so, and does not judge. If the owner wrote it, the owner's request is named. What the intruder
 did to get there, and what left no trace on any page, is for a person to find, with `uchron requests`.
