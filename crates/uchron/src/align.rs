@@ -2,11 +2,15 @@
 //!
 //! The shortest way from one long page to another takes a time that grows with their length times all that changed, and a
 //! clock that cuts it short finds more changes on a busy server than on an idle one. So only a stretch of at most
-//! [`SHORT`] words is compared like that, and [`WORK`] says how much of it there may be. Any other one is cut at what
-//! stands exactly once on both sides, in the same order: first at lines, then at tags, then at the parts of a list, then
-//! at words. What is left without any such thing in it has nothing in common worth telling, and is one change.
+//! [`SHORT`] words is compared like that, and [`WORK`] says how much of it there may be. Any other one is cut at what both
+//! sides have, in the same order: first at lines, then at tags, then at the parts of a list, then at words. What stands
+//! once on either side is what a cut is best made at. Where everything stands there often, as in a table of like rows,
+//! the lines are what is compared the exact way, or each is held against the one that comes as often before it.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Range,
+};
 
 /// So many words on both sides together are compared the exact way, which takes some milliseconds at most.
 const SHORT: usize = 4000;
@@ -16,6 +20,9 @@ const WORK: usize = 300_000_000;
 /// So many words that are the same on either side of a change are looked at with it. A row may be said to begin with its
 /// first word or with the last one of the row before, and this way it is always the same one.
 const AROUND: usize = 50;
+/// How often a stretch is cut again at what stands once on both sides only since the last cut. A page could be made to need
+/// that for every line.
+const AGAIN: usize = 16;
 /// Where a stretch may be cut, one after the other: behind any of these.
 const CUTS: [&[u8]; 4] = [b"\n", b">}", b">},; ", b""];
 
@@ -29,7 +36,7 @@ pub fn changes(a: &[&[u8]], b: &[&[u8]]) -> Vec<Change> {
 
 fn within(a: &[&[u8]], b: &[&[u8]], work: usize) -> Vec<Change> {
     let mut pages = Pages { a, b, work, changes: Vec::new() };
-    pages.between((0..a.len(), 0..b.len()), 0);
+    pages.between((0..a.len(), 0..b.len()), 0, 0);
     pages.changes
 }
 
@@ -41,7 +48,8 @@ struct Pages<'a> {
 }
 
 impl Pages<'_> {
-    fn between(&mut self, all: Change, mut cut: usize) {
+    /// Finds what changed in a stretch that may be cut at these, and was `again` and again already.
+    fn between(&mut self, all: Change, cut: usize, again: usize) {
         if self.exactly(&all) {
             return;
         }
@@ -53,22 +61,67 @@ impl Pages<'_> {
         if self.exactly(&(x.start - before..x.end + behind, y.start - before..y.end + behind)) {
             return;
         }
-        while cut < CUTS.len() && !x.is_empty() && !y.is_empty() {
-            let same = once_on_both_sides(self.a, self.b, &x, &y, CUTS[cut]);
-            if same.is_empty() {
-                cut += 1;
-                continue;
-            }
-            let (mut from, mut to) = (x.start, y.start);
-            for (p, q) in same {
-                self.between((from..p.start, to..q.start), cut);
-                (from, to) = (p.end, q.end);
-            }
-            return self.between((from..x.end, to..y.end), cut);
+        if x.is_empty() && y.is_empty() {
+            return;
         }
-        if !x.is_empty() || !y.is_empty() {
-            self.changes.push((x, y));
+        if cut == CUTS.len() || x.is_empty() || y.is_empty() {
+            return self.changes.push((x, y));
         }
+        let (old, new) = (parts(self.a, &x, CUTS[cut]), parts(self.b, &y, CUTS[cut]));
+        let mut same = if again < AGAIN { self.once(&old, &new) } else { Vec::new() };
+        let next = if same.is_empty() { (cut + 1, 0) } else { (cut, again + 1) };
+        if same.is_empty() {
+            same = self.often(&old, &new);
+        }
+        let (mut from, mut to) = (x.start, y.start);
+        for (p, q) in same.into_iter().chain([(x.end..x.end, y.end..y.end)]) {
+            if (from, to) != (p.start, q.start) {
+                self.between((from..p.start, to..q.start), next.0, next.1);
+            }
+            (from, to) = (p.end, q.end);
+        }
+    }
+
+    /// The parts that stand exactly once on both sides, as many as stand in the same order on both. One of nothing but
+    /// blanks says nothing.
+    fn once(&self, old: &[Range<usize>], new: &[Range<usize>]) -> Vec<Change> {
+        /// Where a part stands on either side, and whether it stands there once.
+        type Stands = [Option<(Range<usize>, bool)>; 2];
+        let mut all: HashMap<&[&[u8]], Stands> = HashMap::new();
+        for (side, (words, parts)) in [(self.a, old), (self.b, new)].into_iter().enumerate() {
+            for part in parts {
+                let stands = &mut all.entry(&words[part.clone()]).or_default()[side];
+                *stands = Some((part.clone(), stands.is_none()));
+            }
+        }
+        let once = |stands: Stands| match stands {
+            [Some((p, true)), Some((q, true))] => Some((p, q)),
+            _ => None,
+        };
+        let told = |part: &&[&[u8]]| part.iter().any(|word| !word.iter().all(u8::is_ascii_whitespace));
+        in_order(all.into_iter().filter(|(part, _)| told(part)).filter_map(|(_, stands)| once(stands)).collect())
+    }
+
+    /// The parts that both sides have, however often: the exact way when there is time for that, or else the first of its
+    /// kind for the first, the second for the second, as many as stand in the same order.
+    fn often(&mut self, old: &[Range<usize>], new: &[Range<usize>]) -> Vec<Change> {
+        let words = |words: &'_ [&'_ [u8]], parts: &[Range<usize>]| -> Vec<Vec<u8>> {
+            parts.iter().map(|part| words[part.clone()].concat()).collect()
+        };
+        let (a, b, all) = (words(self.a, old), words(self.b, new), old.len() + new.len());
+        if all * all <= self.work / 4 {
+            self.work -= all * all;
+            let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &a, &b);
+            let same = ops.iter().map(|op| op.as_tag_tuple()).filter(|(tag, ..)| *tag == similar::DiffTag::Equal);
+            return same.flat_map(|(_, x, y)| old[x].iter().cloned().zip(new[y].iter().cloned())).collect();
+        }
+        let (mut there, mut both): (HashMap<&[u8], VecDeque<usize>>, _) = (HashMap::new(), Vec::new());
+        a.iter().enumerate().for_each(|(i, part)| there.entry(part).or_default().push_back(i));
+        for (part, stands) in b.iter().zip(new) {
+            let first = there.get_mut(part.as_slice()).and_then(VecDeque::pop_front);
+            both.extend(first.map(|i| (old[i].clone(), stands.clone())));
+        }
+        in_order(both)
     }
 
     /// Compares a stretch the exact way, if it is short enough and there is time for it.
@@ -98,41 +151,22 @@ impl Pages<'_> {
     }
 }
 
-/// The parts that stand exactly once on both sides, as many as stand in the same order on both. A part of nothing but
-/// blanks says nothing.
-fn once_on_both_sides(a: &[&[u8]], b: &[&[u8]], x: &Range<usize>, y: &Range<usize>, cut: &[u8]) -> Vec<Change> {
-    /// Where a part stands on either side, and whether it stands there once.
-    type Stands = [Option<(Range<usize>, bool)>; 2];
-    let mut all: HashMap<&[&[u8]], Stands> = HashMap::new();
-    for (side, (words, range)) in [(a, x), (b, y)].into_iter().enumerate() {
-        for part in parts(words, range, cut) {
-            let stands = &mut all.entry(&words[part.clone()]).or_default()[side];
-            *stands = Some((part, stands.is_none()));
-        }
+/// A stretch in parts, of which each ends with one of these.
+fn parts(words: &[&[u8]], range: &Range<usize>, cut: &[u8]) -> Vec<Range<usize>> {
+    let ends = |i: &usize| cut.is_empty() || matches!(words[*i], [one] if cut.contains(one));
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut from = range.start;
+    for end in range.clone().filter(ends) {
+        out.push(from..end + 1);
+        from = end + 1;
     }
-    let once = |stands: Stands| match stands {
-        [Some((p, true)), Some((q, true))] => Some((p, q)),
-        _ => None,
-    };
-    let told = |part: &&[&[u8]]| part.iter().any(|word| !word.iter().all(u8::is_ascii_whitespace));
-    let mut both: Vec<Change> = all.into_iter().filter(|(part, _)| told(part)).filter_map(|(_, s)| once(s)).collect();
+    out.extend((from < range.end).then_some(from..range.end));
+    out
+}
+
+/// The most of these that stand in the same order on both sides.
+fn in_order(mut both: Vec<Change>) -> Vec<Change> {
     both.sort_unstable_by_key(|(p, _)| p.start);
-    in_order(both)
-}
-
-fn parts<'a>(words: &'a [&'a [u8]], range: &Range<usize>, cut: &'a [u8]) -> impl Iterator<Item = Range<usize>> + 'a {
-    let (mut from, end) = (range.start, range.end);
-    std::iter::from_fn(move || {
-        let ends = |word: &&[u8]| cut.is_empty() || matches!(word, [one] if cut.contains(one));
-        let to = words[from..end].iter().position(ends).map_or(end, |at| from + at + 1);
-        let part = from..to;
-        from = to;
-        (!part.is_empty()).then_some(part)
-    })
-}
-
-/// The most of these, which stand in the first page's order, that stand in the same order in the second.
-fn in_order(both: Vec<Change>) -> Vec<Change> {
     // The last of the shortest row of each length, and what stood before each.
     let (mut rows, mut before): (Vec<usize>, Vec<Option<usize>>) = (Vec::new(), Vec::with_capacity(both.len()));
     for (i, (_, q)) in both.iter().enumerate() {
@@ -196,6 +230,42 @@ mod tests {
         assert_eq!(made(&a, &b, &changes), b);
         assert_eq!(changes.len(), 3001);
         assert!(changes[..3000].iter().all(|(x, y)| a[x.clone()] == [b"ann"] && b[y.clone()] == [b"bob"]));
+    }
+
+    #[test]
+    fn a_table_of_like_rows_is_cut_at_its_rows_however_many_there_are() {
+        let table = |rows: usize, odd: &[usize]| -> String {
+            let row =
+                |i| format!("<tr><td>free</td><td>{}</td></tr>\n", if odd.contains(&i) { "taken" } else { "free" });
+            format!("<h1>Seats</h1>\n{}<p>end</p>\n", (0..rows).map(row).collect::<String>())
+        };
+        for rows in [100, 1000, 3000, 30_000] {
+            let (one, other) = (table(rows, &[]), table(rows + 1, &[10, rows - 10]));
+            let (a, b, began) = (words(one.as_bytes()), words(other.as_bytes()), Instant::now());
+            let changes = changes(&a, &b);
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+            assert_eq!(made(&a, &b, &changes), b);
+            assert!(changes.len() <= 4, "{rows}: {}", changes.len());
+            let row = words(table(1, &[]).as_bytes()).len();
+            assert!(changes.iter().all(|(x, y)| x.len().max(y.len()) <= row), "{rows}: {changes:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_made_to_be_cut_for_every_line_does_not_go_as_deep_as_it_would_like() {
+        // Every line but one stands twice, and which one stands once is known only when the one before is cut out.
+        let nested = |odd: &str| -> String {
+            (0..20_000).rev().map(|i| format!("{odd}\nu{}\nu{i}\n", i + 1)).chain(["u0\n".into()]).collect()
+        };
+        let (one, other) = (nested("p"), nested("q"));
+        let small = std::thread::Builder::new().stack_size(2 << 20); // as the gate's own threads have
+        let took = small.spawn(move || {
+            let (a, b, began) = (words(one.as_bytes()), words(other.as_bytes()), Instant::now());
+            assert_eq!(made(&a, &b, &changes(&a, &b)), b);
+            began.elapsed()
+        });
+        let took = took.unwrap().join().unwrap();
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]

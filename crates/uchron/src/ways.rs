@@ -349,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_is_never_the_same_hides_no_rows_that_broke() {
+        let page = |rows: usize, odd: &[usize], broken: usize| {
+            let seat = |i| if odd.contains(&i) { "taken" } else { "free" };
+            let row =
+                |i| format!("<tr><td>free</td><td>{}</td></tr>\n", if i < broken { seat(i) } else { "no database" });
+            format!("<h1>Seats</h1>\n{}<p>end</p>\n", (0..rows).map(row).collect::<String>())
+        };
+        for rows in [60, 100, 300, 3000] {
+            let (was, mut sways) = (page(rows, &[10, rows - 10], rows), Sways::default());
+            sways.learn("/seats", &between(&was, &page(rows + 1, &[], rows + 1)));
+            let left = sways.left("/seats", between(&was, &page(rows + 1, &[], rows / 2)).diffs);
+            assert!(left.len() >= rows / 5, "{rows}: {}", left.len());
+        }
+    }
+
+    #[test]
     fn news_that_come_a_moment_later_are_known_on_every_page_but_not_another_number() {
         let diffs = |a: &str, b: &str| between(a, b).diffs;
         let mut moments = Moments::default();

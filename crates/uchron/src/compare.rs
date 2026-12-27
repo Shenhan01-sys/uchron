@@ -15,7 +15,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::HashMap,
-    hash::{Hash, Hasher},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, RwLock},
 };
@@ -265,8 +265,8 @@ fn http_date_length(b: &[u8]) -> Option<usize> {
 }
 
 /// How long the code at the start of `b` is, when it is one in base 64: that may hold signs which otherwise end a word,
-/// and in a cookie or a link they are written as `%2B`.
-fn base64_length(b: &[u8]) -> Option<usize> {
+/// and in a cookie or a link they are written as `%2B`. When it is none, how far no code begins either.
+fn base64_length(b: &[u8]) -> Result<usize, usize> {
     let escaped = |at: usize, signs: [&[u8]; 2]| {
         signs.iter().any(|s| b[at..].len() >= 3 && b[at..at + 3].eq_ignore_ascii_case(s))
     };
@@ -291,7 +291,7 @@ fn base64_length(b: &[u8]) -> Option<usize> {
     }
     let has = |kind: fn(&u8) -> bool| body.iter().any(kind);
     let mixed = has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
-    (long >= 20 && signs > 0 && mixed).then_some(i)
+    if long >= 20 && signs > 0 && mixed { Ok(i) } else { Err(body.len()) }
 }
 
 /// Whether a code in base 64 may begin here: with a letter or a digit, or right behind a sign that opens a value.
@@ -303,15 +303,17 @@ fn begins_code(b: &[u8], at: usize) -> bool {
 /// Dates with their time of day, codes, runs of letters, digits, `_` and `-`, with a full stop between two digits, and every
 /// other byte on its own.
 pub fn words(b: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut i = 0;
+    let (mut out, mut i, mut no_code) = (Vec::new(), 0, 0);
     while i < b.len() {
         let start = i;
         if let Some(n) = b[i].is_ascii_digit().then(|| date_length(&b[i..])).flatten() {
             i += n;
         } else if let Some(n) = b[i].is_ascii_uppercase().then(|| http_date_length(&b[i..])).flatten() {
             i += n;
-        } else if let Some(n) = begins_code(b, i).then(|| base64_length(&b[i..])).flatten() {
+        } else if let Some(n) = (i >= no_code && begins_code(b, i))
+            .then(|| base64_length(&b[i..]).map_err(|none| no_code = i + none).ok())
+            .flatten()
+        {
             i += n;
         } else if word_byte(b[i]) {
             let digit = |at: usize| b.get(at).is_some_and(u8::is_ascii_digit);
@@ -360,8 +362,9 @@ fn code_label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
 /// two. Another number or code on the way is only told to be one, for its value may change as well. Tags are looked through, or every cell of a table would have the same label. What stands inside a tag has the
 /// tag up to there for its label: `value="` alone would be the name of every field of every form.
 fn label(words: &[&[u8]], at: usize) -> Option<Vec<u8>> {
-    let sign = |w: &&[u8]| matches!(*w, b"<" | b">");
-    if let Some(tag) = words[..at].iter().rposition(sign).filter(|i| words[*i] == b"<" && at - i < 200) {
+    let near = at.saturating_sub(199);
+    let sign = words[near..at].iter().rposition(|w| matches!(*w, b"<" | b">")).map(|i| near + i);
+    if let Some(tag) = sign.filter(|i| words[*i] == b"<") {
         return Some(words[tag..at].iter().flat_map(|w| plain(w)).copied().collect());
     }
     let (mut signs, mut in_tag) = (Vec::new(), false);
@@ -438,7 +441,7 @@ fn unit(words: &[&[u8]], at: usize) -> Option<String> {
 fn random_like(x: &[u8], y: &[u8]) -> bool {
     // In base 64 some signs are written as three.
     let long = |s: &[u8]| s.len() - 2 * s.iter().filter(|b| **b == b'%').count();
-    let word = |s: &[u8]| s.iter().all(|b| word_byte(*b)) || base64_length(s) == Some(s.len());
+    let word = |s: &[u8]| s.iter().all(|b| word_byte(*b)) || base64_length(s) == Ok(s.len());
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
     let letters = |s: &[u8]| s.iter().all(u8::is_ascii_alphabetic);
     long(x) == long(y) && long(x) >= CODE && word(x) && word(y) && (mixed(x) || mixed(y) || letters(x) && letters(y))
@@ -524,15 +527,28 @@ pub fn beginnings(x: &[u8], y: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)
     lengths.map(|n| (x[..n].to_vec(), y[..n].to_vec()))
 }
 
+/// A part of a page as it is told and held against others. One that is too long is cut off, and what it ends with instead
+/// tells it from every other one that begins like it.
 fn shown(b: &[u8]) -> String {
-    String::from_utf8_lossy(&b[..b.len().min(SHOWN)]).into_owned()
+    const MARK: usize = "…01234567".len();
+    if b.len() <= SHOWN {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    let mut out = String::from_utf8_lossy(&b[..SHOWN - MARK]).into_owned();
+    while out.len() > SHOWN - MARK {
+        out.pop();
+    }
+    let mut whole = DefaultHasher::new();
+    whole.write(b);
+    out + &format!("…{:08x}", whole.finish() as u32)
 }
 
 /// Whether a value stands in a drawing inside the page, where numbers are strokes and nobody reads them.
-fn drawn(words: &[&[u8]], at: usize) -> bool {
+/// `signs` are the places of all the `<` and `>`.
+fn drawn(words: &[&[u8]], signs: &[usize], at: usize) -> bool {
     const SHAPES: [&[u8]; 8] = [b"path", b"polygon", b"polyline", b"circle", b"ellipse", b"rect", b"line", b"svg"];
-    let sign = |w: &&[u8]| matches!(*w, b"<" | b">");
-    words[..at].iter().rposition(sign).is_some_and(|i| words[i] == b"<" && SHAPES.contains(&words[i + 1]))
+    let last = signs[..signs.partition_point(|sign| *sign < at)].last();
+    last.is_some_and(|i| words[*i] == b"<" && words.get(i + 1).is_some_and(|name| SHAPES.contains(name)))
 }
 
 /// The same for a stretch in which nothing but blanks is left between the parts that changed, as in `now 3v5uk` and
@@ -558,12 +574,12 @@ fn between_blanks(a: &[&[u8]], b: &[&[u8]], stretch: &InPlace) -> Vec<InPlace> {
     let end = old.iter().rev().zip(new.iter().rev()).take_while(of_a_kind).count();
     let start = old.iter().zip(&new).take(old.len().min(new.len()) - end).take_while(of_a_kind).count();
     let (last, there) = (old.len() - end, new.len() - end);
-    let left = |parts: &[Range<usize>], whole: &Range<usize>| match parts {
-        [] => whole.end..whole.end,
+    let left = |parts: &[Range<usize>], from: usize, to: usize, whole: &Range<usize>| match &parts[from..to] {
+        [] => parts.get(from).map_or(whole.end..whole.end, |next| next.start..next.start),
         [first, .., last] => first.start..last.end,
         [one] => one.clone(),
     };
-    let left = (left(&old[start..last], &stretch.0), left(&new[start..there], &stretch.1));
+    let left = (left(&old, start, last, &stretch.0), left(&new, start, there, &stretch.1));
     let mut out: Vec<InPlace> = old[..start].iter().cloned().zip(new[..start].iter().cloned()).collect();
     out.extend((start < last.max(there)).then_some(left));
     out.extend(old[last..].iter().cloned().zip(new[there..].iter().cloned()));
@@ -632,6 +648,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             }
         }
     }
+    let signs: Vec<usize> = (0..a.len()).filter(|i| !pairs.is_empty() && matches!(a[*i], b"<" | b">")).collect();
     for ((at, long), x, y) in pairs {
         let place = Place(Some((at, long)));
         let times = moment(&x).zip(moment(&y));
@@ -639,7 +656,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             out.times += 1;
         } else if times.is_none() && random_like(&x, &y) {
             out.codes.push(Code { was: x, now: y, label: code_label(&a, at) });
-        } else if drawn(&a, at) {
+        } else if drawn(&a, &signs, at) {
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), at: place, ..Diff::default() });
         } else {
             let both = shape(&x).filter(|s| shape(&y).as_ref() == Some(s));
@@ -716,6 +733,47 @@ mod tests {
         assert_eq!(told("thing of a 13", "now 12"), of(&[("thing of a", "now"), ("13", "12")]));
         assert_eq!(told("a b c", "a x y"), of(&[("b", "x"), ("c", "y")]));
         assert_eq!(told("a b c<b>1</b>", "a x y<b>1</b><i>"), of(&[("b", "x"), ("c", "y"), ("", "<i>")]));
+    }
+
+    #[test]
+    fn what_came_before_others_is_told_to_stand_there() {
+        let at = |one: &str, other: &str| {
+            let out = bytes(one.as_bytes(), other.as_bytes(), &Window::default());
+            out.diffs.iter().map(|d| (d.at.0.unwrap().0, d.was.clone(), d.now.clone())).collect::<Vec<_>>()
+        };
+        let told = |at: usize, was: &str, now: &str| (at, was.to_string(), now.to_string());
+        assert_eq!(at("<p>5 7</p>", "<p>zz 6 8</p>"), [told(3, "", "zz"), told(3, "5", "6"), told(5, "7", "8")]);
+    }
+
+    #[test]
+    fn two_long_changes_that_begin_alike_are_two() {
+        let row = |last: &str| format!("<p>{}{last}</p>", "it is all gone, ".repeat(20));
+        let now = |other: &str| bytes(b"<p></p>", row(other).as_bytes(), &Window::default()).diffs;
+        let (one, other) = (now("and so are you"), now("but not for you"));
+        assert_ne!(one[0].now, other[0].now);
+        assert_eq!(one[0].now, now("and so are you")[0].now);
+        assert_eq!(one[0].now.len(), SHOWN);
+        let shorter = "ä".repeat(SHOWN);
+        assert!((SHOWN - 3..=SHOWN).contains(&shown(shorter.as_bytes()).len()));
+    }
+
+    #[test]
+    fn an_answer_may_end_wherever_it_likes() {
+        let out = bytes(b"the answer is <", b"the answer is <b>", &Window::default());
+        assert_eq!(out.diffs.len(), 1, "{:?}", out.diffs);
+    }
+
+    #[test]
+    fn a_large_answer_takes_no_longer_for_what_is_in_it() {
+        let began = std::time::Instant::now();
+        let numbers = |more: usize| (0..200_000).map(|i| format!("{},", (i * 7 + more) % 1000)).collect::<String>();
+        assert_eq!(bytes(numbers(0).as_bytes(), numbers(1).as_bytes(), &Window::default()).diffs.len(), 200_000);
+        let slashes = "a/".repeat(500_000);
+        assert_eq!(words(slashes.as_bytes()).len(), 1_000_000);
+        let code = "Zm9vYmFyMTIzNDU2Nzg5MA==";
+        let page = format!("{slashes}?key={code}\"");
+        assert!(words(page.as_bytes()).contains(&code.as_bytes()), "and a code behind it is found");
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
     }
 
     #[test]
