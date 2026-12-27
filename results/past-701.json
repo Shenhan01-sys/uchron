@@ -1,0 +1,94 @@
+{
+ "kind": "past",
+ "seed": 701,
+ "requests": 99,
+ "failed": [],
+ "promises": {
+  "promised": 19,
+  "missing": 0,
+  "doubled": 0
+ },
+ "replayed": 32,
+ "changed": [
+  0,
+  1
+ ],
+ "examples": [
+  {
+   "differences": 1,
+   "first": [
+    "status 200",
+    "status 403"
+   ],
+   "method": "POST",
+   "no": 67,
+   "status": [
+    200,
+    403
+   ],
+   "still": [],
+   "target": "/old/rename.php",
+   "told": [
+    [
+     "status 200",
+     "status 403"
+    ]
+   ]
+  }
+ ],
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 7.408203,
+ "undo_waited_ms": null,
+ "slowest_request_s": 0.31810450553894043,
+ "replay_seconds": [
+  0.705536007,
+  0.828770979
+ ],
+ "original_seconds": 0.557628870010376,
+ "steps": [
+  [
+   0.001,
+   "2 twins are born from pnt_c2fa236a081e15dc8a22, each shut in by itself"
+  ],
+  [
+   1.329,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   1.509,
+   "lab-shop-candidate-1 is patched and replays from request 60"
+  ],
+  [
+   2.841,
+   "32 requests replayed: 1 answers of lab-shop-candidate-1 are other than the machine's"
+  ],
+  [
+   2.858,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   2.958,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   2.958,
+   "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the patch really changed the file": true,
+  "the control twin answered exactly like the shop": true,
+  "neither twin had a way out": true,
+  "every promise is kept, once": true,
+  "the new machine has the shop's way out": true,
+  "the replaced shop is shut in": true,
+  "the patched machine kept every promise, once": true,
+  "uchron swapped the patch in, exit code 0": true,
+  "only the intruder's own answer changed": true,
+  "what the intruder did never happened": true,
+  "the hole is closed": true,
+  "the patched machine answers, nothing else is left": true
+ },
+ "passed": true
+}

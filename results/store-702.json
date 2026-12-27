@@ -1,0 +1,295 @@
+{
+ "kind": "store-blame",
+ "seed": 702,
+ "shoppers": 60,
+ "requests": 6971,
+ "behind_the_point": 6272,
+ "seconds": 7.2,
+ "per_second": 22.8,
+ "slowest": [
+  {
+   "seconds": 0.2,
+   "what": "product",
+   "at": 5.6
+  },
+  {
+   "seconds": 0.2,
+   "what": "category",
+   "at": 5.6
+  },
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 5.7
+  },
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 4.7
+  },
+  {
+   "seconds": 0.1,
+   "what": "category",
+   "at": 7.0
+  },
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 7.0
+  },
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 2.6
+  },
+  {
+   "seconds": 0.1,
+   "what": "static file",
+   "at": 2.7
+  }
+ ],
+ "orders": {
+  "promised": 4,
+  "missing": 0,
+  "doubled": 0,
+  "other": 0
+ },
+ "did": [
+  6258
+ ],
+ "failed": [],
+ "told": {
+  "alone": false,
+  "blamed": [
+   {
+    "at": 1798372636.989109,
+    "headers": [
+     "host",
+     "content-type",
+     "accept-encoding"
+    ],
+    "method": "POST",
+    "no": 6258,
+    "status": 200,
+    "target": "/old/price.php"
+   }
+  ],
+  "clean": {
+   "at": 1798372635.258145,
+   "headers": [
+    "host",
+    "cookie",
+    "accept-encoding"
+   ],
+   "method": "GET",
+   "no": 6196,
+   "status": 200,
+   "target": "/index.php?route=product/product&language=en-gb&product_id=10482"
+  },
+  "from": 6196,
+  "idle": 5847,
+  "left_behind": [],
+  "machine": "lab-shop",
+  "more": false,
+  "page": "/index.php?route=product/product&language=en-gb&product_id=10482",
+  "patch": "uchron patch lab-shop --data '/tmp/uchron-lab' --from pnt_c31df8766f164c023345 --attack 6258 -- COMMAND",
+  "point": "pnt_c31df8766f164c023345",
+  "point_at": 1798372384.457231,
+  "put_away": false,
+  "read_seconds": 0.183251649,
+  "seconds": 7.142617181,
+  "seen": {
+   "at": 1798372639.274106,
+   "headers": [
+    "host",
+    "cookie",
+    "accept-encoding"
+   ],
+   "method": "GET",
+   "no": 6271,
+   "status": 200,
+   "target": "/index.php?route=product/product&language=en-gb&product_id=10482"
+  },
+  "sign": "shows \"<span class=\\\"price-new\\\">$1.00\"",
+  "steps": [
+   [
+    0.184,
+    "GET /index.php?route=product/product&language=en-gb&product_id=10482 shows \"<span class=\\\"price-new\\\">$1.00\" in request 6271, and in request 6196 not yet"
+   ],
+   [
+    0.47,
+    "a twin from pnt_c31df8766f164c023345 is asked for the page after each request that may write"
+   ],
+   [
+    0.47,
+    "of the 5985 requests up to there it gets 138: nobody needs the rest"
+   ],
+   [
+    4.171,
+    "the twin is at request 6196 after 2 s"
+   ],
+   [
+    5.315,
+    "the page shows \"<span class=\\\"price-new\\\">$1.00\" after request 6258: now without it"
+   ],
+   [
+    7.143,
+    "2 twins were asked, and all of them are cleared away"
+   ]
+  ],
+  "suspects": 2,
+  "twins": 2,
+  "way": [
+   211,
+   212,
+   272,
+   285,
+   298,
+   299,
+   312,
+   325,
+   338,
+   373,
+   386,
+   422,
+   447,
+   471,
+   484,
+   497,
+   521,
+   579,
+   590,
+   687,
+   713,
+   725,
+   738,
+   764,
+   778,
+   810,
+   904,
+   923,
+   941,
+   953,
+   1044,
+   1117,
+   1154,
+   1166,
+   1235,
+   1273,
+   1309,
+   1372,
+   1385,
+   1426,
+   1439,
+   1450,
+   1497,
+   1509,
+   1598,
+   1620,
+   1713,
+   1730,
+   1807,
+   1829,
+   1840,
+   1954,
+   2002,
+   2013,
+   2104,
+   2206,
+   2221,
+   2227,
+   2274,
+   2420,
+   2470,
+   2502,
+   2572,
+   2631,
+   2654,
+   2658,
+   2660,
+   2702,
+   2739,
+   2777,
+   2883,
+   2939,
+   2947,
+   2959,
+   3008,
+   3010,
+   3096,
+   3141,
+   3170,
+   3182,
+   3236,
+   3318,
+   3320,
+   3369,
+   3561,
+   3608,
+   3687,
+   3688,
+   3700,
+   3715,
+   3781,
+   3793,
+   3877,
+   3940,
+   3945,
+   3951,
+   4064,
+   4156,
+   4266,
+   4273,
+   4315,
+   4370,
+   4386,
+   4536,
+   4616,
+   4648,
+   4728,
+   4740,
+   4749,
+   4751,
+   4753,
+   4814,
+   4889,
+   4955,
+   4971,
+   4973,
+   4991,
+   4992,
+   5153,
+   5155,
+   5157,
+   5159,
+   5296,
+   5365,
+   5423,
+   5484,
+   5485,
+   5533,
+   5573,
+   5592,
+   5647,
+   5713,
+   5857,
+   5906,
+   5959,
+   5985,
+   6051,
+   6121
+  ],
+  "exit": 0
+ },
+ "checks": {
+  "C9 60 shoppers, and 6000 requests behind the point": true,
+  "C9 the one request is found": true,
+  "C9 in three minutes": true,
+  "C12 in one minute, for nobody needs most of the reads": true,
+  "C9 no request failed, and none waited longer than four seconds": true,
+  "C6 the gate stayed open, and nothing was swapped": true,
+  "C6 no twin is left": true,
+  "every order is there, once": true
+ },
+ "passed": true
+}

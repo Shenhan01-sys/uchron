@@ -4,24 +4,34 @@
 
 <!--series-->
 The [x86-64 workflow](../.github/workflows/x86-64.yml) builds everything from nothing on clean servers of GitHub's,
-every round on a new one. On 27 December it ran each of 15 kinds of rounds three times, every time with other visitors:
-**all 45 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52051857722) is public, with
+every round on a new one. On 27 December it ran each of 21 kinds of rounds three times, every time with other visitors:
+**all 63 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52102994298) is public, with
 the log of each, and what each said at its end is in [`results/`](../results). The code is that of
-[`15637b3`](https://github.com/Shenhan01-sys/uchron/commit/15637b3), on virtax 0.1.22.
+[`86c7c4e`](https://github.com/Shenhan01-sys/uchron/commit/86c7c4e), on virtax 0.1.23.
 
-The applications had promised to keep 2,697 tasks, issues and commits. None was lost and none doubled, while 54 machines
-were swapped underneath them. In each of their 93 tries to patch, the unpatched twin showed that the replay could be
+The applications had promised to keep 3,042 tasks, issues and commits. None was lost and none doubled, while 69 machines
+were swapped underneath them. In each of their 129 tries to patch, the unpatched twin showed that the replay could be
 trusted.
+
+One goal we had set beforehand was not reached, though no round fails by it. Replaying requests side by side, as they
+came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.04 to 1.10 times as
+fast.
+
+Three points took too long and gave way to visitors, who had waited 4.0 seconds at most. The table below has only the
+points that were taken.
 <!--/series-->
 
 <!--waits-->
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 97 | 0.051 s | 0.12 s | 0.36 s |
-| the same, eighty in a row and three times over | 248 | 0.13 s | 0.20 s | 0.37 s |
-| a point of Gitea being taken | 12 | 0.10 s | 0.45 s | 2.89 s |
-| the patched shop taking over | 48 | 0.006 s | 0.019 s | 0.19 s |
-| the patched Gitea taking over | 6 | 0.003 s | 0.073 s | 0.89 s |
+| a point of the shop being taken | 113 | 0.064 s | 0.16 s | 0.82 s |
+| the same, eighty in a row and three times over | 245 | 0.066 s | 0.11 s | 2.56 s |
+| a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.063 s | 0.21 s | 0.33 s |
+| a point of the shop and its database, in one instant | 9 | 0.15 s | 0.24 s | 0.78 s |
+| a point of Gitea being taken | 12 | 0.067 s | 0.76 s | 2.82 s |
+| the patched shop taking over | 57 | 0.006 s | 0.017 s | 1.53 s |
+| the patched shop and its database taking over | 6 | 0.013 s | 0.045 s | 0.85 s |
+| the patched Gitea taking over | 6 | 0.005 s | 0.10 s | 0.82 s |
 <!--/waits-->
 
 These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
@@ -29,10 +39,11 @@ be judged within 20 seconds, nothing is swapped and the machine goes on. In an e
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
-20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time. On
-27 December it was not, in one history out of 500: a second had turned while the application was at a write, and codes
-made of that second went unchecked. A patch that spoils nothing else could have gone in. Now a second turns on purpose in
-a third of these histories, and that has a round of its own.
+20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's is the same every time. On 27
+December it was not, twice. In one history a second had turned while the application was at a write, and codes made of
+that second went unchecked: a patch that spoils nothing else could have gone in. In another a bad patch was refused, but
+one of the answers it had spoiled was missing from the report. Now a second turns on purpose in a third of these
+histories, and that has a round of its own.
 
 The rounds failed often on the way there, and what each failure taught is in the commits.
 
@@ -53,6 +64,8 @@ working in it:
   receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
 - the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
+- a shop with 1 GiB in memory that nobody ever took a point of, and then a point every two seconds: the first must be there
+  before anybody comes in, one that takes long must give way, and none may get lost or be left over;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work, once with a patch under
