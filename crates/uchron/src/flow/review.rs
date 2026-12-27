@@ -16,6 +16,8 @@ use tokio::{
 const ANA: &str = "DE11111111112222222222";
 const BOB: &str = "DE33333333334444444444";
 const EVE: &str = "DE66666666667777777777";
+/// The hole, opened by nothing but a link.
+const LINK: &str = "/steal?DE66666666667777777777";
 const AT: f64 = 1_798_226_086.1;
 
 /// A shop with one account to pay to, and how often its owner changed something.
@@ -50,19 +52,20 @@ fn page(version: &str, account: &str, changes: u64) -> Response {
     Response::own(200, "OK", &text)
 }
 
-/// `POST /account` with the new one, `POST /block` with one that is not to be paid to, `POST /note` changes nothing but the count, `POST /steal` is the hole.
+/// `POST /account` with the new one, `POST /block` with one that is not to be paid to, `POST /note` changes nothing but the count, `POST /steal` is the hole, and so is the link `/steal?ACCOUNT`.
 fn plain(shop: &mut Shop, req: &Request) -> Response {
     let body = String::from_utf8_lossy(&req.body).into_owned();
     match req.target.as_str() {
         "/account" | "/steal" => shop.account = body.trim_start_matches("account=").to_string(),
         "/block" => shop.blocked = body.trim_start_matches("account=").to_string(),
         "/note" => {}
+        link if link.starts_with("/steal?") => shop.account = link["/steal?".len()..].to_string(),
         _ => {
             shop.asked += 1;
             return page("1.0", &shop.account, shop.changes);
         }
     }
-    shop.changes += u64::from(req.target != "/steal");
+    shop.changes += u64::from(!req.target.starts_with("/steal"));
     shop.asked = 0;
     Response::own(200, "OK", "saved")
 }

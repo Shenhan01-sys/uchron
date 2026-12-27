@@ -297,28 +297,36 @@ pub fn requests(r: &Value) -> String {
 /// Which requests made a page what it is, as somebody reads it.
 pub fn blamed(r: &Value) -> String {
     let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
-    let when = |v: &Value| format!("request {}, at {}", v["no"], shown(v["at"].as_f64().unwrap_or(0.0)));
-    let since = match r["clean"].is_null() {
-        true => ", the first answer for it that is known".to_string(),
-        false => format!(". In {} not yet", when(&r["clean"])),
+    let when = |v: &Value| format!("request {} at {}", v["no"], shown(v["at"].as_f64().unwrap_or(0.0)));
+    let before = match r["clean"].is_null() {
+        true => "the first answer for that page that is known".to_string(),
+        false => format!("and not yet in {}", when(&r["clean"])),
     };
     let page = short(&word(&r["page"]), WIDE);
-    let mut out = vec![format!("GET {page} {} in {}{since}.", word(&r["sign"]), when(&r["seen"])), String::new()];
+    let mut out = vec![format!("GET {page} {} in {}, {before}", word(&r["sign"]), when(&r["seen"])), String::new()];
     let all = r["blamed"].as_array().cloned().unwrap_or_default();
     out.extend(all.iter().map(|b| {
         let (at, target) = (shown(b["at"].as_f64().unwrap_or(0.0)), short(&word(&b["target"]), WIDE));
         format!("{:>8}  {at}  {}  {} {target}", b["no"], b["status"], word(&b["method"]))
     }));
     let (who, them) = match all.len() {
-        1 => ("This request did it", "it"),
-        _ => ("Each of these did it by itself", "them"),
+        1 => ("This request did it".to_string(), "it"),
+        n => (format!("Each of these {n} did it by itself"), "them"),
     };
-    let rest = match r["more"] == true {
-        true => format!("and there may be more, for a twin that got everything but {them} shows the same"),
-        false => format!("and a twin that got everything but {them} never came to that"),
+    let reads = all.iter().any(|b| b["method"] == "GET");
+    let among = match r["suspects"].as_u64() {
+        Some(n) if n > all.len() as u64 && reads => format!(", among all {n} in between"),
+        Some(n) if n > all.len() as u64 => format!(", among {n} in between that may write"),
+        _ => String::new(),
     };
-    let of = count(r["suspects"].as_u64().unwrap_or(0), "request");
-    out.extend([String::new(), format!("{who}, of {of} that may write, {rest}.")]);
+    let without = match r["more"] == true {
+        true => format!("There may be more: a twin that got everything but {them} came to the same"),
+        false => format!("A twin that got everything but {them} never came to that"),
+    };
+    out.extend([String::new(), format!("{who}{among}. {without}.")]);
+    if let Some(n) = r["idle"].as_u64().filter(|n| *n > 0) {
+        out.push(format!("Before request {}, {n} reads were left out: nobody needed later what they told.", r["from"]));
+    }
     if r["alone"] == true {
         out.push("Nobody saw that page both with and without it, so it may be so for this one visitor alone.".into());
     }
@@ -684,5 +692,42 @@ mod tests {
                 && told.contains("request 61, GET /board: the journal says \"other\""),
             "{told}"
         );
+    }
+
+    #[test]
+    fn who_is_to_blame_is_told_with_what_speaks_for_it() {
+        let look = |no: u64| json!({"no": no, "at": 5.0});
+        let one = json!({"no": 92, "at": 5.0, "status": 200, "method": "POST", "target": "/old/rename.php"});
+        let mut r = json!({"page": "/", "sign": "shows \"bad\"", "seen": look(93), "clean": look(90), "blamed": [one], "more": false,
+                           "suspects": 2, "alone": false, "patch": "uchron patch shop --attack 92"});
+        let said = blamed(&r);
+        for part in [
+            "GET / shows \"bad\" in request 93 at",
+            "not yet in request 90",
+            "POST /old/rename.php",
+            "This request did it, among 2",
+            "everything but it never came",
+            "uchron patch shop --attack 92",
+        ] {
+            assert!(said.contains(part), "{part} is missing:\n{said}");
+        }
+        assert!(!said.contains("one visitor") && !said.contains("left out"));
+        r["idle"] = json!(7);
+        r["from"] = json!(91);
+        let said = blamed(&r);
+        assert!(said.contains("Before request 91, 7 reads were left out"), "{said}");
+        (r["clean"], r["alone"], r["more"], r["suspects"]) = (Value::Null, json!(true), json!(true), json!(2));
+        r["blamed"] = json!([one, one]);
+        let said = blamed(&r);
+        for part in [
+            "the first answer for that page",
+            "Each of these 2 did it by itself. There may be more",
+            "this one visitor alone",
+        ] {
+            assert!(said.contains(part), "{part} is missing:\n{said}");
+        }
+        r["blamed"][1]["method"] = json!("GET");
+        r["suspects"] = json!(9);
+        assert!(blamed(&r).contains("among all 9 in between"), "a read may have done it, too");
     }
 }

@@ -10,6 +10,7 @@ mod blame;
 mod chance;
 mod doubts;
 mod exam;
+mod needed;
 #[cfg(test)]
 mod review;
 
