@@ -225,24 +225,25 @@ notifications by who was faster, and three for what the release changes in its p
 
 The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
 one. On 27 December, with the code as it is now, we ran each of the fifteen kinds three times, every time with other
-visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other a point
-held visitors for 1.6 seconds, where the limit we had set is one: it waited for three pages that the machine, just swapped
-in, took almost three seconds for. One round was started again because the server could not install PHP, before uchron
-had run. The applications had promised to keep 4,018 tasks, issues and commits; none was lost and none doubled. In each
-of the 90 tries to patch, the unpatched twin showed that the replay could be trusted. The rounds failed often on the way
-there, and what each failure taught is in the commits.
+visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other uchron
+refused a good patch, and the reason was our own test. It opened the shop's database as root while people were writing,
+the machine that answers then refused one visitor's task, its twin did not, and uchron swaps nothing it cannot explain.
+The test now reads with the rights of the database's owner. In the 44 the applications had promised to keep 3,669 tasks,
+issues and commits; none was lost and none doubled. In each of their 91 tries to patch, the unpatched twin showed that the
+replay could be trusted. The rounds failed often on the way there, and what each failure taught is in the commits.
 
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 144 | 0.10 s | 0.20 s | 1.65 s |
-| the same, eighty in a row and three times over | 248 | 0.10 s | 0.38 s | 1.51 s |
-| a point of Gitea being taken | 12 | 0.21 s | 0.62 s | 1.81 s |
-| the patched shop taking over | 45 | 0.01 s | 0.04 s | 2.80 s |
-| the patched Gitea taking over | 6 | 0.37 s | 2.39 s | 2.82 s |
+| a point of the shop being taken | 137 | 0.10 s | 0.20 s | 0.53 s |
+| the same, eighty in a row and three times over | 248 | 0.11 s | 0.22 s | 0.69 s |
+| a point of Gitea being taken | 12 | 0.22 s | 0.52 s | 2.45 s |
+| the patched shop taking over | 46 | 0.01 s | 0.04 s | 0.99 s |
+| the patched Gitea taking over | 6 | 0.01 s | 0.54 s | 7.69 s |
 
-These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
-be judged within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, the twins
-replayed 45 seconds of visits in 11 to 13 seconds.
+These are times of virtual machines in a virtual machine in a virtual machine. Behind the 7.69 seconds was a Gitea that,
+just updated, took three to six seconds for some of its pages. When the last requests before a swap cannot be judged
+within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, two twins lived through 45
+seconds of visits in 19 to 26 seconds.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
 20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
