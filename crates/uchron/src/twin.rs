@@ -291,6 +291,8 @@ struct Said {
     told: Told,
     /// Whether it is what the original told, but for what is made anew for every answer and for names.
     fits: bool,
+    /// Whether it is so only when nobody minds in which order the words of it stand.
+    order: bool,
     /// How many names it takes for that which nobody knew.
     names: usize,
     /// Whether something else changed from one of its answers to the next.
@@ -693,6 +695,11 @@ fn touch(a: &Diff, b: &Diff) -> bool {
     }
     let words: HashSet<&str> = a.was.split_whitespace().collect();
     a.was == b.was || b.was.split_whitespace().any(|w| words.contains(w))
+}
+
+/// Whether a twin told something else there in that place as well.
+fn tells_too(s: &Said, d: &Diff) -> bool {
+    s.told.out.diffs.iter().any(|o| touch(o, d)) || s.told.names.iter().any(|c| c.was == d.was.as_bytes())
 }
 
 /// A turn as lanes to run side by side, one for each visitor; a request that names no visitor has its own.
@@ -1662,7 +1669,7 @@ impl Twin {
     async fn among(&mut self, open: Open, told: Told, window: &Window) -> io::Result<()> {
         let Open { rec, mut said } = open;
         let told = self.as_the_witness(&rec, told, window).await?;
-        said.push(Said { behind: self.behind, told, fits: false, names: 0, anew: false });
+        said.push(Said { behind: self.behind, told, fits: false, order: false, names: 0, anew: false });
         if !self.past_all(&rec) {
             self.open.insert(rec.no, Open { rec, said });
             return Ok(());
@@ -1780,12 +1787,13 @@ impl Twin {
                 told.out.diffs.retain(|d| !d.habit.as_ref().is_some_and(|h| anew.contains(h)));
             }
             // An order that is not known yet is no other content.
-            let fits = self.fits(&rec, &told) || ways::but_for_order(told.out.diffs.clone(), |_| true).is_empty();
+            let order = !self.fits(&rec, &told);
+            let fits = !order || ways::but_for_order(told.out.diffs.clone(), |_| true).is_empty();
             if fits {
                 self.was_hasty(&rec, &first, &told.raw);
             }
             let names = told.names.iter().filter(|c| !drawn.contains(&c.was)).count();
-            (rec, Said { behind: self.behind, told, fits, names, anew: !anew.is_empty() })
+            (rec, Said { behind: self.behind, told, fits, order, names, anew: !anew.is_empty() })
         };
         Ok(all.into_iter().map(end).collect())
     }
@@ -1857,10 +1865,7 @@ impl Twin {
                 }
                 Due::Between(rec, told, said) => (rec, told, said),
             };
-            let there = |s: &Said, d: &Diff| {
-                s.told.out.diffs.iter().any(|o| touch(o, d)) || s.told.names.iter().any(|c| c.was == d.was.as_bytes())
-            };
-            let nowhere = |d: &Diff| said.iter().all(|s| there(s, d));
+            let nowhere = |d: &Diff| said.iter().all(|s| tells_too(s, d));
             if told.out.diffs.iter().any(nowhere) {
                 self.alone(&rec, window, Some(told)).await?;
                 if let Some(c) = self.changed.get_mut(&rec.no) {
@@ -1948,7 +1953,7 @@ impl Twin {
 
     /// Finds out where a read stood, from what this twin told in each place so far.
     async fn weigh(&mut self, rec: Record, mut said: Vec<Said>, window: &Window) -> io::Result<()> {
-        let sure = said.last().is_some_and(|s| s.fits && s.names == 0);
+        let sure = said.last().is_some_and(|s| s.fits && !s.order && s.names == 0);
         if !sure && !self.past_all(&rec) {
             self.open.insert(rec.no, Open { rec, said });
             return Ok(());
@@ -1969,9 +1974,12 @@ impl Twin {
             s.told.out.diffs.extend(told.iter().map(Diff::of_code));
             s.told.names = names;
         }
+        // Two names that seem to have changed places may as well be a page read half here and half there, when each of
+        // them was told where it stands in some other place.
+        let halves = |s: &Said| s.order && s.told.out.diffs.iter().all(|d| said.iter().any(|o| !tells_too(o, d)));
         // It stood where the fewest names have to be made up for it, and there as early as may be.
-        let places = said.iter().enumerate().filter(|(_, s)| s.fits);
-        let place = places.min_by_key(|(_, s)| (s.names, s.behind)).map(|(i, _)| i);
+        let places = said.iter().enumerate().filter(|(_, s)| s.fits && !halves(s));
+        let place = places.min_by_key(|(_, s)| (s.names, s.order, s.behind)).map(|(i, _)| i);
         let Some(mut there) = place.or(said.len().checked_sub(1)).map(|i| said.remove(i)) else { return Ok(()) };
         self.learn_names(&rec, &mut there.told);
         if place.is_some() && there.anew {

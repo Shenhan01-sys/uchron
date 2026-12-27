@@ -1277,7 +1277,10 @@ pub fn text(v: &Value, into: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, UnixListener},
@@ -1624,8 +1627,10 @@ mod tests {
 
     impl Stage {
         async fn new(name: &str) -> Self {
-            // Short: the path of a socket may have no more than a hundred characters.
-            let dir = PathBuf::from("/tmp").join(format!("uchron-up-{name}-{}", std::process::id()));
+            // Short: the path of a socket may have no more than a hundred characters. Two tests may choose one name.
+            static STAGES: AtomicU64 = AtomicU64::new(0);
+            let n = STAGES.fetch_add(1, SeqCst);
+            let dir = PathBuf::from("/tmp").join(format!("uchron-up-{name}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir(&dir).unwrap();
             let sum = |of: &[u8]| {

@@ -281,6 +281,34 @@ async fn half_a_page_is_right_in_two_places_though_a_word_stands_in_both() {
     assert!(witness.changed.is_empty(), "{:?}", told(&witness));
 }
 
+/// The same where two names seem to have changed places. That is no other order, for the page never told them so.
+#[tokio::test]
+async fn half_a_page_is_no_page_in_another_order() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>thing {first}, by Ana</p><p>thing {second}, by Bob</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists("tjrj6", "axv1b"),
+        "/" if shop.changes == 1 => lists("tjrj6", "tjrj6"),
+        "/" if shop.changes == 2 => lists("objtt", "tjrj6"),
+        "/" => lists("objtt", "objtt"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("swapped");
+    day.asks(0, "/note", "x", false);
+    day.saved(0, None);
+    day.asks(1, "/note", "x", false);
+    day.asks(2, "/", "", false);
+    day.saved(1, Some((2, 3)));
+    day.asks(3, "/note", "x", false);
+    day.told(2, &lists("tjrj6", "objtt"), Some((1, 4)));
+    day.saved(3, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
 /// A shop that puts a page away when it is read, and throws it away with every order. Somebody reads while an order is
 /// taken, and is answered after it: their page is put away behind the order, and stays.
 #[tokio::test]

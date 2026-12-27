@@ -53,8 +53,9 @@ const LAG: Duration = Duration::from_millis(120);
 /// Histories in which uchron and the key once disagreed: a page led to another thing of the same name, the witness showed
 /// a rare order in none of 64 answers, and nobody asked for the page that would have told of the intruder's work. In the
 /// others a page that is always of the time before was right for whoever asked, a rare order stood in the answer to a
-/// login, and a read was replayed before the write that it had come after.
-const ONCE_WRONG: [u64; 7] = [615, 830, 1758, 2888, 7223, 9411, 10964];
+/// login, and a read was replayed before the write that it had come after. In 8715 a page may show the intruder's work or
+/// that of somebody who did the same after them, and in 12723 one that was read in two halves looked like another order.
+const ONCE_WRONG: [u64; 9] = [615, 830, 1758, 2888, 7223, 8715, 9411, 10964, 12723];
 
 struct Dice(u64);
 
@@ -280,6 +281,13 @@ fn played(
         pages[i].push(page);
     }
     (pages, things)
+}
+
+/// The page that somebody was shown, though it was read in two halves.
+fn shown(read: &Pages) -> Page {
+    let (first, last) = (&read[0], &read[read.len() - 1]);
+    let half = 1 + first.1.len() / 2;
+    (last.0, first.1.iter().take(half).chain(last.1.iter().skip(half)).cloned().collect())
 }
 
 /// A machine's clock: it runs, or is held, and set back to where it is held again and again.
@@ -756,6 +764,22 @@ async fn history(seed: u64) -> Outcome {
     let there = |patch, attack| played(&acts, &came, patch, attack, Some(&was)).0;
     let (now_there, without_there) = (there(patch, true), there(Patch::Nothing, false));
     maybe.extend(others().filter(|i| now_there[*i] != without_there[*i]).map(|i| i as u64));
+    // And it may have stood wherever a page reads as the one they were shown, though the shop made theirs elsewhere: when
+    // somebody does the intruder's work once more, nobody can tell by the page which of the two it shows.
+    let once = |i: &usize| acts[*i].1.reads() && company(*i);
+    for i in others().filter(once) {
+        let writes: Vec<usize> = order.iter().copied().filter(|o| *o != i && !once(o)).collect();
+        let (from, until) = crowd[i].map(|(from, until)| (from as usize, until as usize)).unwrap();
+        let may = |at: &usize| writes[..*at].iter().all(|w| *w < until) && writes[*at..].iter().all(|w| *w >= from);
+        for at in (0..=writes.len()).filter(may) {
+            let there = [&writes[..at], &[i], &writes[at..]].concat();
+            let told = |patch, attack| played(&acts, &there, patch, attack, None).0.swap_remove(i);
+            let here = told(Patch::Nothing, true)[0] == shown(&was[i]);
+            if here && told(patch, true) != told(Patch::Nothing, false) {
+                maybe.insert(i as u64);
+            }
+        }
+    }
     // Which answers of these are wrong is a matter of luck, but some are.
     let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Rolls | Patch::Jams | Patch::Stale);
     let several =
