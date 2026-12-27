@@ -28,14 +28,16 @@ def build():
         return
     parts = [p for p in (LAB / "parts").iterdir() if p.name.endswith((f"7.15_{arch()}.deb", "7.15_all.deb", ".zip"))]
     db, _ = new_machine([], "db.sh", 3306, name="lab-parent-db", known_as="db")
-    app, ip = new_machine([*parts, *[LAB / "machine" / name for name in ("site.conf", "rename_db.php")]], "setup.sh", 80)
+    app, ip = new_machine([*parts, *[LAB / "machine" / name for name in ("site.conf", "rename_db.php", "listen.php")]], "setup.sh", 80)
     furnish(ip)
     keep_as((APP, app), (DATABASE, db))
 
 
 def open_pair():
     db, _ = open_shop(DATABASE, 3306, DB, "db")
-    return open_shop(APP)[0], db
+    app, _ = open_shop(APP)
+    inside(app, "bash", "-c", "setsid php /root/lab/listen.php >/dev/null 2>&1 </dev/null &")
+    return app, db
 
 
 def titles(db):
@@ -54,6 +56,12 @@ def has_index(db):
     return b"lab_title" in inside(db, "mariadb", "kanboard", "-N", "-B", "-e", "SHOW INDEX FROM tasks")
 
 
+def listens(app, db):
+    """Whether the shop's worker, which only waits, waits for this database, and not for one that is gone."""
+    asked = "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP%' AND host LIKE '{}:%'"
+    return inside(db, "mariadb", "-N", "-e", asked.format(address(app))).split() == [b"1"]
+
+
 def pair_of(report):
     """Both machines of the pair that a swap put in."""
     name = (report.get("candidate") or {}).get("machine") or "none"
@@ -64,7 +72,7 @@ def pair_of(report):
 def play(seed):
     app, db = begin(open_pair)
     out_before, disks, seen, stop, tried = (ways_out(app), ways_out(db)), loose_disks(), {}, threading.Event(), {}
-    addresses = address(app), address(db)
+    addresses, listened = (address(app), address(db)), {"at first": listens(app, db)}
     ours = lambda: sorted(m["name"] for m in machines() if m["name"].startswith(tuple(f"{s}-{r}-" for s in (SHOP, DB) for r in ROLES)))
 
     def patch(name, *how):
@@ -94,6 +102,7 @@ def play(seed):
         right = patch("right", "--from", point, "--attack", str(found[-1].get("no")), "--swap", "--", CLOSE_HOLE)
         new = pair_of(right)
         time.sleep(6)
+        listened["after the swap"] = all(new) and listens(*new)
         patched = {"title": titles(new[1])[1], "kept": promises(dict(ledger.promised), new[1])} if all(new) else {}
         shut = [ways_out(m) for m in (app, db)]
         open_now = [ways_out(m) for m in new] if all(new) else []
@@ -103,6 +112,7 @@ def play(seed):
         # And now the other machine: an index in the database, while everybody goes on.
         indexed = patch("index", "--in", DB, "--swap", "--", SQL("CREATE INDEX lab_title ON tasks (title(20))"))
         last = pair_of(indexed)
+        index = [has_index(m) for m in (db, last[1])] if all(last) else []
         time.sleep(4)
         before, early = uchron("status"), len(ledger.failed)
         close_gate(gate)
@@ -111,10 +121,12 @@ def play(seed):
         gate = open_gate("--with", DB, "--beside")
         time.sleep(6)
         again = patch("after a restart", "--", "true")
+        # Once the old pair is gone, its addresses are free, and the twins' memory still knows them as each other's.
+        kept = uchron("keep")
+        later = [patch("after keep", "--", "true"), patch("anew", "--from", point, "--attack", str(found[-1].get("no")), "--anew", "--", CLOSE_HOLE)]
         stop.set()
         go_home()
         end = {"kept": promises(ledger.promised, last[1])} if all(last) else {}
-        index = [has_index(m) for m in (db, last[1])] if all(last) else []
         asked, answered = journal()
         left, disks_left, nets_left = ours(), loose_disks() - disks, twin_networks()
     finally:
@@ -129,7 +141,7 @@ def play(seed):
         "M2 every twin was born as a pair, and none had a way out": len(seen) % 2 == 0 and len(seen) >= 12
             and sum(name.startswith(DB) for name, _ in seen.values()) * 2 == len(seen) and all(out and not any(out) for _, out in seen.values()),
         "M2 no twin reached the shop or its database": [tried[n].get("patch", {}).get("exit") for n in ("shop reaches nobody", "database reaches nobody")] == [0, 0],
-        "M4 the witness answered exactly like the shop, every time": len(witness) >= 5 and all(witness),
+        "M4 the witness answered exactly like the shop, every time": len(witness) >= 7 and all(witness),
         "M5 a patch that breaks the database is refused": tried["breaks the database"]["exit"] == 3 and tried["breaks the database"]["patch"]["exit"] == 0,
         "M5 a machine that nobody named is an error, and nothing is born for it": nobody["exit"] == 1 and "lab-other" in nobody.get("error", ""),
         "M6 the patch for the shop goes in, and in the database the break-in never happened": right["exit"] == 0 and right.get("swapped") is True and patched.get("title") == FIRST,
@@ -137,13 +149,15 @@ def play(seed):
         "M6 both new machines have the ways out of the old ones, which are shut in": open_now == list(out_before) and shut == [[False] * len(out) for out in out_before],
         "M7 undo brings both back, with everything since": undone.get("undone") is True and after_undo["title"] == RENAMED and whole(after_undo["kept"]) and after_undo["left"] == [],
         "M5 the patch for the database goes in, and only there": indexed["exit"] == 0 and indexed.get("swapped") is True and index == [False, True],
+        "M4 once the old pair is gone for good, twins of the new one and of the oldest point find each other": kept["exit"] == 0 and [r["exit"] for r in later] == [0, 0],
+        "who only listens is not left waiting for a database that is gone": list(listened.values()) == [True, True],
         "a gate that starts again goes on with both, and not with one": before.get("machine") == uchron_name(indexed) and again["exit"] == 0
             and alone.returncode == 1 and "--with" in alone.stderr,
         "nothing is left but the pair that answers": left == sorted([uchron_name(indexed), uchron_name(indexed).replace(SHOP, DB, 1)]) and len(disks_left) == 2 and len(nets_left) == 1,
     }, {"kind": "pair", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:5], "promises": end.get("kept"),
         "why": {name: r.get("why") or r.get("error") for name, r in tried.items()}, "seconds": {name: r.get("seconds") for name, r in tried.items()},
         "visitors_waited_ms": right.get("visitors_waited_ms"), "waited": [right.get("visitors_waited_ms"), undone.get("visitors_waited_ms"), indexed.get("visitors_waited_ms")],
-        "patched": patched, "after_undo": after_undo, "index": index, "ways": [out_before, open_now, shut], "left": left, "alone": alone.stderr[-300:], "steps": right.get("steps")}
+        "patched": patched, "after_undo": after_undo, "index": index, "listened": listened, "ways": [out_before, open_now, shut], "left": left, "alone": alone.stderr[-300:], "steps": right.get("steps")}
 
 
 def uchron_name(report):

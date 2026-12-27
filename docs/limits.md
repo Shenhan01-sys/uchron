@@ -6,7 +6,8 @@
 - **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
   is stopped, or killed, goes on with both when it starts again.
 - **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
-  somebody else's server for part of its answers will answer differently there, and uchron then refuses to swap.
+  somebody else's server for part of its answers will answer differently there, and where a visitor asked for such a page
+  since the point, uchron refuses to swap.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch

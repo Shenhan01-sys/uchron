@@ -17,11 +17,16 @@ several machines go wherever the first one goes.
 - **Twins are born as pairs,** each pair on a network of its own that leads nowhere. There the shop finds *its* database by
   the name it always asked for, and never the one that answers visitors.
 - **What was open between them is hung up.** The memory of a machine holds its open connections, also to a database that
-  has another address now. An application that asks there waits for a minute or more. So each twin is given the old
-  addresses itself, on its loopback device: nobody there knows of these connections, they end at once, and the application
-  connects anew.
-- **Both clocks are held at the same time,** and both machines are swapped, let out, shut in and undone together. Visitors
-  only ever reach the shop, so nobody meets a new shop with an old database.
+  has another address now. An application that asks there waits for minutes, and a worker that only listens waits for ever.
+  So the clock helper gives each twin the old addresses itself, on its loopback device, where nobody knows of these
+  connections, and then sends each of them a word that makes no sense. The kernel asks back what was meant, is told that
+  there is no such connection, and the application hears at once that it has to connect anew.
+- **No twin gets an address that its own memory knows as another machine's.** Virtax gives a new machine the first address
+  that is free, and after `uchron keep` the old machines' addresses are.
+- **Both clocks are held at the same time,** and both machines are swapped and undone together. Visitors only ever reach the
+  shop, so nobody meets a new shop with an old database. A gate that starts again without the same `--with` says so and
+  stops, for alone it would find none of its points of use.
 
-The shop must find its database by a name that virtax's network knows, not by its address. And a job that writes to both on
-its own schedule can fall between the two points.
+The shop must find its database by a name that virtax's network knows, not by its address. A job that writes to both on its
+own schedule can fall between the two points. And where another application uses the same database, it goes on writing to
+the old one after a swap: take it along as well, or leave the two apart.

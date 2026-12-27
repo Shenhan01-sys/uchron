@@ -38,6 +38,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: The helper hangs up on who is gone, on real connections in a network of their own
+        run: |
+          tests=$(cargo test -p uchron-clock --lib --no-run 2>&1 | sed -n 's/.*(\(target.*\)).*/\1/p')
+          sudo unshare -n sh -c "ip link set lo up && $tests --ignored"
       - run: cargo build --release
       - name: The clock helper that virtax puts into machines brings all it needs
         run: rustup target add x86_64-unknown-linux-musl && cargo build --release -p uchron-guest --target x86_64-unknown-linux-musl

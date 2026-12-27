@@ -2,6 +2,24 @@
 
 [Uchron](../README.md)
 
+<!--series-->
+SERIES
+<!--/series-->
+
+<!--waits-->
+<!--/waits-->
+
+These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
+be judged within 20 seconds, nothing is swapped and the machine goes on. In an earlier series one Gitea, just updated, took
+three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
+
+The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
+20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
+
+The rounds failed often on the way there, and what each failure taught is in the commits.
+
+## What the rounds do
+
 [`lab/`](../lab) builds a real application (Kanboard, unchanged) and lets these through uchron, while five visitors keep
 working in it:
 
@@ -31,31 +49,6 @@ A patch that changes nothing must go in without a word, and so must Gitea's own 
 It took five rules to say what to expect there: that sizes in KiB differ from machine to machine, that the bell counts
 notifications by who was faster, and three for what the release changes in its pages.
 
-The [x86-64 workflow](../.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
-one. On 27 December, with the code as it is now, we ran each of the fifteen kinds three times, every time with other
-visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other uchron
-refused a good patch, and the reason was our own test. It opened the shop's database as root while people were writing,
-the machine that answers then refused one visitor's task, its twin did not, and uchron swaps nothing it cannot explain.
-The test now reads with the rights of the database's owner. In the 44 the applications had promised to keep 3,669 tasks,
-issues and commits; none was lost and none doubled. In each of their 91 tries to patch, the unpatched twin showed that the
-replay could be trusted. The rounds failed often on the way there, and what each failure taught is in the commits.
-
-| What visitors waited for | How often | Fastest | Middle | Slowest |
-|---|---|---|---|---|
-| a point of the shop being taken | 137 | 0.10 s | 0.20 s | 0.53 s |
-| the same, eighty in a row and three times over | 248 | 0.11 s | 0.22 s | 0.69 s |
-| a point of Gitea being taken | 12 | 0.22 s | 0.52 s | 2.45 s |
-| the patched shop taking over | 46 | 0.01 s | 0.04 s | 0.99 s |
-| the patched Gitea taking over | 6 | 0.01 s | 0.54 s | 7.69 s |
-
-These are times of virtual machines in a virtual machine in a virtual machine. Behind the 7.69 seconds was a Gitea that,
-just updated, took three to six seconds for some of its pages. When the last requests before a swap cannot be judged
-within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, two twins lived through 45
-seconds of visits in 19 to 26 seconds.
-
-The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
-20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
-
 ## A store on a busy day
 
 The third application is an online store, OpenCart 4.1.0.4 with MariaDB, unchanged, with 1,200 things in its catalogue and
@@ -77,8 +70,21 @@ These are three runs in a row, of 8 to 11 minutes each, all on 27 December, in a
 16 processors. Of 173 orders none was lost and none doubled, and no request failed. Going back to a backup from the same
 moment would have lost 40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. In
 the second run the witness told other prices than the store on nine pages: it had put a list away for the next visitor a
-moment earlier. Asked again, the two agreed, and nobody had to wait for that. Several such runs had failed before, and
-what each failure taught is in the commits.
+moment earlier. Asked again, the two agreed, and nobody had to wait for that. These runs are of an earlier commit, [`30389c2`](https://github.com/Shenhan01-sys/uchron/commit/30389c2).
 
 What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
 the history that goes on nobody ever changed it. The journal knows who they are.
+
+## Who did it, among fifty thousand requests
+
+The same store, the same 300 shoppers, and this time nobody knows the number of the request. Somebody sees $1.00 on a price
+tag and asks [`uchron blame`](blame.md). In the last of three such runs on that machine, 50,108 requests had come since the point, at 121 a
+second, and went on coming.
+
+- The page was clean in one answer and not in the next one anybody got, 195 requests later.
+- On the way there a twin heard 573 of 49,913 requests again. The others wrote nothing, and nobody needed later what they told.
+- Of the 195, two may write. A twin without the second of them never came to show the text. It was the right one.
+- All of it took **36.5 seconds**.
+
+The first of the three had found the right one as well, but its twin lived through everything, and it took 281 seconds. That
+is why a twin now hears only what matters. The series above does the same with 60 shoppers, on GitHub's servers.
