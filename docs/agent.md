@@ -18,11 +18,13 @@ warehouse uses that page every few seconds, with a key that nothing checked. It 
 The next patch asks for the key. It passed at once in five runs, and in the other at the second attempt, because it did
 not run to its end the first time. On a laptop all of that took two to four and a half minutes.
 
-**The agent never touches the server that answers visitors.** It writes, and uchron does what it writes, in copies that can
-reach nobody.
+**Nothing it asks for is done on the server that answers visitors.** It writes, and uchron does what it writes, in copies
+that can reach nobody. But the agent itself is a program that you start, next to uchron, with all the rights you have there.
+One with a shell of its own could do more than answer. So run it as a user of its own, who may not read the journal and does
+not know the key of virtax: uchron takes `VIRTAX_API_KEY` out of its environment, and can do no more than that.
 While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
 become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
 scanner sends is the one in the settings. (They are learned from the newest 50,000 requests; older ones are known only by
-how they look.) What strangers wrote is marked as theirs: an intruder can leave orders for an
+how they look. The reports on the disk are for you, and in them stands what a patch printed as it was.) What strangers wrote is marked as theirs: an intruder can leave orders for an
 agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
 said, and the command by which a person puts the patch in.

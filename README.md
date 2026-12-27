@@ -11,7 +11,7 @@ break-in finds a locked door, and everybody else's work is there.
 
 **We tried it on an online store with 300 shoppers in it, while somebody set 300 prices to $1.00.** Three times in a row the
 patch went in from before that. Visitors waited 0.6 seconds at most for the swap, and all 173 orders that anybody was
-promised were there, once, at the price they would have had. Going back to a backup from the same moment would have lost
+promised were there, once, with the things they were for, and none of them at $1.00. Going back to a backup from the same moment would have lost
 40 to 56 of them each time. ([What was tested](docs/results.md))
 
 ```console
@@ -41,10 +41,10 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
    are such instants. There the gate shuts and virtax takes the point. It opens when the point is *ready*, not when the
    capture answers: a request in between could slip into the point, and would be replayed into it a second time.
 2. **Twins do not boot, and cannot get out.** They wake up with the sessions, caches and worker processes of that night,
-   each on a network of its own without egress. Uchron reads that back from the API before it goes on. So no patch and no
-   agent reaches another twin, or the machine that answers visitors.
+   each on a network of its own without egress. Uchron reads that back from the API before it goes on. So nothing
+   that runs in a twin reaches another one, or the machine that answers visitors.
 3. **Their clocks are held.** Virtax sets the clock of a new twin to today. A small helper in it, which virtax runs as a
-   guest service, wakes at that moment, sets it back, and holds it where it was when each request came in. So sessions last
+   guest service, wakes at that moment, sets it back, and holds it at about where it was when each request came in. So sessions last
    as long as they did, and dates come out the same. Whoever saw today in that instant is let out of it again: MariaDB's
    timer thread, caught in the middle of a round, would go round for ever. Those moments are read from the machine, not
    from the gate, for a capture moves a machine's clock, by as much as 73 ms in our lab.
@@ -54,7 +54,7 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
    refused, because its work still shows. One that breaks a page is refused, and blamed for that page alone.
 5. **The patched one overtakes the visitors.** When it has caught up, the gate shuts for the last few requests and opens
    onto the new machine. That gets the old one's ways out, and the old one is shut in and waits: `undo` passes on to it
-   what it missed, once each.
+   what it missed, once each. Should virtax not shut it in, the report begins with that.
 
 No two machines answer alike to the letter: session codes, page times, an order drawn anew for every answer, work done a
 moment after it. One rule tells all of that from a real change, without a word about any application: **what an unpatched
@@ -65,13 +65,13 @@ twin does as well is the application's way, and what only the patched one does i
 
 - **[`uchron blame`](docs/blame.md) finds the request when all you know is what you see.** The journal has every answer, so it
   tells when the page was last clean. A twin then lives through the few requests after that, and another one without the
-  suspect must never come to show it. In the store one request was found among 50,108 in 36 seconds; a twin had to hear 768 of
-  them again.
-- **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** It works on copies, and never touches the server
+  suspect must never come to show it. In the store one request was found among 50,108 in 36 seconds, and no twin had to hear
+  more than 768 of them again.
+- **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** What it asks for is done on copies, never on the server
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and
   uchron refused.
-- **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both in one instant, twins born
+- **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both while the gate is shut, twins born
   as pairs, and both swapped and undone together.
 
 ## Try it

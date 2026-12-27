@@ -46,7 +46,9 @@ pages be read next to a write. Leave it off for SQLite: there, a page being read
 
 ## Points
 
-Nobody has to think of points beforehand. `watch` takes one as it starts and then every hour in which somebody came,
-keeps those of the last day and one a day for two weeks before that, and stops before they fill virtax's pool, because
-a full pool stops the machine itself. `--from` starts from the newest point from before the time it is given, and
+Nobody has to think of points beforehand. `watch` takes one as it starts and then every hour in which somebody came, and
+keeps those of the last day and one a day for two weeks before that. When virtax's pool is nearly full it takes none,
+because a full pool stops the machine itself; one that you ask for by hand is taken all the same. A shop must not stay
+closed for a backup: when no first point can be taken, the gate opens without, and `uchron points` and `uchron status` say
+why there is nothing to go back to yet. `--from` starts from the newest point from before the time it is given, and
 `uchron points` shows them all.

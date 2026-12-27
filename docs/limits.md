@@ -42,5 +42,7 @@
   back every write for as long. With `--beside` it holds back points and swaps, and where there is always one inside while
   hundreds of others go past it, no swap comes about.
 
-The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
-more: with the usual points, of everything older than two weeks.
+The journal holds passwords and customers' data. Only its owner may read it. It lets go of what no point needs any more as
+soon as that is 64 MiB. So with the usual points a busy server's goes back two weeks and a little. On a quiet one, or behind
+a point that you took by hand, or while a swap can still be undone, older requests stay. It is no substitute for a date by
+which such data has to be gone.
