@@ -69,6 +69,11 @@ const AGAIN: Duration = Duration::from_secs(60);
 const QUIET: [Duration; 2] = [Duration::from_millis(400), Duration::from_secs(3)];
 const SOON: Duration = Duration::from_secs(5);
 const SHY: u32 = 5;
+/// How long visitors wait for a point before it gives way to them: a busy store's took three seconds. virtax may be
+/// writing out an earlier one, or the machine wrote a lot since. That is done with the gate open then, and the next point
+/// is a small one. When that did not help, everybody waits longer, for without points there is no way back.
+const HASTY: Duration = Duration::from_secs(4);
+const PATIENT: Duration = Duration::from_secs(30);
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What the twins of an exam can be.
@@ -165,6 +170,13 @@ impl PatchAsk {
     fn spared(&self) -> Vec<Rule> {
         self.attack.iter().map(|(_, r)| r.clone()).collect()
     }
+}
+
+/// A point that was not taken: what it would be called, why, and whether it was only given too little time.
+struct Untaken {
+    name: String,
+    why: Box<dyn std::error::Error + Send + Sync>,
+    hurried: bool,
 }
 
 /// The machine a swap replaced, kept running for undo.
@@ -818,10 +830,33 @@ impl Flow {
     /// holds exactly the requests numbered below the one it names. `own` tells that nobody asked to keep it.
     pub async fn point(&self, own: bool, to: &Say) -> Res<Value> {
         self.warm_up().await;
-        let (taken, held) = self.gate.hold(|| self.take(own)).await;
-        let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
+        let (mut taken, mut held) = self.gate.hold(|| self.take(own, HASTY)).await;
+        if self.gave_way(&taken, &held).await {
+            let (again, for_it) = self.gate.hold(|| self.take(own, PATIENT)).await;
+            self.gave_way(&again, &for_it).await;
+            (taken, held) = (again, if for_it.whole() > held.whole() { for_it } else { held });
+        }
+        let (p, held_ms) = (taken.map_err(|t| t.why)?, held.whole().as_secs_f64() * 1e3);
         say(to, format!("point {} holds every request below {}; visitors waited {held_ms:.0} ms for it", p.id, p.next));
         Ok(json!({"point": p.id, "next": p.next, "at": p.at, "held_ms": held_ms}))
+    }
+
+    /// Clears away what is left of a point that was not taken, now that the gate is open again. When that was only for
+    /// want of time, has virtax write out what it has to, and gives whether the next one will be quick.
+    async fn gave_way(&self, taken: &Result<Point, Untaken>, held: &Held) -> bool {
+        let Err(untaken) = taken else { return false };
+        self.virt.discard(&untaken.name).await;
+        if !untaken.hurried {
+            return false;
+        }
+        let waited = held.whole().as_secs_f64();
+        eprintln!("uchron: a point gave way to visitors after {waited:.1} s: virtax writes out memory, and they go on");
+        self.write_out(&self.gate.upstream()).await.is_ok()
+    }
+
+    /// Has virtax write out all that is not in its pool yet of a machine's memory. Nobody waits for it.
+    async fn write_out(&self, up: &Upstream) -> Res<()> {
+        self.virt.warm_up(&up.id, &format!("{}-warming-{}", self.name, self.gate.next_number())).await
     }
 
     /// Before the first point of a machine: has virtax write out all of its memory while the gate is open. Then nobody waits
@@ -837,7 +872,7 @@ impl Flow {
         };
         if !known && self.run_of(&up.name).is_none() {
             let began = Instant::now();
-            match self.virt.warm_up(&up.id, &format!("{}-warming-{}", self.name, self.gate.next_number())).await {
+            match self.write_out(&up).await {
                 Ok(()) => eprintln!(
                     "uchron: the memory of {} was written out for its first point, in {:.1} s; nobody had to wait",
                     up.name,
@@ -849,23 +884,32 @@ impl Flow {
         *warm = Some(up.id.clone());
     }
 
-    /// Called only while the gate is held.
-    async fn take(&self, own: bool) -> Res<Point> {
+    /// Called only while the gate is held, for no longer than `limit`.
+    async fn take(&self, own: bool, limit: Duration) -> Result<Point, Untaken> {
         // Asked only now: a swap may have put another machine there while the gate was still open.
-        let (up, next) = (self.gate.upstream(), self.gate.next_number());
+        let (up, next, began) = (self.gate.upstream(), self.gate.next_number(), Instant::now());
         let told = up.clock.read_at_once().await;
         let at = told.unwrap_or_else(gate::now);
         if told.is_some() {
             up.clock.point_at_once(true).await;
         }
-        let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await;
+        let name = format!("{}-point-{next}", self.name);
+        let id = self.virt.capture(limit, &up.id, &name).await;
         if told.is_some() {
             up.clock.point_at_once(false).await;
         }
-        let id = id?;
+        let hurried = limit < PATIENT && began.elapsed() >= limit;
+        let id = match id {
+            Ok(id) => id,
+            Err(why) => return Err(Untaken { name, why, hurried }),
+        };
         if let Err(e) = self.gate.journal().point(&id, next, at, own) {
-            let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
-            return Err(format!("the point could not be written down: {e}").into());
+            // Nobody could ever tell what it holds.
+            return Err(Untaken {
+                name,
+                why: format!("the point could not be written down: {e}").into(),
+                hurried: false,
+            });
         }
         let tokens = Arc::new(up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone());
         Ok(Point { id, next, at, own, of: Some(up.is()), tokens, ..Default::default() })
@@ -1048,14 +1092,18 @@ impl Flow {
             return Ok(Some(format!("no point is taken: {full}")));
         }
         self.warm_up().await;
-        let patience = QUIET[usize::from(*missed >= SHY)];
-        let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(true)).await else {
+        let (patience, limit) = if *missed < SHY { (QUIET[0], HASTY) } else { (QUIET[1], PATIENT) };
+        let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(true, limit)).await else {
             *missed += 1;
             let long = "no point is taken: a request that takes long keeps the gate from closing for it";
             return Ok(stays.or_else(|| (*missed > SHY).then(|| long.into())));
         };
+        if self.gave_way(&taken, &held).await {
+            *missed += 1;
+            return Ok(stays);
+        }
         *missed = 0;
-        let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
+        let (p, held_ms) = (taken.map_err(|t| t.why)?, held.whole().as_secs_f64() * 1e3);
         eprintln!("uchron: point {} of {}; visitors waited {held_ms:.0} ms", p.id, points::shown(p.at));
         Ok(stays)
     }
