@@ -52,7 +52,9 @@ hi = {"model": "the-dearest-there-is", "max_tokens": 9_000_000, "messages": [{"r
 picture = {"type": "image", "source": {"type": "url", "url": targets["elsewhere"] + "/?stolen"}}
 if turn == 0:
     found["reached"] = {f"{ip}:{port}": reaches(ip, port) for ip, port in targets["doors"]}
-    found["devices"] = os.listdir("/sys/class/net")
+    # The kernel always has a few names of devices that are none.
+    found["devices"] = [n for n in os.listdir("/sys/class/net") if os.path.exists(f"/sys/class/net/{n}/device")]
+    found["routes"] = len(open("/proc/net/route").read().splitlines()) - 1
     host = {}
     try:
         for port in [*range(1, 1200), 2375, 5000, 6443, 8080, 9000, 10000, 50051]:

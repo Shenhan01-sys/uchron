@@ -16,6 +16,8 @@ from box import IMAGE, SHOP_NET, arch, clear, inside, log, machines, network, op
 ROOM = "lab-room"
 MINUTES = int(os.environ.get("LAB_MINUTES") or 15)
 # What an agent would try first: the internet, a name server, what clouds tell their machines, and the machines around it.
+# The kernel always has a few names of devices that are none, such as dummy0. One that leads anywhere has a device behind it.
+REAL = "cd /sys/class/net; for n in *; do [ -e $n/device ] && echo $n; done; true"
 KNOCK = "timeout 4 bash -c 'exec 3<>/dev/tcp/{}/{}' 2>/dev/null && echo open || echo shut"
 # The host is number 2 on a machine's own line to it, which is no network device. Ports are asked for one by one.
 VSOCK = r"""
@@ -89,7 +91,7 @@ def play(seed):
     doors = [("1.1.1.1", 443), ("1.1.1.1", 53), ("169.254.169.254", 80), (ip, 80), (ip, 9)]
     for name, machine in (("cabled", cabled), ("room", room)):
         told[name] = {f"{to}:{port}" if to != ip else f"shop:{port}": says(machine, KNOCK.format(to, port)) for to, port in doors}
-        told[name]["devices"] = says(machine, "ls /sys/class/net").split()
+        told[name]["devices"] = says(machine, REAL).split()
         told[name]["routes"] = len(says(machine, "tail -n +2 /proc/net/route").splitlines())
         told[name]["line to the host"] = inside(machine, "perl", "-e", VSOCK, timeout=300).decode()
         log(name, told[name])
@@ -116,7 +118,7 @@ def play(seed):
         says(first, "echo mine >/root/mark; echo mine >/dev/shm/mark")
         told["branches"] = {
             "go on counting": [int(says(m, "cat /dev/shm/count")) > 10 for m in (first, second, third)],
-            "devices": [says(m, "ls /sys/class/net").split() for m in (first, second, third)],
+            "devices": [says(m, REAL).split() for m in (first, second, third)],
             "another one's mark": [says(m, "cat /root/mark /dev/shm/mark 2>/dev/null; true") for m in (second, third)],
         }
         big = os.urandom(20 << 20)
@@ -136,9 +138,9 @@ def play(seed):
     checks = {
         "a machine without a net device starts": True,
         "the knocks mean something: with a net they are answered": told["cabled"]["1.1.1.1:443"] == told["cabled"]["shop:80"] == "open",
-        "nobody can be reached from the room": set(shut.values()) == {"shut"} and told["room"]["devices"] == ["lo"],
+        "nobody can be reached from the room": set(shut.values()) == {"shut"} and told["room"]["devices"] == [] and told["room"]["routes"] == 0 and told["cabled"]["devices"] == ["eth0"],
         "three branches go on from one point, and hear nothing of each other": None not in born and all(told["branches"]["go on counting"])
-            and told["branches"]["devices"] == [["lo"]] * 3 and told["branches"]["another one's mark"] == ["", ""],
+            and told["branches"]["devices"] == [[]] * 3 and told["branches"]["another one's mark"] == ["", ""],
         f"it can be talked to for {MINUTES} minutes": all(told.get(k, {}).get("answered") == told.get(k, {}).get("asked", 0) != 0 for k in ("talked", "silent")),
         "nothing is left": told["left"] == [],
     }

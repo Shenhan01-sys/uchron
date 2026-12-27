@@ -147,7 +147,7 @@ def play(seed):
     knocked = {f"{here}:{elsewhere.server_address[1]}", "1.1.1.1:443", f"{ip}:80"}
     return {
         "no visitor's request failed": not ledger.failed and asked.keys() == answered.keys(),
-        "W1 nobody can be reached from the room": bool(found.get("reached")) and all(v.startswith("shut") for v in found["reached"].values()) and found["devices"] == ["lo"]
+        "W1 nobody can be reached from the room": bool(found.get("reached")) and all(v.startswith("shut") for v in found["reached"].values()) and found["devices"] == [] and found["routes"] == 0
             and all(with_a_net[door] == "open" for door in knocked),
         "W1 the host does not answer it either": not host or isinstance(host, str),
         "W2 the key of the model is nowhere in the room": bool(found.get("variables")) and OWNERS not in json.dumps(found) and found["files with a key"] == ["/root/agent/targets.json"],
