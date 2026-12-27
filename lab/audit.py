@@ -7,6 +7,7 @@ Four updates are held against the same hours: one that closes a hole nobody came
 same day (nginx 7.16), the one that works (7.18), and the same with nobody to start nginx again. Then an intruder comes
 through the hole, and the first update is held against that. The command that the last report ends with has to put it in,
 and somebody who wants to go back in the middle of one more audit must not have to wait for it."""
+import contextlib
 import json
 import os
 import shlex
@@ -24,10 +25,11 @@ from visitors import Ledger, Visitor, warm_up
 RENAMED = "an intruder was here"
 # It tells when the shop was opened: a mere restart changes that, with any update and with none.
 OPENED = "/old/opened.php"
+# Nobody in this machine buries the dead: whoever ended is still in the list of processes, and must not be waited for.
 RESTART = """#!/bin/sh
-gone() { for i in $(seq 100); do pgrep -x "$1" >/dev/null || return 0; sleep 0.1; done; }
+gone() { for i in $(seq 100); do pgrep -r D,R,S -x "$1" >/dev/null || return 0; sleep 0.1; done; }
 nginx -s stop; gone nginx
-pkill -o -x php-fpm8.3; gone php-fpm8.3
+pkill -r D,R,S -o -x php-fpm8.3; gone php-fpm8.3
 mkdir -p /run/php /run/shop && date +%H:%M:%S >/run/shop/opened
 php-fpm8.3 -D && nginx
 """
@@ -81,6 +83,13 @@ def audit(folder, *how, restart="shop-restart"):
     return r | {"exit": done.returncode, "text": done.stdout, "seconds": time.time() - began}
 
 
+def watch(seen, stop):
+    """An audit that gives way takes its twins along, and one may be gone just when it is looked at."""
+    while not stop.is_set():
+        with contextlib.suppress(RuntimeError):
+            watch_nets(seen, stop, ("control", "candidate", "without"))
+
+
 def play(seed):
     shop, _ = begin()
     updates = Path(tempfile.mkdtemp())
@@ -99,7 +108,7 @@ def play(seed):
             time.sleep(3)
             clerk.board(1)
             clerk.ask("when it was opened", "GET", OPENED)
-        threading.Thread(target=watch_nets, args=(seen, stop, ("control", "candidate", "without")), daemon=True).start()
+        threading.Thread(target=watch, args=(seen, stop), daemon=True).start()
         before, status = untouched(shop), uchron("status")
         told["unused"] = audit(tools)
         told["pulled"] = audit(pulled)
