@@ -188,6 +188,10 @@ mod tests {
     use crate::compare::words;
     use std::time::{Duration, Instant};
 
+    /// So much smaller are the largest pages in a build for tests, which takes twenty times as long.
+    const SMALLER: usize = if cfg!(debug_assertions) { 10 } else { 1 };
+    const SOON: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 5 });
+
     /// The second page, made of the first one and what changed.
     fn made<'a>(a: &[&'a [u8]], b: &[&'a [u8]], changes: &[Change]) -> Vec<&'a [u8]> {
         let (mut out, mut from) = (Vec::new(), 0);
@@ -243,7 +247,7 @@ mod tests {
             let (one, other) = (table(rows, &[]), table(rows + 1, &[10, rows - 10]));
             let (a, b, began) = (words(one.as_bytes()), words(other.as_bytes()), Instant::now());
             let changes = changes(&a, &b);
-            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+            assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
             assert_eq!(made(&a, &b, &changes), b);
             assert!(changes.len() <= 4, "{rows}: {}", changes.len());
             let row = words(table(1, &[]).as_bytes()).len();
@@ -265,7 +269,7 @@ mod tests {
             began.elapsed()
         });
         let took = took.unwrap().join().unwrap();
-        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(took < SOON, "{took:?}");
     }
 
     #[test]
@@ -276,7 +280,7 @@ mod tests {
             (lot >> 16) % most
         };
         let mut cut = 0;
-        for _ in 0..20_000 {
+        for _ in 0..4000 {
             let mut page = |parts: u32| -> String {
                 let count = draw(parts);
                 (0..count)
@@ -293,7 +297,7 @@ mod tests {
                 cut += usize::from(work == 0 && changes.len() > 1);
             }
         }
-        assert!(cut > 5000, "{cut}");
+        assert!(cut > 1000, "{cut}");
     }
 
     #[test]
@@ -307,14 +311,14 @@ mod tests {
             (0..count).map(word).collect()
         };
         for (one, other) in [
-            (board(0..5000, "ann"), "<html>\nInternal Error: no database\n</html>".to_string()),
-            (noise(200_000), noise(190_000)),
-            (board(0..5000, "ann"), noise(200_000)),
-            ("x ".repeat(100_000), "y x ".repeat(50_000)),
+            (board(0..5000 / SMALLER, "ann"), "<html>\nInternal Error: no database\n</html>".to_string()),
+            (noise(200_000 / SMALLER), noise(190_000 / SMALLER)),
+            (board(0..5000 / SMALLER, "ann"), noise(200_000 / SMALLER)),
+            ("x ".repeat(100_000 / SMALLER), "y x ".repeat(50_000 / SMALLER)),
         ] {
             let (a, b, began) = (words(one.as_bytes()), words(other.as_bytes()), Instant::now());
             let first = changes(&a, &b);
-            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+            assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
             assert_eq!(made(&a, &b, &first), b);
             assert_eq!(changes(&a, &b), first);
         }

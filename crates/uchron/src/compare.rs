@@ -773,7 +773,8 @@ mod tests {
         let code = "Zm9vYmFyMTIzNDU2Nzg5MA==";
         let page = format!("{slashes}?key={code}\"");
         assert!(words(page.as_bytes()).contains(&code.as_bytes()), "and a code behind it is found");
-        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
+        let soon = if cfg!(debug_assertions) { 60 } else { 5 };
+        assert!(began.elapsed().as_secs() < soon, "{:?}", began.elapsed());
     }
 
     #[test]
