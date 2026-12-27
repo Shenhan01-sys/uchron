@@ -78,8 +78,9 @@ const CROWD: usize = 4;
 /// How often an unpatched twin is asked in a row whether it tells now one thing and then another, as the patched did.
 const SWAYS: usize = 12;
 /// And how often when nothing is left to explain but an order. A program in Go that goes through a map of two things
-/// tells the second one first only once in eight times, so twelve answers show one order only in one case of six.
-const ORDERS: usize = 64;
+/// tells the second one first only once in eight times, so twelve answers show one order only in one case of six, and
+/// sixty-four in one of five thousand, which three thousand histories by lot did come upon.
+const ORDERS: usize = 128;
 /// How many answers of one kind of page that came right only later are looked into.
 const EARLY: usize = 6;
 /// How many words of one kind of page are remembered at most that were seen to change places.

@@ -50,6 +50,10 @@ const THINKS: Duration = Duration::from_millis(110);
 /// How long one of the patches takes to count a new thing.
 const LAG: Duration = Duration::from_millis(120);
 
+/// Histories in which uchron and the key once disagreed: a page led to another thing of the same name, the witness showed
+/// a rare order in none of 64 answers, and nobody asked for the page that would have told of the intruder's work.
+const ONCE_WRONG: [u64; 4] = [615, 830, 1758, 2888];
+
 struct Dice(u64);
 
 impl Dice {
@@ -236,7 +240,7 @@ type Pages = Vec<Page>;
 
 /// What every request is answered when the attack does or does not come, without anything that is drawn anew, and when
 /// the shop does them in this order. Somebody whose last page failed, and had not failed in `was`, has no slip to send
-/// the next form with.
+/// the next form with. A page leads to a thing by who made it: another thing may have its number, title and owner.
 fn played(
     acts: &[(usize, Act)],
     order: &[usize],
@@ -245,17 +249,27 @@ fn played(
     was: Option<&[Pages]>,
 ) -> (Vec<Pages>, Things) {
     let (mut things, mut without_slip) = (Things::default(), HashSet::new());
-    let mut pages = vec![Vec::new(); acts.len()];
+    let (mut pages, mut made) = (vec![Vec::new(); acts.len()], Vec::new());
     for &i in order {
         let (who, act) = &acts[i];
         if !attack && act.of_the_attack() {
             continue;
         }
         let seen = things.all.len();
-        let page = match act {
+        let mut page = match act {
             Act::Add(_) | Act::Rename(..) if without_slip.contains(who) => (403, vec!["who are you?".to_string()]),
             _ => things.turn(*who, act, patch, seen),
         };
+        if things.all.len() > seen {
+            made.push(i);
+        }
+        for line in &mut page.1 {
+            for kind in [LEADS, RECEIPT] {
+                if let Some(n) = line.strip_prefix(kind).and_then(|n| n.parse::<usize>().ok()) {
+                    *line = format!("{kind}the thing of act {}", made[n]);
+                }
+            }
+        }
         if was.is_some_and(|was| was[i].first().is_none_or(|was: &Page| was.0 != page.0)) {
             without_slip.insert(*who);
         } else {
@@ -659,6 +673,8 @@ struct Outcome {
     moved: usize,
     /// Whether it was refused for something else, and some codes were not looked into.
     untold: bool,
+    /// Whether the intruder's work is still in the machine, and no answer shows it.
+    unseen: bool,
     /// How many pages were read while somebody wrote, how many came after a write and saw nothing of it, and how many
     /// came before one and saw it.
     beside: [usize; 3],
@@ -718,7 +734,7 @@ async fn history(seed: u64) -> Outcome {
     let count = |of: &dyn Fn(&usize) -> bool| (0..acts.len()).filter(of).count();
     let beside = [count(&|i| company(*i)), count(&|i| turned(i, false)), count(&|i| turned(i, true))];
     let ((was, attacked), (without, unharmed)) = (key(Patch::Nothing, true, None), key(Patch::Nothing, false, None));
-    let (now, _) = key(patch, true, Some(&was));
+    let (now, patched) = key(patch, true, Some(&was));
     let renamed = patch == Patch::Renames && !expected;
     let others = || (0..acts.len()).filter(|i| !attack.contains(i));
     let differ = |i: &usize| now[*i].iter().zip(&without[*i]).filter(|(now, without)| now != without).count();
@@ -830,7 +846,8 @@ async fn history(seed: u64) -> Outcome {
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, heard, slowly, moved, untold: false, beside, wrong: Vec::new() };
+    let mut out =
+        Outcome { patch, fine, heard, slowly, moved, untold: false, unseen: false, beside, wrong: Vec::new() };
     if !early.is_empty() {
         out.wrong
             .push(format!("every visitor gave the shop its time, and the witness differed for a moment: {early:?}"));
@@ -840,7 +857,10 @@ async fn history(seed: u64) -> Outcome {
     }
     // What is in the machines at the end, whatever they were heard to tell.
     let holds = |role: &str| shops.lock().unwrap()[role].lock().unwrap().things.all.clone();
-    for (role, key) in [("control", &attacked), ("without", &unharmed), ("candidate", &unharmed)] {
+    // A patch that says no and does it all the same is found out by an answer that shows it. When nobody asks for one any
+    // more, uchron cannot know, and the README says so.
+    out.unseen = judged.against.is_empty() && fine && patched.all != unharmed.all;
+    for (role, key) in [("control", &attacked), ("without", &unharmed), ("candidate", &patched)] {
         let (there, right) = (holds(role), judged.against.is_empty() || role != "candidate");
         if right && there != key.all {
             out.wrong.push(format!("the {role} holds {there:?}, and should hold {:?}", key.all));
@@ -883,9 +903,11 @@ async fn history(seed: u64) -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
     let given = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-    let seeds: Vec<u64> = match given("UCHRON_HISTORY") {
-        Some(one) => vec![one],
-        None => (given("UCHRON_FIRST").unwrap_or(1)..).take(given("UCHRON_HISTORIES").unwrap_or(24) as usize).collect(),
+    let first = given("UCHRON_FIRST").unwrap_or(1);
+    let seeds: Vec<u64> = match (given("UCHRON_HISTORY"), given("UCHRON_HISTORIES")) {
+        (Some(one), _) => vec![one],
+        (_, Some(all)) => (first..first + all).collect(),
+        _ => (1..=24).chain(ONCE_WRONG).collect(),
     };
     let began = Instant::now();
     assert!(gate::open_files() > 4096, "every history takes a hundred");
@@ -901,7 +923,7 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         })
     });
     let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
-    let (mut beside, mut moved, mut untold) = ([0; 3], [0; 2], 0);
+    let (mut beside, mut moved, mut untold, mut unseen) = ([0; 3], [0; 2], 0, 0);
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
@@ -909,13 +931,15 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         heard[1] += usize::from(o.slowly);
         moved[usize::from(o.fine)] += o.moved;
         untold += usize::from(o.untold);
+        unseen += usize::from(o.unseen);
         beside.iter_mut().zip(o.beside).for_each(|(all, one)| *all += one);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
     let took = began.elapsed().as_secs_f64();
     println!(
         "{} histories in {took:.0} s, {heard:?} with a second witness and a second try, {moved:?} times once more in another \
-         second for bad patches and for good ones, {untold} refused with codes that nobody looked into, {beside:?} pages \
+         second for bad patches and for good ones, {untold} refused with codes that nobody looked into, {unseen} \
+         let in with the intruder's work still there and in no answer, {beside:?} pages \
          read beside a write, before it although they came later, and behind it although they came earlier; [refused, fine]: {kinds:?}",
         seeds.len()
     );
