@@ -54,7 +54,7 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
    refused, because its work still shows. One that breaks a page is refused, and blamed for that page alone.
 5. **The patched one overtakes the visitors.** When it has caught up, the gate shuts for the last few requests and opens
    onto the new machine. That gets the old one's ways out, and the old one is shut in and waits: `undo` passes on to it
-   what it missed, once each. Should virtax not shut it in, the report begins with that.
+   what it missed, once each. Should virtax not shut it in, uchron says so as it swaps.
 
 No two machines answer alike to the letter: session codes, page times, an order drawn anew for every answer, work done a
 moment after it. One rule tells all of that from a real change, without a word about any application: **what an unpatched

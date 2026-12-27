@@ -28,7 +28,7 @@ points that were taken.
 | a point of the shop being taken | 113 | 0.064 s | 0.16 s | 0.82 s |
 | the same, eighty in a row and three times over | 245 | 0.066 s | 0.11 s | 2.56 s |
 | a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.063 s | 0.21 s | 0.33 s |
-| a point of the shop and its database, in one instant | 9 | 0.15 s | 0.24 s | 0.78 s |
+| a point of the shop and its database, with the gate shut for both | 9 | 0.15 s | 0.24 s | 0.78 s |
 | a point of Gitea being taken | 12 | 0.067 s | 0.76 s | 2.82 s |
 | the patched shop taking over | 57 | 0.006 s | 0.017 s | 1.53 s |
 | the patched shop and its database taking over | 6 | 0.013 s | 0.045 s | 0.85 s |
@@ -110,8 +110,9 @@ Two things about that pace. It is the mean of the whole day; in the first ten se
 was under 50 a second. And we had wanted 40 of every 100 requests to be for pages that the store itself makes. There were
 14: the others were for pictures and styles, as in a real store, and those are easy to serve.
 
-What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
-the history that goes on nobody ever changed it. The journal knows who they are.
+What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at another price than they
+saw, for in the history that goes on nobody ever changed it. (We checked that no such thing was sold at 1.00, and not each
+price.) The journal knows who they are.
 
 ## Who did it, among fifty thousand requests
 
