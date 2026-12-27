@@ -1,0 +1,65 @@
+# How the answers are judged
+
+[Uchron](../README.md)
+
+| Twin | Patched | Gets the attack | What it is for |
+|---|---|---|---|
+| the witness | no | yes | It must answer every request as the machine did. Where a page differs, the machine itself is asked once more, for it may have answered before its work was done. If it still does not agree with the witness, the replay cannot be trusted, and nothing is swapped. If it does, the report names the page. |
+| the history without the attack | no | no | It shows what everybody would have seen had the intruder never come. |
+| the patched one | yes | yes | It gets the attack like the machine did, and must answer like the history in which it never came. |
+
+So nobody writes a test for the patch. The recorded traffic is the test, and the unpatched twins give the right answers to
+it. An empty patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
+refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
+because every request you call the attack must be answered otherwise than it was. (Only one that had been turned away
+then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) A patch that breaks a page is refused,
+and blamed for that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer
+it changes is one that you must expect.
+
+No two machines answer alike to the letter. Session codes, commit hashes, the time a page took, an order drawn anew for
+every answer, and work done a moment after the answer are told from real changes without a word about any application.
+One rule decides: **what an unpatched twin does as well is the application's way, and what only the patched one does is
+the patch's doing.**
+
+- A random code may differ in the patched twin only where the witness got another one there, too.
+- What a visitor wrote before any server told it is no random code, however much it looks like one: an account to pay to,
+  the number of a parcel.
+- A number may change from one answer to the next only if it also does so without the patch.
+- An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
+  patched did the same.
+- A list in another order is no change when it holds the same words.
+- When the server died in the middle of a write, nobody knows whether it was done. The witness is replayed with it and
+  without it, and whichever fits is right.
+
+If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
+for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
+
+## The report
+
+This is the one on the nginx update that Ubuntu published, and pulled back the same day. `--html` writes it as a page of
+its own, with the histories side by side:
+
+```
+lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62, 64, 68, 69 and 4 more: nothing swapped
+
+  patch    sha256sum /usr/sbin/nginx && nginx -s stop; for i in $(seq 100); do pgr…
+  replay   41 requests since pnt_9088fea2ac4ab39fea25 of 2026-12-26 10:56:07, in 21 s
+  witness  the unpatched twin answered exactly as the machine did, so the replay can be trusted
+  against  the patch changed 9 answers that nobody expects: requests 61, 62, 64, 68, 69 and 4 more
+  patched  the patched twin changed 9 answers, in 2 groups:
+
+  1. 6 × GET /css/v-a1b2c3/*.css
+     200 became 404; requests 61, 62, 64, 69, 71 and 1 more
+     as expected?  --accept '61,62,64,69,71,91'
+
+  2. 3 × GET /css/v-a1b2c3/print.min.css
+     304 became 404; requests 68, 77, 85
+     not every changed request carries: if-modified-since, if-none-match
+     as expected?  --accept '68,77,85'
+```
+
+`patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
+with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
+out: whoever broke into it may still be there. `undo` passes on to it every request since the swap, once each, and stops
+with everything as it was when it does not take a write. When it does not even say whether it took one, somebody has to
+look, for it is never given the same write twice.

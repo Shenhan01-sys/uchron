@@ -1,0 +1,40 @@
+# What it cannot do
+
+[Uchron](../README.md)
+
+- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
+- **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
+  is stopped, or killed, goes on with both when it starts again.
+- **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
+  somebody else's server for part of its answers will answer differently there, and uchron then refuses to swap.
+- **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
+  machine once it has taken over, a second time.
+- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
+  or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
+  honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
+  who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody
+  was told the number, it does not notice.
+- **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
+  and is gone after a swap.
+- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
+  shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
+  answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
+  attack left behind.
+- **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and
+  no log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages
+  it is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an
+  agent that has a shell a user of its own: the journal is a file that only its owner may read.
+- **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
+  was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
+  once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
+- **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
+  visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
+  busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.
+- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
+  beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds
+  back every write for as long. With `--beside` it holds back points and swaps, and where there is always one inside while
+  hundreds of others go past it, no swap comes about.
+
+The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
+more: with the usual points, of everything older than two weeks.
