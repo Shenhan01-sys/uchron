@@ -981,10 +981,12 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
             (seed, history(seed).await)
         })
     });
+    let runs =
+        seeds.iter().zip(runs).map(async |(seed, run)| run.await.unwrap_or_else(|e| panic!("history {seed}: {e}")));
     let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
     let (mut beside, mut moved, mut untold, mut unseen) = ([0; 3], [0; 2], 0, 0);
     for run in join_all(runs).await {
-        let (seed, o) = run.unwrap();
+        let (seed, o) = run;
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
         heard[0] += usize::from(o.heard);
         heard[1] += usize::from(o.slowly);
