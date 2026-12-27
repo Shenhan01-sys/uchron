@@ -209,7 +209,6 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
   the swap it gives the new machine the old one's ways out, and shuts the old one in, while both run.
 - **Commands and files into a running machine**, which is how a patch gets into a twin that can download nothing.
 - **The state of the pool**, so that points never fill it.
-
 - **A guest service**, which is how the clock helper gets into a machine, is kept running, and learns that it woke up in a
   twin: its machine's id is another one, and its machine's name is a twin's.
 
@@ -352,10 +351,10 @@ journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a 
 let in. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
 answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
-A point costs virtax's pool what the machine wrote since the last one. About 132 MiB of that stayed taken in our lab for as
-long as the machine's disk lives, even after the point is let go of, for virtax 0.1.21 does not merge the layers of a disk
-that hold data yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every
-hour. Hours in which nobody came cost nothing.
+A point costs virtax's pool what the machine wrote since the last one. In our lab, with virtax 0.1.21, about 132 MiB of
+that stayed taken for as long as the machine's disk lives, even after the point is let go of, for the layers of a disk that
+hold data were not merged yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody
+comes every hour. Hours in which nobody came cost nothing.
 
 After a point the machine's memory is mapped anew as it is read, and copied as it is written to. In the store with its 300
 shoppers, pages took up to 5 seconds for some seconds after one. Most of that is there without uchron as well, and our
