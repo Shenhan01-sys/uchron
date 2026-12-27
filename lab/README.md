@@ -56,6 +56,7 @@ $ POOL_SIZE=40GiB lab/install-virtax.sh
 $ python3 lab/store.py build                        # with MariaDB and a catalogue of 1,200 things
 $ python3 lab/store.py rush 1                       # somebody sets 300 prices to 1.00, and people go on buying
 $ python3 lab/store.py blame 1                      # why do things cost 1.00? One request did it, behind 50,000 others
+$ python3 lab/store.py blame 1 60 6000              # the same with 60 shoppers and 6,000 requests, for a small server
 $ python3 lab/store.py load 300 40                  # what the store gets through, straight and through the gate
 ```
 
