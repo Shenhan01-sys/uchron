@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 /// How many answers are read behind the first one that has the sign.
 const FURTHER: usize = 5_000;
 /// How many requests that each do it by themselves are looked for.
-const MANY: usize = 5;
+pub(super) const MANY: usize = 5;
 /// How long a twin that does not have the sign in the end is given before it is asked once more.
 const AGAIN: Duration = Duration::from_millis(100);
 /// How much later a twin is asked that does not have the sign: by then no page is left that was put away before.
@@ -537,7 +537,10 @@ impl<C: Cradle> Search<'_, C> {
 
     /// Looks among the writes with twins that get only the reads somebody needed, for a busy shop has fifty between two
     /// writes. `half` is where the page was last seen without the sign: most of the time whoever did it came after that.
-    /// But a read may have done it as well, so only a twin that gets every one can tell that there is nobody else.
+    ///
+    /// That is a guess, for a read may have a part in it: a link that takes away what somebody honest wrote, or one that
+    /// does it as well. So whoever is found like that is held against twins that get the reads, too. When those do not say
+    /// the same, it is looked for with all of them.
     async fn before_that(&mut self, path: &Path, half: u64) -> Res<Option<(BTreeSet<u64>, bool)>> {
         let (writes, all, idle) = {
             let (tail, seen) = (self.tail.lock().await, self.seen.to);
@@ -547,13 +550,35 @@ impl<C: Cradle> Search<'_, C> {
             };
             (tail.writes(path.from, seen), tail.numbers(path.from, seen), idle)
         };
-        let short = (idle.len() > path.idle.len()).then(|| Path { idle: Arc::new(idle), ..path.clone() });
-        let short = short.iter().map(|short| (short, &writes, Some(half)));
-        let mut blamed = BTreeSet::new();
-        for (way, suspects, half) in short.chain([(path, &writes, None), (path, &all, None)]) {
-            while let Some(no) = self.first_side_by_side(way, suspects, &blamed, half).await? {
+        let (mut path, mut blamed) = (path.clone(), BTreeSet::new());
+        if idle.len() > path.idle.len() {
+            let short = Path { idle: Arc::new(idle), ..path.clone() };
+            while let Some(no) = self.first_side_by_side(&short, &writes, &blamed, Some(half)).await? {
+                if no < half {
+                    // The reads up to there were left out all along, and one of them may have taken it back.
+                    path.idle = Arc::default();
+                }
+                let later = |from: u64| writes.iter().filter(move |w| **w >= from).chain(&blamed).copied().collect();
+                let but: BTreeSet<u64> = blamed.iter().copied().chain([no]).collect();
+                let walked = self.walk_side_by_side(&path, vec![later(no + 1), later(no), but.clone()]).await?;
+                let [with, before, without] = [0, 1, 2].map(|i| self.has(walked[i]));
+                if !with || before {
+                    say(
+                        self.to,
+                        format!("with every read it is not request {no} that the page begins with: once more so"),
+                    );
+                    break;
+                }
+                blamed = but;
+                if !without || blamed.len() == MANY {
+                    return Ok(Some((blamed, without)));
+                }
+            }
+        }
+        for suspects in [writes, all] {
+            while let Some(no) = self.first_side_by_side(&path, &suspects, &blamed, None).await? {
                 blamed.insert(no);
-                let walked = self.walk(path, &blamed, false).await?;
+                let walked = self.walk(&path, &blamed, false).await?;
                 let more = self.has(walked);
                 if !more || blamed.len() == MANY {
                     return Ok(Some((blamed, more)));
@@ -654,6 +679,8 @@ impl<C: Cradle> Search<'_, C> {
             }
             enough = many.iter().zip(&walked).find(|(_, w)| self.has(**w)).map_or(enough, |(many, _)| *many);
             not = many.into_iter().take_while(|many| *many < enough).last().or(not);
+            let left = enough - not.map_or(0, |not| not + 1) + 1;
+            say(self.to, format!("{} twins say that it is one of {left}", walked.len()));
         }
     }
 

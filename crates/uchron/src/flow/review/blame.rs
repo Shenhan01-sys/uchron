@@ -2,7 +2,7 @@
 
 use super::{
     super::{
-        blame::{Cradle, Found, Gap, Look, Search, Sign, gaps},
+        blame::{Cradle, Found, Gap, Look, MANY, Search, Sign, gaps},
         needed,
     },
     *,
@@ -498,7 +498,7 @@ async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
     .await;
     for (thief, (found, twins)) in found.into_iter().enumerate() {
         assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
-        assert!(twins <= 12, "{twins} twins for {thief}");
+        assert!(twins <= 14, "{twins} twins for {thief}");
     }
 }
 
@@ -519,9 +519,9 @@ async fn what_people_only_read_is_not_read_again_by_every_twin_that_looks_for_wh
     READ.store(0, SeqCst);
     let (found, twins) = blamed(&day, counted, nothing, &sign, &[("early", 0)]).await;
     assert_eq!(numbers(&found), [22]);
-    // Twice, once with a point on the way. The two that find out that the page was put away get them all, and the last one,
-    // which has to tell that nobody else did it. None in between does.
-    assert_eq!(READ.load(SeqCst), 2 * 3 * 20, "of {twins} twins each");
+    // Twice, once with a point on the way. The two that find out that the page was put away get them all, and the three in
+    // the end that whoever was found is held against. None in between does.
+    assert_eq!(READ.load(SeqCst), 2 * 5 * 20, "of {twins} twins each");
     assert!(twins >= 7, "{twins}");
     // A read that opens the door to the theft: without it nobody is let in.
     let door: Rules = |shop, req| match req.target.as_str() {
@@ -535,6 +535,116 @@ async fn what_people_only_read_is_not_read_again_by_every_twin_that_looks_for_wh
     let day = day_of("busy-door", door, &story).await;
     let (found, _) = blamed(&day, door, nothing, &sign, &[("early", 0)]).await;
     assert_eq!(numbers(&found), [22]);
+}
+
+/// A shop that puts its page away, and in which links do more than show: one takes back what was written, and one hides it.
+fn with_links(shop: &mut Shop, req: &Request) -> Response {
+    match req.target.as_str() {
+        "/undo" => shop.account.clear(),
+        "/hide" => shop.blocked = "hidden".into(),
+        "/unhide" => shop.blocked.clear(),
+        "/" if shop.kept.is_none() || shop.now >= shop.kept_at + 3600 => {
+            shop.kept = Some(if shop.blocked.is_empty() { shop.account.clone() } else { String::new() });
+            shop.kept_at = shop.now;
+            return shelved(shop, req);
+        }
+        _ => return shelved(shop, req),
+    }
+    Response::own(200, "OK", "<p>done</p>")
+}
+
+/// Whoever wrote something that a link took away again is not to blame for what somebody wrote after that. Such a link
+/// tells nothing that anybody needed, so the twins that search do without it.
+#[tokio::test]
+async fn nobody_is_blamed_for_what_a_link_had_taken_away_already() {
+    let end = [("/order", "x"), ("/", "")];
+    let hidden = [("/account", EVE), ("/hide", "")];
+    let taken = [("/account", EVE), ("/undo", "")];
+    let stories = [
+        ([&[("/", ""), ("/", "")][..], &hidden, &[("/unhide", "x")], &end].concat(), 4),
+        ([&[("/", "")][..], &hidden, &[("/", ""), ("/unhide", "x")], &end].concat(), 4),
+        ([&[("/", ""), ("/", "")][..], &taken, &[("/steal", EVE)], &end].concat(), 4),
+        ([&[("/", "")][..], &taken, &[("/", ""), ("/steal", EVE)], &end].concat(), 4),
+    ];
+    for (n, (story, thief)) in stories.into_iter().enumerate() {
+        let day = day_of(&format!("links-{n}"), with_links, &story).await;
+        let (found, twins) = blamed(&day, with_links, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+        assert_eq!(numbers(&found), [thief], "{story:?}, {twins} twins");
+    }
+}
+
+/// The same on days drawn by lot. By the shop's book the first who did it is the one with whom it begins when nobody
+/// writes after them, and every other one the same without those before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_days_drawn_by_lot_with_links_that_take_things_away_the_book_is_right_as_well() {
+    const KINDS: [(&str, &str); 8] = [
+        ("/note", "x"),
+        ("/x", ""),
+        ("/account", EVE),
+        ("/steal", EVE),
+        ("/undo", ""),
+        ("/hide", ""),
+        ("/unhide", "x"),
+        ("/account", ANA),
+    ];
+    let mut lot = 0x51f1_5ee9_u64;
+    let mut draw = |n: usize| {
+        lot ^= lot << 13;
+        lot ^= lot >> 7;
+        lot ^= lot << 17;
+        (lot % n as u64) as usize
+    };
+    let shows = |story: &[(&str, &str)], without: &dyn Fn(u64) -> bool| {
+        let (mut eve, mut hidden) = (false, false);
+        for (_, (target, body)) in (0..).zip(story).filter(|(no, _)| !without(*no)) {
+            match *target {
+                "/account" | "/steal" => eve = *body == EVE,
+                "/undo" => eve = false,
+                "/hide" => hidden = true,
+                "/unhide" => hidden = false,
+                _ => {}
+            }
+        }
+        eve && !hidden
+    };
+    let mut days = Vec::new();
+    while days.len() < 24 {
+        let mut story = vec![("/", ""), ("/", "")];
+        story.extend((0..3 + draw(6)).map(|_| KINDS[draw(KINDS.len())]));
+        story.extend([("/order", "x"), ("/", "")]);
+        let writes: Vec<u64> = (0..).zip(&story).filter(|(_, (_, body))| !body.is_empty()).map(|(no, _)| no).collect();
+        let mut book = BTreeSet::new();
+        while shows(&story, &|no| book.contains(&no)) {
+            let first = writes
+                .iter()
+                .filter(|no| !book.contains(*no))
+                .find(|first| shows(&story, &|no| book.contains(&no) || no > **first && writes.contains(&no)));
+            let Some(first) = first else { break };
+            book.insert(*first);
+        }
+        if !book.is_empty() && book.len() < MANY {
+            days.push((story, book));
+        }
+    }
+    let links = days.iter().filter(|(story, _)| story.iter().any(|(target, _)| ["/undo", "/hide"].contains(target)));
+    assert!(links.count() >= 10, "the lots are too much alike");
+    let room = Arc::new(tokio::sync::Semaphore::new(4));
+    let judged = days.into_iter().enumerate().map(|(n, (story, book))| {
+        let room = room.clone();
+        tokio::spawn(async move {
+            let _seat = room.acquire_owned().await.unwrap();
+            let day = day_of(&format!("lot-links-{n}"), with_links, &story).await;
+            let (found, _) = blamed(&day, with_links, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+            let found = numbers(&found);
+            assert!(
+                found.iter().all(|no| book.contains(no)),
+                "{story:?}: {found:?} are blamed, and the book names {book:?}"
+            );
+            found.len() == book.len()
+        })
+    });
+    let all: Vec<bool> = join_all(judged).await.into_iter().map(Result::unwrap).collect();
+    println!("{} of {} days as the book has them", all.iter().filter(|same| **same).count(), all.len());
 }
 
 /// Whichever of the twins is not born, none of the others is left behind.

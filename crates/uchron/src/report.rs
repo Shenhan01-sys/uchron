@@ -495,8 +495,8 @@ pub fn blamed(r: &Value) -> String {
         _ => String::new(),
     };
     let without = match r["more"] == true {
-        true => format!("There may be more: a twin that got everything but {them} came to the same"),
-        false => format!("A twin that got everything but {them} never came to that"),
+        true => format!("There may be more: a twin without {them} came to the same"),
+        false => format!("A twin without {them} never came to that"),
     };
     out.extend([String::new(), format!("{who}{among}. {without}.")]);
     if let Some(n) = r["idle"].as_u64().filter(|n| *n > 0) {
@@ -1029,7 +1029,7 @@ mod tests {
             "not yet in request 90",
             "POST /old/rename.php",
             "This request did it, among 2",
-            "everything but it never came",
+            "A twin without it never came",
             "uchron patch shop --attack 92",
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");

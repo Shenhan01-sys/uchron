@@ -29,7 +29,10 @@ the test: another twin lives through the same history without that one request, 
   all the same, shorter and shorter histories are tried until it is clear with whom it begins.
 - **Whoever only brought it to light is not blamed either.** A shop may give out an old page for an hour, until somebody
   orders and it is made anew. So a twin without the suspect is asked once more with its clock a day ahead, when no old
-  page is left. If the text is there then, whoever did it came earlier, and is looked for from the point on.
+  page is left. If the text is there then, whoever did it came earlier, and is looked for from the point on, by three twins at
+  a time. These get only the reads that told something a later request brought back. Whoever they find is held against
+  twins with the reads: with everything up to that request the text has to be there, and without it not yet. Should they
+  not agree, it is looked for once more with the reads, for a link can take away what somebody honest wrote.
 - **A link is enough to break in.** When the text comes up though nothing was written, every request in between is a
   suspect, and the one is found among them the same way.
 - **A shop is looked at far more often than it is written to.** On the way from the point to those few requests, a twin is
