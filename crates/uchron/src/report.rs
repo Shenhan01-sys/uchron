@@ -496,6 +496,7 @@ mod tests {
             question: None,
             response: None,
             still: vec![],
+            turned: 0.0,
         }
     }
 

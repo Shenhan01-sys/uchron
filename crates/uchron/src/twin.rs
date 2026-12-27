@@ -120,6 +120,8 @@ pub struct Change {
     pub response: Option<Arc<Response>>,
     /// What still differed when it was asked again at the end.
     pub still: Vec<Diff>,
+    /// How many times the second turned while the original was at it.
+    pub turned: f64,
 }
 
 impl Change {
@@ -361,6 +363,8 @@ struct Told {
     out: Outcome,
     /// The same differences before what is known to be none was left out.
     raw: Vec<Diff>,
+    /// By how many seconds it told an earlier time than the original.
+    early: i64,
     /// Names for things that it told and nobody knew, when it was only asked on trial.
     names: Vec<Code>,
     res: Response,
@@ -431,25 +435,6 @@ fn much(told: &Told) -> (usize, usize) {
     (told.out.diffs.iter().map(words).sum(), told.out.diffs.len())
 }
 
-/// An answer, where the clock was held for it, and how it and those in the other seconds of the request differed.
-type Asked = (Told, f64, Vec<Vec<Diff>>);
-
-/// Leaves out what differs only because the second turned in the middle of the original's page. One part of it tells the
-/// second before then, and another the one after, and a clock that is held tells no page like that. But every part was
-/// told right in a second of its own.
-fn as_it_turned(rec: &Record, asked: &[Vec<Diff>], told: &mut Told) {
-    let turned = rec.t1.floor() - rec.t0.floor();
-    let there = |d: &Diff, diffs: &[Diff]| diffs.iter().any(|e| e.was == d.was && e.at.touches(d.at) != Some(false));
-    let wrong = |d: &Diff| {
-        let right = compare::as_time_goes(d, turned) && asked.iter().any(|diffs| !there(d, diffs));
-        !right && !compare::as_time_runs_out(d, turned)
-    };
-    let all = told.out.diffs.len();
-    told.out.diffs.retain(wrong);
-    told.raw.retain(wrong);
-    told.out.times += (all - told.out.diffs.len()) as u64;
-}
-
 /// Whether an answer differs as another did, but for parts that it lacks and the other had. "Task created", says a page
 /// once and never again, so a twin that is asked the same again does not say it any more. The visitor was told.
 fn said_once(before: &Told, again: &Told) -> bool {
@@ -472,7 +457,7 @@ pub struct Hearing {
     sways: Sways,
     /// Where this one told the same, and what it said where it did not.
     heard: BTreeSet<u64>,
-    said: Vec<(u64, String, Response, Vec<Response>)>,
+    said: Vec<(u64, String, Response, f64, Vec<Response>)>,
 }
 
 impl Hearing {
@@ -996,16 +981,15 @@ impl Twin {
             out.diffs.retain(|d| !known(d, names.mine()) && !known(d, &short));
             out.diffs.extend(others);
         }
-        if rec.writes {
-            // A write is asked only once, so where the original took seconds for it, nobody knows in which of them it did
-            // its work. A cookie tells that by when it runs out, and by how long that is from then.
-            let (before, turned) = (out.diffs.len(), rec.t1.floor() - rec.t0.floor());
-            out.diffs.retain(|d| !compare::as_time_goes(d, turned) && !compare::as_time_runs_out(d, turned));
-            out.times += (before - out.diffs.len()) as u64;
-        }
+        // Where the second turned while the original was at it, nobody knows in which of them it did which part of its work.
+        // A cookie tells that by when it runs out, and by how long that is from then.
+        let before = out.diffs.len();
+        let early = out.diffs.iter().find_map(compare::earlier_by).unwrap_or(0);
+        out.diffs.retain(|d| !compare::as_it_turned(d, rec.turned()));
+        out.times += (before - out.diffs.len()) as u64;
         let raw = out.diffs.clone();
         self.leave_out(page(&rec.request).as_deref(), &mut out.diffs);
-        Told { out, raw, names: unknown, res, lost, answer, compare: read.elapsed() }
+        Told { out, raw, early, names: unknown, res, lost, answer, compare: read.elapsed() }
     }
 
     /// Remembers the codes in what a visitor sends that nobody knows another name for. A cookie is the server's own.
@@ -1105,7 +1089,7 @@ impl Twin {
                 let t1 = other.clock.read().await?;
                 window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
                 let mine = self.send(request).await;
-                let mut diffs = self.apart(page(request).as_deref(), &theirs, names, &mine, window);
+                let mut diffs = self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0);
                 diffs.retain(|d| !self.accepted(*no, d, accept));
                 let diffs = sways.left(&request.target, diffs);
                 if diffs.is_empty() {
@@ -1169,7 +1153,8 @@ impl Twin {
     }
 
     /// What differs between another machine's answer and this twin's, but for what is made anew for every answer.
-    /// `names` are the other machine's for things, and the original's for the same.
+    /// `names` are the other machine's for things, and the original's for the same. Both were made in one of the seconds of
+    /// a request in which the second turned so many times.
     pub fn apart(
         &self,
         page: Option<&str>,
@@ -1177,8 +1162,9 @@ impl Twin {
         names: &Tokens,
         mine: &Response,
         window: &Window,
+        turned: f64,
     ) -> Vec<Diff> {
-        self.apart_by(&self.own_names(), page, theirs, names, mine, window)
+        self.apart_by(&self.own_names(), page, theirs, names, mine, window, turned)
     }
 
     /// What this twin calls things, for as long as nobody else has to know.
@@ -1187,6 +1173,7 @@ impl Twin {
     }
 
     /// The same for many answers, by the names it has at that moment.
+    #[allow(clippy::too_many_arguments)]
     pub fn apart_by(
         &self,
         own: &Names,
@@ -1195,6 +1182,7 @@ impl Twin {
         names: &Tokens,
         mine: &Response,
         window: &Window,
+        turned: f64,
     ) -> Vec<Diff> {
         let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
@@ -1209,6 +1197,7 @@ impl Twin {
         let codes: Vec<Diff> = out.codes.iter().filter(differs).map(Diff::of_code).collect();
         let mut diffs = out.diffs;
         diffs.retain(|d| !compare::shortened(d.was.as_bytes(), d.now.as_bytes(), &short));
+        diffs.retain(|d| !compare::as_it_turned(d, turned));
         self.leave_out(page, &mut diffs);
         diffs.extend(codes);
         diffs
@@ -1216,6 +1205,7 @@ impl Twin {
 
     /// Whether an answer of this twin to a request for `target` is what the patched one told there, but for what the
     /// patch may change.
+    #[allow(clippy::too_many_arguments)]
     fn alike(
         &self,
         no: u64,
@@ -1224,12 +1214,13 @@ impl Twin {
         names: &Tokens,
         original: &Response,
         mine: &Response,
+        turned: f64,
     ) -> bool {
         let (kind, theirs) = (report::kind(target), told.as_ref().and_then(|c| c.response.as_deref()));
         let mut left = match (told, theirs) {
-            (Some(_), Some(theirs)) => self.apart(Some(&kind), theirs, names, mine, &self.hearing.window),
+            (Some(_), Some(theirs)) => self.apart(Some(&kind), theirs, names, mine, &self.hearing.window, turned),
             (Some(_), None) => return false,
-            (None, _) => self.apart(Some(&kind), original, &Tokens::new(), mine, &self.hearing.window),
+            (None, _) => self.apart(Some(&kind), original, &Tokens::new(), mine, &self.hearing.window, turned),
         };
         // Held against each other the other way round, what the patch may change goes from new to old.
         let back = |d: &Diff| Diff { was: d.now.clone(), now: d.was.clone(), ..d.clone() };
@@ -1242,13 +1233,19 @@ impl Twin {
     /// Holds one of its answers against the one it listens for.
     fn heed(&mut self, rec: &Record, mine: &Response) {
         let (told, target) = (self.hearing.told.get(&rec.no).cloned().flatten(), &rec.request.target);
-        if self.alike(rec.no, target, &told, &self.hearing.names, &rec.response, mine) {
+        if self.alike(rec.no, target, &told, &self.hearing.names, &rec.response, mine, rec.turned()) {
             self.hearing.heard.insert(rec.no);
         } else if !self.hearing.heard.contains(&rec.no) {
             match self.hearing.said.last_mut().filter(|(no, ..)| *no == rec.no) {
                 Some((.., said)) => said.push(mine.clone()),
                 None => {
-                    self.hearing.said.push((rec.no, target.clone(), rec.response.clone(), vec![mine.clone()]));
+                    self.hearing.said.push((
+                        rec.no,
+                        target.clone(),
+                        rec.response.clone(),
+                        rec.turned(),
+                        vec![mine.clone()],
+                    ));
                 }
             }
         }
@@ -1275,14 +1272,14 @@ impl Twin {
     /// what sounded different then is held against it once more. A number that it told now one way and a moment later
     /// another way is remembered as one that is late sometimes: the patched one may have been a piece ahead or behind.
     pub fn heard(&mut self) -> BTreeSet<u64> {
-        for (no, target, original, said) in std::mem::take(&mut self.hearing.said) {
+        for (no, target, original, turned, said) in std::mem::take(&mut self.hearing.said) {
             for two in said.windows(2) {
                 let own = compare::answers(&two[0], &two[1], &self.hearing.window);
                 let changed = Unrest::of(own.diffs).changed;
                 self.learn_moments(changed.iter().filter(|d| d.habit.is_some()));
             }
             let told = self.hearing.told.get(&no).cloned().flatten();
-            if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine)) {
+            if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine, turned)) {
                 self.hearing.heard.insert(no);
             }
         }
@@ -1301,7 +1298,7 @@ impl Twin {
             };
             let left = match (&told.response, &c.response) {
                 (Some(theirs), Some(mine)) => {
-                    let mut left = self.apart(c.page().as_deref(), theirs, names, mine, window);
+                    let mut left = self.apart(c.page().as_deref(), theirs, names, mine, window, c.turned);
                     left.retain(|d| !theirs_alone(d));
                     left
                 }
@@ -1434,7 +1431,7 @@ impl Twin {
         let Some((_, theirs)) = all.into_iter().find(|(behind, _)| *behind == self.behind) else { return Ok(told) };
         let page = report::kind(&rec.request.target);
         let differs = |twin: &Self, told: &mut Told| {
-            told.out.diffs = twin.apart(Some(&page), &theirs, &Tokens::new(), &told.res, window);
+            told.out.diffs = twin.apart(Some(&page), &theirs, &Tokens::new(), &told.res, window, rec.turned());
             !twin.fits(rec, told)
         };
         let mut wrong = differs(self, &mut told);
@@ -1479,7 +1476,7 @@ impl Twin {
         let mine = joined(theirs.iter().filter_map(|(behind, _)| at(*behind)));
         let response = joined(theirs.iter().map(|(_, told)| told));
         let page = report::kind(&rec.request.target);
-        let diffs = self.apart(Some(&page), &response, &Tokens::new(), &mine, window);
+        let diffs = self.apart(Some(&page), &response, &Tokens::new(), &mine, window, rec.turned());
         // Whoever reads what is said of it finds what an unpatched twin tells there, and not half a page.
         let rec = Record { response, ..rec };
         if self.hearing.told.contains_key(&rec.no) {
@@ -1522,7 +1519,7 @@ impl Twin {
         }
         let mut later: BTreeMap<i64, Vec<&Record>> = BTreeMap::new();
         for rec in &reads {
-            let by = all.get(&rec.no).and_then(|t| t.out.diffs.iter().find_map(compare::earlier_by)).unwrap_or(0);
+            let by = all.get(&rec.no).filter(|t| !t.out.diffs.is_empty()).map_or(0, |t| t.early);
             if by > 0 && rec.t0.floor() as i64 + by <= rec.t1.floor() as i64 {
                 later.entry(rec.t0.floor() as i64 + by).or_default().push(rec);
             }
@@ -1882,10 +1879,9 @@ impl Twin {
         let told = match self.as_expected(rec, &told.out.diffs) || !read || !self.hearing.told.is_empty() {
             true => told,
             false => {
-                let (told, at, asked) = self.at_its_second(rec, window, told).await?;
+                let (told, at) = self.at_its_second(rec, window, told).await?;
                 let (raw, wrong) = (told.raw.clone(), !told.out.diffs.is_empty());
-                let mut told = if wrong { self.once_more(rec, window, told, at).await? } else { told };
-                as_it_turned(rec, &asked, &mut told);
+                let told = if wrong { self.once_more(rec, window, told, at).await? } else { told };
                 self.was_hasty(rec, &raw, &told.raw);
                 told
             }
@@ -2012,15 +2008,15 @@ impl Twin {
             question: (!rec.writes).then(|| rec.request.clone()),
             response: (self.kept <= ROOM).then(|| Arc::new(res)),
             still: Vec::new(),
+            turned: rec.turned(),
         }
     }
 
     /// Asks a read whose answer differs again in every second it may have been answered in, for the page may have been made
-    /// right as a second or a minute turned. Gives the answer that comes closest, where the clock was held for it,
-    /// and how each of them differed.
-    async fn at_its_second(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<Asked> {
+    /// right as a second or a minute turned. Gives the answer that comes closest, and where the clock was held for it.
+    async fn at_its_second(&mut self, rec: &Record, window: &Window, mut told: Told) -> io::Result<(Told, f64)> {
         let first = rec.t0.floor();
-        let (mut at, mut asked) = (held(rec), vec![told.out.diffs.clone()]);
+        let mut at = held(rec);
         for second in 0..=(rec.t1.floor() - first) as u64 {
             let moment = if second == 0 { rec.t0.min(first + 1.0 - TURN) } else { first + second as f64 };
             if moment == at || told.out.diffs.is_empty() {
@@ -2029,13 +2025,11 @@ impl Twin {
             self.set_clock(moment).await?;
             let again = self.ask(rec, window).await;
             self.count(rec.no, &again);
-            asked.push(again.out.diffs.clone());
             if much(&again) < much(&told) {
                 (told, at) = (again, moment);
             }
         }
-        as_it_turned(rec, &asked, &mut told);
-        Ok((told, at, asked))
+        Ok((told, at))
     }
 
     /// Asks a read whose answer differs again, for it may have differed only because the application was still at work on what an earlier request set off, or because it
@@ -2967,6 +2961,20 @@ mod tests {
         assert_eq!(held_against("GET", cookies(s, s + 3, s + 3, 4), t0, s as f64 + 1.1).await.len(), 1);
     }
 
+    /// One twin was asked in the second before, and the other in the one after. Both are right.
+    #[tokio::test]
+    async fn two_twins_that_were_asked_in_different_seconds_of_one_request_do_not_differ() {
+        let (s, window) = (1_798_226_086, Window::default());
+        let at = "127.0.0.1:1".parse().unwrap();
+        let twin = Twin::new("candidate", "c".into(), String::new(), at, 1, 0);
+        let page = |now: u64, seats: u8| Response::own(200, "OK", &cookies(now, now, now, seats));
+        let apart = |mine: &Response, turned: f64| {
+            twin.apart(Some("/"), &page(s, 4), &Tokens::new(), mine, &window, turned).len()
+        };
+        assert_eq!((apart(&page(s + 1, 4), 1.0), apart(&page(s + 1, 4), 0.0)), (0, 2));
+        assert_eq!((apart(&page(s + 1, 3), 1.0), apart(&page(s + 2, 4), 1.0)), (1, 2), "seats, and a second too many");
+    }
+
     #[tokio::test]
     async fn what_is_written_as_the_second_turned_is_asked_once_and_right_all_the_same() {
         let s = 1_798_226_086;
@@ -3043,6 +3051,7 @@ mod tests {
             let took = Duration::ZERO;
             Told {
                 raw: out.diffs.clone(),
+                early: 0,
                 out,
                 names: vec![],
                 res: res.clone(),

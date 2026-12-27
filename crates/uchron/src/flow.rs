@@ -524,7 +524,7 @@ fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     }
     let own = candidate.own_names();
     let left = twin::at_once(&open, |(_, c, theirs, mine, _)| {
-        let diffs = candidate.apart_by(&own, c.page().as_deref(), theirs, &names, mine, &unpatched.window);
+        let diffs = candidate.apart_by(&own, c.page().as_deref(), theirs, &names, mine, &unpatched.window, c.turned);
         sways.left(&c.target, diffs)
     });
     drop(own);

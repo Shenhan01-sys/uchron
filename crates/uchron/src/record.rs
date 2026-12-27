@@ -48,6 +48,13 @@ pub struct Record {
     pub beside: Option<(u64, u64)>,
 }
 
+impl Record {
+    /// How many times the second turned while the machine was at it.
+    pub fn turned(&self) -> f64 {
+        (self.t1.floor() - self.t0.floor()).max(0.0)
+    }
+}
+
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
 #[derive(Clone, Debug, Default)]
 pub struct Point {

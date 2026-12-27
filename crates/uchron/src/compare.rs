@@ -494,6 +494,12 @@ pub fn as_time_runs_out(d: &Diff, secs: f64) -> bool {
     d.habit.as_ref().is_some_and(lasts) && left.is_some_and(|(was, now)| was < now && (now - was) as f64 <= secs)
 }
 
+/// Whether both are right about a request in which the second turned so many times. Every part of an answer is made in one of
+/// its seconds, and the twins' clocks are held at one of them, which need not be the same.
+pub fn as_it_turned(d: &Diff, turned: f64) -> bool {
+    turned > 0.0 && (as_time_goes(d, turned) || as_time_runs_out(d, turned))
+}
+
 /// By how many seconds a twin told an earlier time than the original, where both told one.
 pub fn earlier_by(d: &Diff) -> Option<i64> {
     match (moment(d.was.as_bytes()), moment(d.now.as_bytes())) {
