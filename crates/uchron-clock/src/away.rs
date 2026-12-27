@@ -9,6 +9,7 @@
 //!    send something, to an address where nobody knows of it.
 
 use std::{
+    collections::HashSet,
     io,
     net::{Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -26,7 +27,7 @@ const END: Duration = Duration::from_millis(1500);
 const NOBODY: [&str; 3] = ["06", "07", "0A"];
 
 /// One end of a connection and the other.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Line {
     own: (Ipv4Addr, u16),
     other: (Ipv4Addr, u16),
@@ -41,21 +42,23 @@ pub fn hang_up(gone: &[Ipv4Addr]) -> io::Result<usize> {
     for ip in gone {
         lo.change(libc::RTM_NEWADDR, *ip)?;
     }
-    let (began, raw) = (Instant::now(), raw()?);
+    let (began, raw, mut none) = (Instant::now(), raw()?, false);
     loop {
         let left = lines(gone)?;
-        if left.is_empty() || began.elapsed() > END {
+        // It may leave one out as well, so it has to tell twice that there is none.
+        if left.is_empty() && none || began.elapsed() > END {
             return Ok(left.len());
         }
-        for line in left {
-            confuse(&raw, line)?;
+        none = left.is_empty();
+        for line in &left {
+            confuse(&raw, *line)?;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(if none { 5 } else { 50 }));
     }
 }
 
-/// The connections to one of these addresses.
-fn lines(gone: &[Ipv4Addr]) -> io::Result<Vec<Line>> {
+/// The connections to one of these addresses. The list may tell of one twice while others come and go.
+fn lines(gone: &[Ipv4Addr]) -> io::Result<HashSet<Line>> {
     let mut all = std::fs::read_to_string("/proc/net/tcp")?;
     // A kernel may do without the newer protocol.
     all += &std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
@@ -326,7 +329,8 @@ mod tests {
         let (mut listens, mut speaks) = (open(), open());
         assert_eq!(listens.peer_addr().unwrap().ip(), db);
         lo.change(libc::RTM_DELADDR, db).unwrap();
-        assert_eq!(lines(&[db]).unwrap().len(), 2, "both are open still, and nobody is there");
+        let open = (0..10).map(|_| lines(&[db]).unwrap().len()).max();
+        assert_eq!(open, Some(2), "both are open still, and nobody is there");
         let waits = thread::spawn(move || listens.read(&mut [0]).unwrap_err().raw_os_error());
         thread::sleep(Duration::from_millis(300));
         assert!(!waits.is_finished());

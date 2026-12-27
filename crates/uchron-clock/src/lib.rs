@@ -11,9 +11,17 @@
 //!
 //! Holding sets the clock back every 40 ms, so a request replayed under it sees at most that much drift. It needs the
 //! right to set the clock (CAP_SYS_TIME), which root inside a virtax machine has.
+//!
+//! **Why a clock that goes back needs care.** Virtax sets the clock of a machine that carries on from a point to today, and
+//! every timer in it that waits for a time of day is due at once. MariaDB's thread for timers then looks at the clock,
+//! and goes round until none is due by that look. When the clock goes back to last week in the middle of its round, all
+//! that it starts anew stays due for ever: it never comes out, and every INSERT that needs a timer waits for it. So the
+//! clock goes back when nobody in the machine is at work, and when somebody runs in circles all the same, it shows today
+//! once more until they are out.
 
 #[cfg(target_os = "linux")]
 mod away;
+mod still;
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -42,6 +50,11 @@ const STRANGERS: usize = 32;
 const LEAP: f64 = 1.0;
 /// How long ago such a step may have been to come from the machine's birth.
 const JUST_NOW: Duration = Duration::from_secs(20);
+/// How long everybody in the machine has to come to rest, before the clock goes back and after it.
+const REST: Duration = Duration::from_millis(3);
+const CIRCLES: Duration = Duration::from_millis(20);
+/// How often the clock shows today once more to let somebody out who runs in circles. Who is at work even so has work.
+const OUT: usize = 3;
 /// How long a machine that was just born waits for the gate with its clock held.
 pub const BIRTH: Duration = Duration::from_secs(60);
 
@@ -98,9 +111,8 @@ struct Held {
 
 impl Held {
     /// Puts the clock back to where it was before it leapt, until then at most.
-    fn back(&mut self, leap: Leap, until: Instant) -> f64 {
+    fn back(&mut self, leap: Leap, until: Instant) {
         (self.at, self.until, self.leap) = (Some(leap.before), Some((until, leap)), None);
-        leap.before
     }
 
     /// Lets the clock run on as whoever made it leap had meant it, and gives the time it is.
@@ -119,11 +131,13 @@ pub struct Clock {
     strangers: Arc<AtomicUsize>,
     now: fn() -> f64,
     set: Set,
+    /// How many others are at work in the machine right now, where that can be told.
+    busy: fn() -> Option<usize>,
 }
 
 impl Default for Clock {
     fn default() -> Self {
-        Clock { held: Arc::default(), strangers: Arc::default(), now, set }
+        Clock { held: Arc::default(), strangers: Arc::default(), now, set, busy: still::others_at_work }
     }
 }
 
@@ -154,9 +168,44 @@ impl Clock {
 
     /// Goes on for ever: keeps the clock where it is held, and notices when somebody else set it.
     pub fn keep(&self) -> ! {
+        still::before_others();
+        let alarm = still::Alarm::new();
         loop {
-            thread::sleep(if self.lock().point.is_some() { WATCH_EVERY } else { KEEP_EVERY });
+            // Whoever sets the clock wakes this, so a leap is seen as it happens. The pauses are for a kernel that cannot.
+            alarm.sleep(if self.lock().point.is_some() { WATCH_EVERY } else { KEEP_EVERY });
             self.tick(Instant::now());
+        }
+    }
+
+    /// Puts the clock back to where it was before it leapt, with nobody left behind in today.
+    fn put_back(&self, leap: Leap) {
+        self.rest(REST);
+        let _ = (self.set)(leap.before);
+        for _ in 0..OUT {
+            if self.rest(CIRCLES) {
+                break;
+            }
+            let _ = (self.set)(leap.after + leap.at.elapsed().as_secs_f64());
+            self.rest(REST);
+            let _ = (self.set)(leap.before);
+        }
+    }
+
+    /// Waits until nobody else is at work, so long at most, and tells whether that came. Who hands work to another is
+    /// at rest for a moment too, so it is looked at twice.
+    fn rest(&self, most: Duration) -> bool {
+        let began = Instant::now();
+        let mut twice = false;
+        loop {
+            match (self.busy)() {
+                None => return true, // nobody can tell
+                Some(0) if twice => return true,
+                others => twice = others == Some(0),
+            }
+            if began.elapsed() > most {
+                return false;
+            }
+            thread::sleep(Duration::from_micros(100));
         }
     }
 
@@ -169,12 +218,16 @@ impl Clock {
             // The gate never came. So this is somebody's machine after all.
             let _ = (self.set)(held.forward(leap, at));
         }
+        let now = (self.now)();
         if let Some(secs) = held.at {
-            let _ = (self.set)(secs);
+            match now - secs > LEAP {
+                // A twin of a twin: it was held already when it was born.
+                true => self.put_back(Leap { before: secs, after: now, at: Instant::now() }),
+                false => _ = (self.set)(secs),
+            }
             held.seen = Some((secs, at));
             return;
         }
-        let now = (self.now)();
         if let Some((before, then)) = held.seen
             && now - before - at.duration_since(then).as_secs_f64() > LEAP
         {
@@ -182,7 +235,8 @@ impl Clock {
             if held.point.take().is_some() {
                 // Born from the point that was just being taken, most likely as one of the gate's. That is told in a moment,
                 // and until then nothing in here shall see today.
-                let _ = (self.set)(held.back(leap, at + WHOSE));
+                held.back(leap, at + WHOSE);
+                self.put_back(leap);
                 held.seen = Some((leap.before, at));
                 return;
             }
@@ -204,7 +258,8 @@ impl Clock {
         if let Some((until, leap)) = &mut held.until {
             *until = leap.at + BIRTH;
         } else if let Some(leap) = held.leap.take().filter(recent).filter(|_| held.at.is_none()) {
-            let _ = (self.set)(held.back(leap, leap.at + BIRTH));
+            held.back(leap, leap.at + BIRTH);
+            self.put_back(leap);
         }
     }
 
@@ -341,7 +396,7 @@ mod tests {
     }
 
     fn still(key: Option<&str>) -> Clock {
-        let clock = Clock { now: || 1000.5, set: |_| Ok(()), ..Clock::default() };
+        let clock = Clock { now: || 1000.5, set: |_| Ok(()), busy: || None, ..Clock::default() };
         clock.change_key(key.map(str::to_string));
         clock
     }
@@ -381,7 +436,7 @@ mod tests {
 
     #[test]
     fn one_that_waits_for_its_key_answers_nobody() {
-        let clock = Clock { now: || 1000.5, set: |_| Ok(()), ..Clock::locked() };
+        let clock = Clock { now: || 1000.5, set: |_| Ok(()), busy: || None, ..Clock::locked() };
         assert_eq!(says(&clock, "B 0\n", false), "");
         clock.change_key(Some("a".into()));
         assert_eq!(says(&clock, "K a\nB 0\n", false), "1000.500000\n");
@@ -400,7 +455,7 @@ mod tests {
             });
             Ok(())
         };
-        Clock { now: || WALL.with_borrow(|wall| wall.0), set, ..Clock::default() }
+        Clock { now: || WALL.with_borrow(|wall| wall.0), set, busy: || None, ..Clock::default() }
     }
 
     fn wall(secs: f64) {
@@ -433,6 +488,52 @@ mod tests {
                 false => assert!(held.is_none() && (set - 900_060.92).abs() < 0.01, "{held:?} {set}"),
             }
         }
+    }
+
+    thread_local! {
+        /// Until when somebody is at work, and what the clock told them when they began.
+        static WORKS: std::cell::Cell<(Option<Instant>, f64)> = const { std::cell::Cell::new((None, 0.0)) };
+    }
+
+    /// As MariaDB's thread for timers: it looks at the clock, works for a while, and is done when the clock is not before
+    /// that look.
+    fn timers() -> Option<usize> {
+        let (until, looked) = WORKS.get();
+        let done = until.is_none_or(|until| Instant::now() > until && WALL.with_borrow(|wall| wall.0) >= looked);
+        if done {
+            WORKS.set((None, 0.0));
+        }
+        Some(usize::from(!done))
+    }
+
+    #[test]
+    fn nobody_who_looked_at_todays_clock_is_left_running_in_circles() {
+        // At rest when the clock leaps, at work for a moment, for longer than the clock waits, and in a twin of a twin.
+        for (works, held, late) in [(0, false, false), (1, false, false), (10, false, true), (10, true, true)] {
+            WALL.take();
+            let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
+            wall(500.0);
+            clock.tick(start);
+            assert_eq!(says_here(&clock, if held { "T 500\n" } else { "P 1\n" }), "ok\n");
+            wall(900_000.0);
+            WORKS.set((Some(Instant::now() + Duration::from_millis(works)), 900_000.0));
+            clock.tick(start + WATCH_EVERY);
+            let (now, set) = WALL.with_borrow(|wall| (wall.0, wall.1.clone()));
+            assert_eq!(now, 500.0, "{works}: it is held where the point was: {set:?}");
+            assert_eq!(timers(), Some(0), "{works}: and nobody waits for a time that does not come: {set:?}");
+            let shown_again = set.iter().any(|secs| *secs >= 900_000.0);
+            assert_eq!(shown_again, late, "{works}: today is shown again only when it has to be: {set:?}");
+        }
+        // Somebody who has work to do is let do it.
+        WALL.take();
+        let (clock, start) = (Clock { busy: || Some(1), ..walled() }, Instant::now());
+        wall(500.0);
+        clock.tick(start);
+        assert_eq!(says_here(&clock, "P 1\n"), "ok\n");
+        wall(900_000.0);
+        clock.tick(start + WATCH_EVERY);
+        assert_eq!(WALL.with_borrow(|wall| wall.0), 500.0);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
