@@ -6,7 +6,10 @@
 //! The status, the body and the headers are compared, but for the few headers that differ between any two answers or
 //! only tell which software gave them.
 
-use crate::http1::Response;
+use crate::{
+    align::{self, Change as InPlace},
+    http1::Response,
+};
 use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
 use std::{
     borrow::Cow,
@@ -15,7 +18,6 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
 };
 
 pub const SHOWN: usize = 120;
@@ -533,9 +535,6 @@ fn drawn(words: &[&[u8]], at: usize) -> bool {
     words[..at].iter().rposition(sign).is_some_and(|i| words[i] == b"<" && SHAPES.contains(&words[i + 1]))
 }
 
-/// What stands in the place of what: some words of the original's answer, and of the twin's.
-type InPlace = (Range<usize>, Range<usize>);
-
 /// The same for a stretch in which nothing but blanks is left between the parts that changed, as in `now 3v5uk` and
 /// `thing of ey4p7`. Any blank could be any other one there, and which is taken depends on what else is on the page. So
 /// words are held against each other from both ends as long as they are of a kind, and what is left is one difference: two
@@ -575,25 +574,26 @@ fn blank(word: &[u8]) -> bool {
     word.iter().all(u8::is_ascii_whitespace)
 }
 
-/// What changed between two answers in which words may have come or gone.
+/// What changed between two answers in which words may have come or gone. Changes with nothing but blanks between them
+/// are one stretch.
 fn changed(a: &[&[u8]], b: &[&[u8]]) -> Vec<InPlace> {
-    let deadline = Some(Instant::now() + Duration::from_secs(2));
-    let (mut out, mut stretch, mut parts): (Vec<InPlace>, Option<InPlace>, usize) = (Vec::new(), None, 0);
-    let mut end = |stretch: Option<InPlace>, parts: usize| match stretch {
-        Some(stretch) if parts > 1 => out.extend(between_blanks(a, b, &stretch)),
-        one => out.extend(one),
-    };
-    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, deadline) {
-        let (tag, old, new) = op.as_tag_tuple();
-        if tag != similar::DiffTag::Equal {
-            let from = stretch.take().unwrap_or((old.start..old.start, new.start..new.start));
-            (stretch, parts) = (Some((from.0.start..old.end, from.1.start..new.end)), parts + 1);
-        } else if !a[old].iter().all(|w| blank(w)) {
-            end(stretch.take(), parts);
-            parts = 0;
+    let mut stretches: Vec<(InPlace, usize)> = Vec::new();
+    for (x, y) in align::changes(a, b) {
+        match stretches.last_mut() {
+            Some(((old, new), parts)) if a[old.end..x.start].iter().all(|w| blank(w)) => {
+                *parts += usize::from(old.end < x.start);
+                (old.end, new.end) = (x.end, y.end);
+            }
+            _ => stretches.push(((x, y), 1)),
         }
     }
-    end(stretch, parts);
+    let mut out: Vec<InPlace> = Vec::new();
+    for (stretch, parts) in stretches {
+        match parts {
+            1 => out.push(stretch),
+            _ => out.extend(between_blanks(a, b, &stretch)),
+        }
+    }
     out.retain(|(x, y)| a[x.clone()] != b[y.clone()]);
     out
 }

@@ -5,6 +5,7 @@
 //! birth to two twins from a point of the machine, patches one, replays the journal into both, compares their
 //! answers with the machine's, and swaps the patched twin in. `uchron undo` swaps back.
 
+mod align;
 mod clock;
 mod compare;
 mod control;

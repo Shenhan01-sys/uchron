@@ -66,6 +66,17 @@ def listens(app, db):
     return False
 
 
+def with_requests_since(least=3):
+    """A new point, once visitors asked for something since: twins are there so soon that nobody may have come by."""
+    point = uchron("point").get("point", "")
+    first = max(journal()[0], default=0)
+    for _ in range(60):
+        if len([no for no in journal()[1] if no > first]) >= least:
+            break
+        time.sleep(0.5)
+    return point
+
+
 def pair_of(report):
     """Both machines of the pair that a swap put in."""
     name = (report.get("candidate") or {}).get("machine") or "none"
@@ -80,6 +91,8 @@ def play(seed):
     ours = lambda: sorted(m["name"] for m in machines() if m["name"].startswith(tuple(f"{s}-{r}-" for s in (SHOP, DB) for r in ROLES)))
 
     def patch(name, *how):
+        if "--from" not in how:
+            how = ("--from", with_requests_since(), *how)
         tried[name] = uchron("patch", "--json", *how)
         log(f"{name}: exit {tried[name]['exit']}, {tried[name].get('why') or tried[name].get('error')}")
         return tried[name]
