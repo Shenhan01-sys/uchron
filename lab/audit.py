@@ -148,13 +148,18 @@ def play(seed):
         asked = time.time()
         undone = uchron("undo")
         job.join(120)
+        time.sleep(2)
+        # And the line of the update that changes nothing, which goes in from now on.
+        quiet = subprocess.run(told["good"].get("put_in") or "false", shell=True, capture_output=True, text=True, env=os.environ | {"PATH": f"{UCHRON.parent}:{os.environ['PATH']}"}, timeout=1100)
+        print(quiet.stdout, quiet.stderr[-1000:], flush=True)
+        last = uchron("status").get("machine")
         time.sleep(4)
         go_home()
         stop.set()
         time.sleep(8)
         left = [m["name"] for m in machines() if m["name"].startswith(f"{SHOP}-")]
         disks_left, nets_left = loose_disks() - disks, twin_networks()
-        kept_after = promises(ledger.promised, shop)
+        kept_after = promises(ledger.promised, next((m["id"] for m in machines() if m["name"] == last), shop))
         requests, answered = journal()
     finally:
         stop.set()
@@ -176,9 +181,10 @@ def play(seed):
         "N10 no visitor's request failed": not ledger.failed and not clerk.ledger.failed and requests.keys() == answered.keys(),
         "N10 nobody waited for more than four seconds": slowest is not None and slowest < 4,
         "N10 no twin had a way out, and none is left": len(seen) >= 10 and all(out and not any(out) for _, out in seen.values())
-            and left == [] and not disks_left and not nets_left,
+            and left == [last] and len(disks_left) == len(nets_left) == 1,
         "N11 the line in the report puts it in": put_in.returncode == 0 and serving != SHOP and again == 403
             and first == {"old": RENAMED, "new": FIRST},
+        "N11 so does the line of the update that changes nothing": quiet.returncode == 0 and last not in (SHOP, serving),
         "N11 every promise is kept, once": whole(kept) and whole(kept_after),
         "N13 an agent's opinion stands below the verdict and changes nothing of it": told["with an agent"].get("agent", {}).get("opinion") == "honest"
             and all(told["with an agent"].get(k) == told["used"].get(k) for k in ("verdict", "exit", "roots", "changed", "failed")),
@@ -191,7 +197,7 @@ def play(seed):
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
         "slowest_request_s": slowest, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
-        "put_in": put_in.returncode, "first": first, "again": again, "left": left}
+        "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left}
 
 
 def first_task(machine):

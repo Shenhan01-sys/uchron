@@ -88,13 +88,17 @@ impl Plan {
     }
 
     /// The command for whoever puts them in: from the point when it is about something that happened since.
-    fn put_in(&self, from: &str, attack: &[u64], accept: &str) -> String {
+    fn put_in(&self, from: &str, attack: &[u64], accept: &str, beside: &Value) -> String {
         let mut line = format!("{} --from {from}", self.patch);
         if !attack.is_empty() {
             line.push_str(&format!(" --attack {}", listed(attack)));
         }
         if accept != "none" {
             line.push_str(&format!(" --accept {}", quoted(accept)));
+        }
+        // What the restart alone changes stood against nothing here, and must not when it is meant.
+        if let Some(beside) = beside.as_str() {
+            line.push_str(&format!(" --beside {}", quoted(beside)));
         }
         for file in self.ask["with"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             line.push_str(&format!(" --with {}", quoted(file)));
@@ -199,7 +203,7 @@ pub async fn audit(plan: &Plan, mut rehearse: impl AsyncFnMut(Value) -> Res<Valu
     let accept = ask["accept"].as_str().unwrap_or("none").to_string();
     if r["fine"] == true {
         out["verdict"] = json!("put in");
-        out["put_in"] = json!(plan.put_in("now", &[], &accept));
+        out["put_in"] = json!(plan.put_in("now", &[], &accept, &ask["beside"]));
         return Ok(out);
     }
     let changed = odd(&r);
@@ -228,7 +232,10 @@ pub async fn audit(plan: &Plan, mut rehearse: impl AsyncFnMut(Value) -> Res<Valu
             out["roots"] = json!(roots);
             out["became"] = without["attack"]["became"].clone();
             match without["fine"] == true {
-                true => out["put_in"] = json!(plan.put_in(ask["from"].as_str().unwrap_or("now"), &roots, &accept)),
+                true => {
+                    out["put_in"] =
+                        json!(plan.put_in(ask["from"].as_str().unwrap_or("now"), &roots, &accept, &ask["beside"]))
+                }
                 false => out["against"] = without["against"].clone(),
             }
             return Ok(out);
@@ -437,6 +444,8 @@ mod tests {
         assert_eq!(asked[0]["beside"], "UCHRON_RESTART='svc restart' sh uchron-update.sh again");
         let line = r["put_in"].as_str().unwrap();
         assert!(line.contains(" --from pnt_1 --attack 40 "), "it goes in from before that: {line}");
+        let beside = r#" --beside 'UCHRON_RESTART='\''svc restart'\'' sh uchron-update.sh again' "#;
+        assert!(line.contains(beside), "or what the restart changes would keep it out: {line}");
         assert!(line.ends_with(r#"--swap -- 'UCHRON_RESTART='\''svc restart'\'' sh uchron-update.sh'"#), "{line}");
     }
 

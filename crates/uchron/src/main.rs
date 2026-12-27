@@ -52,8 +52,8 @@ usage:
   uchron point <machine>
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
-  uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
-                         [--with FILE]... [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
+  uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
+                         [--beside COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
   uchron audit <machine> --updates FOLDER [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
@@ -114,6 +114,9 @@ closed, nothing the attack did still shows, and the patch broke nothing. Every r
 otherwise than it was, so leave out those that did no harm. If one is answered alike whether it works or not, name it
 in --accept as well: then only what it left behind is looked at. What follows from the attack never having
 happened then needs no --accept.
+
+--beside names what has to be done along with the patch and is none of it, such as starting a service again. It runs in a
+twin nobody patched, before the replay, and what comes of it there needs no --accept. The files of --with are there as well.
 
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
 attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
@@ -704,12 +707,13 @@ fn asking(a: &Args) -> Res<Value> {
     Ok(json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
         "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with, "in": a.flag("in"),
-        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
+        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?, "beside": a.flag("beside"),
     }))
 }
 
 async fn patch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw, &["from", "attack", "accept", "swap", "with", "in", "at-once", "anew", "json"], 1, true)?;
+    let known = ["from", "attack", "accept", "swap", "with", "beside", "in", "at-once", "anew", "json"];
+    let a = Args::parse(raw, &known, 1, true)?;
     let machine = a.word(0, "machine")?;
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
