@@ -415,6 +415,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             // Only somebody who looks can tell whether what those got is a no. Then this is the line.
             if !noes.is_empty() && r["against"].as_array().is_some_and(|all| all.len() == 1) {
                 out["if_no"] = json!(self.plan.put_in(updates, from, roots, &noes, &out["baseline"]));
+                out["look_at"] = json!({"requests": noes, "run": self.runs.last()});
             } else {
                 out["against"] = r["against"].clone();
             }
@@ -486,7 +487,10 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                 }
             };
         }
-        if let Some((_, rest)) = &rest {
+        if let Some((when, rest)) = &rest {
+            let names = |bad: &[Value]| -> Vec<Value> {
+                bad.iter().flat_map(|p| p["updates"].as_array().cloned().unwrap_or_default()).collect()
+            };
             if fine(rest) {
                 if let Err(part) = self.closes(rest, open, &mut good).await? {
                     return Ok(over(out, &part));
@@ -495,12 +499,25 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                     out[k] = rest[k].clone();
                 }
                 if rest["put_in"].is_string() {
-                    out["without"] =
-                        bad.iter().flat_map(|p| p["updates"].as_array().cloned().unwrap_or_default()).collect();
+                    out["without"] = json!(names(&bad));
                 }
-            } else {
+            } else if rest["if_no"].is_string() {
+                (out["if_no"], out["look_at"]) = (rest["if_no"].clone(), rest["look_at"].clone());
+                out["without"] = json!(names(&bad[..*when]));
+            } else if *when == bad.len() && rest["updates"].as_array().is_some_and(|some| some.len() > 1) {
                 out["together"] = json!(not_together(rest));
             }
+        }
+        // The one that somebody only has to look at may have been tried by itself, and all others are bad.
+        let mut looks = bad.iter().filter(|p| p["if_no"].is_string());
+        if let (Some(one), None, true, true) =
+            (looks.next(), looks.next(), good.is_empty(), out["if_no"].is_null() && out["put_in"].is_null())
+        {
+            let theirs = |p: &&Value| p["updates"] != one["updates"];
+            let without: Vec<Value> =
+                bad.iter().filter(theirs).flat_map(|p| p["updates"].as_array().cloned().unwrap_or_default()).collect();
+            (out["if_no"], out["look_at"], out["without"]) =
+                (one["if_no"].clone(), one["look_at"].clone(), json!(without));
         }
         if whole.mute.is_none() {
             let is = |word: &str| bad.iter().any(|p| p["verdict"] == word);
@@ -716,7 +733,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
                     out.extend(against.iter().map(|why| format!("  {why}")));
                 }
             }
-            if r["if_no"].is_string() {
+            if r["if_no"].is_string() && against.is_empty() {
                 out.push(format!(
                     "But with the updates {them} would still have got most of what {} got.",
                     if roots == 1 { "it" } else { "they" }
@@ -835,13 +852,20 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         let but = if without.is_empty() { String::new() } else { format!("\n\nThat leaves out {}.", some(&without)) };
         out.push(format!("\n{} in with:\n\n  {line}{but}", if all { "They go" } else { "The others go" }));
     } else if let Some(line) = r["if_no"].as_str() {
-        let run = r["runs"]
-            .as_array()
-            .and_then(|all| all.last())
-            .map(|n| format!(": uchron report {} --run {n}", crate::named(machine)));
+        let these: Vec<u64> =
+            r["look_at"]["requests"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        let without: Vec<String> =
+            r["without"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let (who, but) = match without.is_empty() {
+            true => ("they", String::new()),
+            false => ("the others", format!("\n\nThat leaves out {}.", some(&without))),
+        };
         out.push(format!(
-            "\nLook at what is answered there now{}. If that is a no, they go in with:\n\n  {line}",
-            run.unwrap_or_default()
+            "\nLook at what {} would be answered now: uchron report {} --run {}. If that is a no, {who} go in with:\n\n  \
+             {line}{but}",
+            crate::judge::numbers(&these),
+            crate::named(machine),
+            r["look_at"]["run"]
         ));
     } else if !runs.is_empty() && verdict != "nothing" {
         out.push(format!("\nAll that was seen: uchron report {} --run {}", crate::named(machine), runs[0]));
@@ -1442,6 +1466,29 @@ mod tests {
             assert!(line.contains(" --attack 40 ") && line.contains(&format!(" --accept {} ", quoted(then))), "{line}");
             let told = text("shop", &r, &Value::Null);
             assert!(told.contains("If that is a no, they go in with:") && told.contains(line), "{told}");
+        }
+        // One that breaks something does not hide how the other one goes in, and is not told to break it.
+        let gate = |ask: &Value| {
+            let mut r = gate(ask);
+            if puts(ask).contains(&"breaks") {
+                r["candidate"]["groups"].as_array_mut().unwrap().push(group(&[100, 101, 102, 103, 104], (200, 404)));
+            } else if !puts(ask).contains(&"closes") {
+                return report(vec![]);
+            }
+            r
+        };
+        for names in [["breaks", "closes"], ["closes", "breaks"]] {
+            let (r, _) = against(&of(None, &names), gate).await;
+            let told = text("shop", &r, &Value::Null);
+            assert_eq!((&r["verdict"], &r["without"]), (&json!("breaks"), &json!(["breaks 7.18"])), "{told}");
+            let line = r["if_no"].as_str().unwrap();
+            assert!(line.contains(" --attack 40 --accept '40' ") && !line.contains("breaks"), "{line}");
+            assert!(
+                told.contains("Look at what request 40 would be answered now: uchron report shop --run "),
+                "{told}"
+            );
+            assert!(told.contains("the others go in with:") && told.contains("That leaves out breaks 7.18."), "{told}");
+            assert!(!told.contains("when they go in together"), "{told}");
         }
     }
 

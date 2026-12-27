@@ -44,7 +44,8 @@
   journal is a file that only its owner may read.
 - **Learn from people who only send.** What an application tells anew every time, such as how long it took, uchron finds out
   by asking for a page a few times. An answer to something that was sent cannot be asked for again. Where nobody ever opened
-  a page and more than 20 answers tell such a thing, the replay cannot be trusted.
+  a page and more than 20 answers tell such a thing, the replay cannot be trusted. Before it gives up it asks for pages
+  that somebody opened later. When opening one of them changes something, the replay cannot be trusted either.
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.

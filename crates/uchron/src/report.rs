@@ -39,6 +39,8 @@ pub fn read(reports: &Path, run: Option<u64>) -> Res<Value> {
 /// How many request numbers the text names before it only counts the rest.
 const NAMED: usize = 5;
 const WIDE: usize = 72;
+/// From how many lines on no more is told of what an attack got.
+const LOOKS: usize = 20;
 /// How many headers are named that only some requests for one page carry.
 const ODD: usize = 3;
 
@@ -224,6 +226,27 @@ pub fn judged(j: &Judged) -> Vec<Value> {
 fn short(text: &str, n: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= n { flat } else { flat.chars().take(n - 1).chain(['…']).collect() }
+}
+
+/// What an attack was told then and would be told now, for whoever has to say whether that is a no.
+fn looks(attack: &Value, all: &[u64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in attack["became"].as_array().into_iter().flatten() {
+        let Some(no) = f["no"].as_u64().filter(|no| all.contains(no)) else { continue };
+        if out.len() >= LOOKS {
+            out.push("             and more, in the file of this report".into());
+            break;
+        }
+        for d in f["told"].as_array().into_iter().flatten() {
+            out.push(format!("             {no}: {} became {}", quote(&d[0]), quote(&d[1])));
+        }
+    }
+    out
+}
+
+fn quote(text: &Value) -> String {
+    let text = text.as_str().unwrap_or("");
+    if text.trim().is_empty() { "nothing".into() } else { format!("{:?}", short(text, WIDE)) }
 }
 
 fn count(n: u64, what: &str) -> String {
@@ -470,6 +493,9 @@ pub fn text(r: &Value) -> String {
             let look =
                 if how.starts_with("still") || how == "304 became 200" { ": look whether that is a no" } else { "" };
             out.push(format!("           {how}, for {}{look}", numbers(all)));
+            if !look.is_empty() {
+                out.extend(looks(attack, all));
+            }
         }
         let silent: Vec<u64> = attack["silent"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         if !silent.is_empty() {
@@ -709,6 +735,23 @@ mod tests {
                 && told.contains("request 61, GET /board: the journal says \"other\""),
             "{told}"
         );
+    }
+
+    #[test]
+    fn whoever_has_to_say_whether_it_is_a_no_is_shown_what_the_attack_would_be_told() {
+        let told = json!([["the book of all customers", "you may not\u{1b}[2J see this"], ["", "sorry"]]);
+        let mut r = json!({"attack": {"named": "40,41", "requests": [40, 41], "became": [
+            {"no": 40, "status": [200, 200], "told": told},
+            {"no": 41, "status": [200, 403], "told": [["the book", "not for you"]]}]}});
+        let page = text(&r);
+        assert!(page.contains("still 200, with other content, for request 40: look whether that is a no"), "{page}");
+        assert!(page.contains("40: \"the book of all customers\" became \"you may not\\u{1b}[2J see this\""), "{page}");
+        assert!(page.contains("40: nothing became \"sorry\"") && !page.contains("not for you"), "{page}");
+        let one = |no: u64| json!({"no": no, "status": [200, 200], "told": [["a", "b"]]});
+        r["attack"]["became"] = (0..50).map(one).collect();
+        let page = text(&r);
+        assert!(page.contains(" 19: \"a\" became \"b\"") && !page.contains(" 20: \"a\""), "{page}");
+        assert!(page.contains("and more, in the file of this report"), "{page}");
     }
 
     #[test]

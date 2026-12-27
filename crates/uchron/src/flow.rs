@@ -113,6 +113,10 @@ const LISTED: usize = 1000;
 /// How many reads a twin replays at once unless told otherwise.
 pub const AT_ONCE: usize = 4;
 
+/// How many of the places are kept in which an attack is answered otherwise: whoever has to say whether that is a no has
+/// to see it.
+const TOLD: usize = 4;
+
 /// What a flow says on the way: passed on to the client as it comes, and kept with its time for the report.
 pub struct Say {
     to: mpsc::UnboundedSender<String>,
@@ -1477,8 +1481,8 @@ impl Flow {
         }
         if !ask.attack.is_empty() {
             let became = |(no, c): (&u64, &Change)| {
-                let example = c.diffs.first().map(|d| json!([d.was, d.now]));
-                json!({"no": no, "status": [c.status.0, c.status.1], "example": example})
+                let told: Vec<Value> = c.diffs.iter().take(TOLD).map(|d| json!([d.was, d.now])).collect();
+                json!({"no": no, "status": [c.status.0, c.status.1], "example": told.first(), "told": told})
             };
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
                 "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent, "unsure": judged.unsure,

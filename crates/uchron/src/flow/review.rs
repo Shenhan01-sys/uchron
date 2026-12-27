@@ -387,6 +387,44 @@ async fn what_every_answer_tells_anew_is_known_though_nobody_looked_at_a_page_ye
     }
 }
 
+/// The same, and somebody orders something after all that and looks at it: the code in the address is one they just got.
+/// Asked for before there is any order, the witness would take that code for the visitor's own word.
+#[tokio::test]
+async fn a_page_under_a_code_that_is_not_given_out_yet_is_not_asked_for_before() {
+    fn took(shop: &mut Shop, more: &str) -> Response {
+        shop.kept_at += 1;
+        let ms = 20 + shop.kept_at * 7 % 60;
+        Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"))
+    }
+    let shop: Rules = |shop, req| match req.target.strip_prefix("/order/") {
+        Some(code) if shop.orders.iter().any(|o| o == code) => took(shop, "two shoes"),
+        Some(_) => took(shop, "no such order"),
+        None if req.target == "/order" => {
+            shop.orders.push("77c0a1b2d3e4f596".into());
+            took(shop, "<a href=/order/77c0a1b2d3e4f596>your order</a>")
+        }
+        None => took(shop, if req.method == "GET" { "front" } else { "saved" }),
+    };
+    let day = Day::new("ordered-late");
+    let then = |ms: u64, more: &str| Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"));
+    for no in 0..24 {
+        day.asks(no, "/send", "x", false);
+        day.told(no, &then(400 + no, "saved"), None);
+    }
+    for (no, target, body, more) in [
+        (24, "/order", "shoes=2", "<a href=/order/4be1c09d77aa31f0>your order</a>"),
+        (25, "/order/4be1c09d77aa31f0", "", "two shoes"),
+        (26, "/", "", "front"),
+    ] {
+        day.asks(no, target, body, false);
+        day.told(no, &then(500 + no, more), None);
+    }
+    let (until, shop) = (day.whole().await, open(shop).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
 /// The answer to a write tells the same list as a page does, now in one order and rarely in another. It cannot be asked for
 /// again, but the page can. Where the list is told otherwise, that counts all the same.
 #[tokio::test]

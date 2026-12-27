@@ -1967,6 +1967,10 @@ impl Twin {
             let Some(at) = tail.record(now)? else { return Ok(()) };
             for no in (self.next..tail.clean.min(self.next + KNOCKS)).filter(|no| !tail.is_write(*no)) {
                 let Some(rec) = tail.record(no)? else { continue };
+                // Whoever comes with a code got it in between. Nobody knows here what it is called.
+                if names::codes(rec.request.target.as_bytes()).any(|c| c.iter().any(u8::is_ascii_digit)) {
+                    continue;
+                }
                 let page = report::kind(&rec.request.target);
                 if tells_things(&rec.response) && !pages.contains_key(&page) {
                     pages.insert(page, Record { t0: at.t0, t1: at.t1, ..rec });
