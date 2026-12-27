@@ -498,8 +498,43 @@ async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
     .await;
     for (thief, (found, twins)) in found.into_iter().enumerate() {
         assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
-        assert!(twins <= 10, "{twins} twins for {thief}");
+        assert!(twins <= 12, "{twins} twins for {thief}");
     }
+}
+
+/// In a busy shop people read fifty pages between two writes, and no twin that looks for who came before a page that was
+/// put away need open them. Where one of them had a part in it all the same, that comes out.
+#[tokio::test]
+async fn what_people_only_read_is_not_read_again_by_every_twin_that_looks_for_who_came_before() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    let counted: Rules = |shop, req| {
+        READ.fetch_add(usize::from(req.target == "/x"), SeqCst);
+        shelved(shop, req)
+    };
+    let mut story = vec![("/note", "x"), ("/", "")];
+    story.extend([[("/x", ""); 20].as_slice(), &[("/steal", EVE), ("/", ""), ("/order", "x"), ("/", "")]].concat());
+    let day = day_of("busy", counted, &story).await;
+    let sign = Sign::new(true, EVE);
+    READ.store(0, SeqCst);
+    let (found, twins) = blamed(&day, counted, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [22]);
+    // Twice, once with a point on the way. The two that find out that the page was put away get them all, and the last one,
+    // which has to tell that nobody else did it. None in between does.
+    assert_eq!(READ.load(SeqCst), 2 * 3 * 20, "of {twins} twins each");
+    assert!(twins >= 7, "{twins}");
+    // A read that opens the door to the theft: without it nobody is let in.
+    let door: Rules = |shop, req| match req.target.as_str() {
+        "/x" => {
+            shop.blocked = "open".into();
+            Response::own(200, "OK", "<p>come in</p>")
+        }
+        "/steal" if shop.blocked.is_empty() => Response::own(200, "OK", "no"),
+        _ => shelved(shop, req),
+    };
+    let day = day_of("busy-door", door, &story).await;
+    let (found, _) = blamed(&day, door, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [22]);
 }
 
 /// Whichever of the twins is not born, none of the others is left behind.

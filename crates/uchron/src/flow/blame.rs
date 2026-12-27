@@ -526,22 +526,32 @@ impl<C: Cradle> Search<'_, C> {
             format!("the page {} only later, for an older one was still told: who came before that?", self.sign),
         );
         self.forget_halfway().await;
+        let half = path.from;
         let path = Path { from: path.point.next, ..path.clone() };
         self.later = true;
-        let found = self.before_that(&path).await;
+        let found = self.before_that(&path, half).await;
         self.later = false;
         self.forget_halfway().await;
         found
     }
 
-    async fn before_that(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
-        let (writes, all) = {
-            let tail = self.tail.lock().await;
-            (tail.writes(path.from, self.seen.to), tail.numbers(path.from, self.seen.to))
+    /// Looks among the writes with twins that get only the reads somebody needed, for a busy shop has fifty between two
+    /// writes. `half` is where the page was last seen without the sign: most of the time whoever did it came after that.
+    /// But a read may have done it as well, so only a twin that gets every one can tell that there is nobody else.
+    async fn before_that(&mut self, path: &Path, half: u64) -> Res<Option<(BTreeSet<u64>, bool)>> {
+        let (writes, all, idle) = {
+            let (tail, seen) = (self.tail.lock().await, self.seen.to);
+            let idle = match self.whole {
+                true => BTreeSet::new(),
+                false => needed::idle(&tail, path.from..seen, seen, &path.question)?,
+            };
+            (tail.writes(path.from, seen), tail.numbers(path.from, seen), idle)
         };
-        for suspects in [writes, all] {
-            let mut blamed = BTreeSet::new();
-            while let Some(no) = self.first_side_by_side(path, &suspects, &blamed).await? {
+        let short = (idle.len() > path.idle.len()).then(|| Path { idle: Arc::new(idle), ..path.clone() });
+        let short = short.iter().map(|short| (short, &writes, Some(half)));
+        let mut blamed = BTreeSet::new();
+        for (way, suspects, half) in short.chain([(path, &writes, None), (path, &all, None)]) {
+            while let Some(no) = self.first_side_by_side(way, suspects, &blamed, half).await? {
                 blamed.insert(no);
                 let walked = self.walk(path, &blamed, false).await?;
                 let more = self.has(walked);
@@ -607,8 +617,15 @@ impl<C: Cradle> Search<'_, C> {
         }
     }
 
-    /// The same with a few twins at once, and nothing as well when the page has the sign without any of them.
-    async fn first_side_by_side(&mut self, path: &Path, all: &[u64], spared: &BTreeSet<u64>) -> Res<Option<u64>> {
+    /// The same with a few twins at once, and nothing as well when the page has the sign without any of them. With `half`
+    /// nobody knows yet that all of them are enough. One of the first twins gets them all then, and one those before `half`.
+    async fn first_side_by_side(
+        &mut self,
+        path: &Path,
+        all: &[u64],
+        spared: &BTreeSet<u64>,
+        mut half: Option<u64>,
+    ) -> Res<Option<u64>> {
         let all: Vec<u64> = all.iter().copied().filter(|no| !spared.contains(no)).collect();
         // So many of them are not enough, and so many are.
         let (mut not, mut enough) = (None, all.len());
@@ -617,16 +634,23 @@ impl<C: Cradle> Search<'_, C> {
             if from >= enough {
                 return Ok(all.get(enough.wrapping_sub(1)).copied().filter(|_| not.is_some()));
             }
-            let (n, at_once) = (enough - from, SIDE_BY_SIDE.min(enough - from));
-            // The first time one of them gets none at all.
-            let many: BTreeSet<usize> = match not {
-                None => (0..at_once).map(|i| from + i * n / at_once).collect(),
-                Some(_) => (0..at_once).map(|i| from + (2 * i + 1) * n / (2 * at_once)).collect(),
+            let (n, at_once, unsure) = (enough - from, SIDE_BY_SIDE.min(enough - from), half.take());
+            let many: BTreeSet<usize> = match (not, unsure) {
+                (_, Some(half)) => {
+                    let half = all.partition_point(|no| *no < half);
+                    [half / 2, half, enough].into()
+                }
+                // One of them gets none at all.
+                (None, None) => (0..at_once).map(|i| from + i * n / at_once).collect(),
+                _ => (0..at_once).map(|i| from + (2 * i + 1) * n / (2 * at_once)).collect(),
             };
             let without = many.iter().map(|many| all[*many..].iter().chain(spared).copied().collect()).collect();
             let walked = self.walk_side_by_side(path, without).await?;
-            if not.is_none() && walked[0] != Walked::Never {
+            if many.contains(&0) && walked[0] != Walked::Never {
                 return Ok(None); // it takes none of them
+            }
+            if unsure.is_some() && !walked.last().is_some_and(|w| self.has(*w)) {
+                return Ok(None); // or more than these
             }
             enough = many.iter().zip(&walked).find(|(_, w)| self.has(**w)).map_or(enough, |(many, _)| *many);
             not = many.into_iter().take_while(|many| *many < enough).last().or(not);
