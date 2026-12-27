@@ -7,13 +7,16 @@ on:
     inputs:
       kinds:
         description: Which rounds to run
-        default: '["broken", "good", "past", "attack", "blame", "mend", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]'
+        default: '["broken", "good", "past", "attack", "blame", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]'
       seeds:
         description: How often to run each, every time with other visitors
         default: '[1, 2, 3]'
       histories:
         description: How many histories to draw by lot
         default: '500'
+      clock:
+        description: Give service to have virtax run the clock helper in every round, instead of one put in by hand
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -36,12 +39,15 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      - name: The clock helper that virtax puts into machines brings all it needs
+        run: rustup target add x86_64-unknown-linux-musl && cargo build --release -p uchron-guest --target x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v4
         with:
           name: uchron
           path: |
             target/release/uchron
             target/release/uchron-clock
+            target/x86_64-unknown-linux-musl/release/uchron-guest
 
   chance:
     runs-on: ubuntu-24.04
@@ -63,10 +69,13 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      OFFER_CLOCK: ${{ (matrix.kind == 'service' || inputs.clock) && '1' || '' }}
+      LAB_CLOCK: ${{ inputs.clock }}
     strategy:
       fail-fast: false
       matrix:
-        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "blame", "mend", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]') }}
+        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "blame", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "forge-same", "forge-update"]') }}
         seed: ${{ fromJSON(inputs.seeds || '[1]') }}
     steps:
       - uses: actions/checkout@v4
@@ -74,13 +83,13 @@ jobs:
         if: matrix.kind != 'demo'
         with:
           name: uchron
-          path: target/release
+          path: target
       - name: The server
         run: |
           uname -srm; nproc; free -h; df -h /
           grep -m1 "model name" /proc/cpuinfo
           ls -l /dev/kvm
-          chmod +x target/release/* || true
+          chmod +x target/release/uchron* target/*/release/uchron* || true
       - name: Make room, virtax keeps 20 GiB of the disk free
         run: |
           for unused in /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /usr/share/dotnet /opt/hostedtoolcache; do
