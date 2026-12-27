@@ -24,6 +24,8 @@ use virtax::{
 
 /// How long virtax may take over a point, while visitors wait; over a twin; and over clearing a machine away.
 const POINT: Duration = Duration::from_secs(30);
+/// How long it may take over a point that nobody waits for.
+const UNHURRIED: Duration = Duration::from_secs(900);
 const TWIN: Duration = Duration::from_secs(120);
 const CLEAR: Duration = Duration::from_secs(60);
 
@@ -358,8 +360,13 @@ impl Virt {
     /// Takes a point of all machines with this id at once, and waits until all of it is ready. Nobody may ask them
     /// anything meanwhile, or one of them may hold what another has not heard of.
     pub async fn capture(&self, machines: &str, name: &str) -> Res<String> {
+        self.capture_within(POINT, machines, name).await
+    }
+
+    async fn capture_within(&self, limit: Duration, machines: &str, name: &str) -> Res<String> {
         let names = self.called(name);
-        let taken = join_all(each(machines).zip(&names).map(|(machine, name)| self.capture_one(machine, name))).await;
+        let all = each(machines).zip(&names).map(|(machine, name)| self.capture_one(limit, machine, name));
+        let taken = join_all(all).await;
         let (ready, failed): (Vec<_>, Vec<_>) = taken.into_iter().partition(Result::is_ok);
         let ready = ready.into_iter().flatten().collect::<Vec<String>>().join(AND);
         match failed.into_iter().find_map(Result::err) {
@@ -375,9 +382,9 @@ impl Virt {
 
     /// Takes a point and waits until it is ready: only then is the instant it holds certain. A point that takes too
     /// long is given up, because every visitor waits for it.
-    async fn capture_one(&self, machine: &str, name: &str) -> Res<String> {
+    async fn capture_one(&self, limit: Duration, machine: &str, name: &str) -> Res<String> {
         let machine = self.client.machine(machine.parse::<virtax::MachineId>()?);
-        let point = match within(POINT, "the point", machine.capture().name(name).wait()).await {
+        let point = match within(limit, "the point", machine.capture().name(name).wait()).await {
             Ok(point) => point,
             Err(e) => {
                 for p in self.client.points().list().await.unwrap_or_default() {
@@ -393,6 +400,19 @@ impl Virt {
             return Err(format!("the point could not be kept: {why}").into());
         }
         Ok(point.id.to_string())
+    }
+
+    /// Takes a point only to let go of it again. With the first point of a machine all the memory it uses is written out, a
+    /// gigabyte in seconds, and with every later one only what it wrote since.
+    pub async fn warm_up(&self, machines: &str, name: &str) -> Res<()> {
+        self.passes(name)?;
+        match self.capture_within(UNHURRIED, machines, name).await {
+            Ok(point) => self.forget_halfway(&point, name).await,
+            Err(e) => {
+                self.keep(name)?;
+                Err(e)
+            }
+        }
     }
 
     /// A point of a twin, for others to be born from. Like the twin it is only passing, and its name is written down.

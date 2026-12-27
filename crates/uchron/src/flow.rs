@@ -694,6 +694,8 @@ pub struct Flow {
     one: Arc<Mutex<()>>,
     /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
     points: Mutex<()>,
+    /// The machine whose next point is a small one, for all of its memory was written out before.
+    warm: Mutex<Option<String>>,
     kept: Mutex<Option<Kept>>,
     /// The point an exam is held from, which must not be let go of.
     in_use: std::sync::Mutex<Option<String>>,
@@ -729,6 +731,7 @@ impl Flow {
             serving: Serving::at(dir),
             one: Arc::new(Mutex::new(())),
             points: Mutex::new(()),
+            warm: Mutex::new(None),
             trouble: std::sync::Mutex::new(None),
             in_use: std::sync::Mutex::new(None),
             left_out: std::sync::Mutex::default(),
@@ -814,10 +817,36 @@ impl Flow {
     /// Takes a point while the gate is held, and waits until it is ready before opening again, so that the point
     /// holds exactly the requests numbered below the one it names. `own` tells that nobody asked to keep it.
     pub async fn point(&self, own: bool, to: &Say) -> Res<Value> {
+        self.warm_up().await;
         let (taken, held) = self.gate.hold(|| self.take(own)).await;
         let (p, held_ms) = (taken?, held.whole().as_secs_f64() * 1e3);
         say(to, format!("point {} holds every request below {}; visitors waited {held_ms:.0} ms for it", p.id, p.next));
         Ok(json!({"point": p.id, "next": p.next, "at": p.at, "held_ms": held_ms}))
+    }
+
+    /// Before the first point of a machine: has virtax write out all of its memory while the gate is open. Then nobody waits
+    /// for more than what the machine wrote since. A twin that was swapped in is born from a point, and needs none of that.
+    async fn warm_up(&self) {
+        let (up, mut warm) = (self.gate.upstream(), self.warm.lock().await);
+        if warm.as_ref() == Some(&up.id) {
+            return;
+        }
+        let known = match self.points().await {
+            Ok(points) => points.iter().any(|p| p.of == Some(up.is())),
+            Err(_) => return, // whoever takes the point will say why
+        };
+        if !known && self.run_of(&up.name).is_none() {
+            let began = Instant::now();
+            match self.virt.warm_up(&up.id, &format!("{}-warming-{}", self.name, self.gate.next_number())).await {
+                Ok(()) => eprintln!(
+                    "uchron: the memory of {} was written out for its first point, in {:.1} s; nobody had to wait",
+                    up.name,
+                    began.elapsed().as_secs_f64()
+                ),
+                Err(e) => eprintln!("uchron: visitors may have to wait for the first point of {}: {e}", up.name),
+            }
+        }
+        *warm = Some(up.id.clone());
     }
 
     /// Called only while the gate is held.
@@ -1018,6 +1047,7 @@ impl Flow {
         if let Some(full) = self.full().await? {
             return Ok(Some(format!("no point is taken: {full}")));
         }
+        self.warm_up().await;
         let patience = QUIET[usize::from(*missed >= SHY)];
         let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(true)).await else {
             *missed += 1;
