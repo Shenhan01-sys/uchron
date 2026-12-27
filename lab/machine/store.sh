@@ -32,8 +32,9 @@ python3 "$OLDPWD/catalogue.py" | mariadb store
 mariadb -N store -e "SELECT image FROM oc_product WHERE image LIKE 'catalog/lab/%'" | php "$OLDPWD/pictures.php"
 chown -R www-data:www-data /var/www/store
 cp "$OLDPWD/store.conf" /etc/nginx/sites-available/default
-# One for each processor. More of them take turns, so more memory is in use, and all of that is copied once after a point.
-workers=$(nproc)
+# One for every two processors: no more than two or three are ever busy at once. More of them take turns, so more memory is
+# in use, and all of that is copied once after a point.
+workers=$((($(nproc) + 1) / 2))
 sed -i "s/^pm = .*/pm = static/; s/^pm.max_children = .*/pm.max_children = $workers/" /etc/php/8.3/fpm/pool.d/www.conf
 printf 'opcache.memory_consumption=256\nopcache.max_accelerated_files=20000\nopcache.revalidate_freq=2\n' >/etc/php/8.3/fpm/conf.d/90-store.ini
 php-fpm8.3 -D && nginx
