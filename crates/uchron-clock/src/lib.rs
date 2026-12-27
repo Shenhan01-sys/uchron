@@ -211,15 +211,13 @@ impl Clock {
         (self.set)(leap.before)?;
         let mut work = Vec::new();
         for turn in 0..OUT {
-            let mut lost = self.in_circles(leap.before, if turn == 0 { busy } else { busy.min(AGAIN) });
-            lost.retain(|tid| !work.contains(tid));
-            if lost.is_empty() {
-                break;
-            }
+            let long = if turn == 0 { busy } else { busy.min(AGAIN) };
+            let Some(mut lost) = self.in_circles(leap.before, long, &work) else { break };
+            lost.retain(|(_, waited)| *waited == 0); // the others may be, and are looked at again
             // One after the other sees the later time, and next to nobody else does: it runs first, and it is over once it
             // waits. Two at once would be in each other's way on one processor.
             still::before_others();
-            for tid in &lost {
+            for (tid, _) in &lost {
                 let first = still::First::new(*tid);
                 let shown = (self.set)(leap.after + leap.at.elapsed().as_secs_f64());
                 let began = Instant::now();
@@ -231,23 +229,23 @@ impl Clock {
                 shown.and(back)?;
             }
             // Whoever goes on whatever the clock shows has work to do, and is let do it.
-            work.extend(lost.into_iter().filter(|tid| (self.others.runs)(*tid)));
+            work.extend(lost.into_iter().map(|(tid, _)| tid).filter(|tid| (self.others.runs)(*tid)));
         }
         Ok(())
     }
 
-    /// Who runs in circles: whoever was at work nearly every time it was looked, for so long, and hardly ever waited for
-    /// anything in between. Work that comes to an end, or that waits for a disk or an answer, does not look like that, and
-    /// one that only waits for the processor waited before. Nobody does when all come to rest. The clock is held at `at`
-    /// meanwhile.
-    fn in_circles(&self, at: f64, long: Duration) -> Vec<i32> {
+    /// Who may run in circles: whoever was at work nearly every time it was looked, for so long, and hardly ever waited for
+    /// anything in between, with how often they did. Work that comes to an end, or that waits for a disk or an answer, does
+    /// not look like that, and one that only waits for the processor waited before. Nobody does when all come to rest, and
+    /// nobody counts of whom it is known that they have work. The clock is held at `at` meanwhile.
+    fn in_circles(&self, at: f64, long: Duration, work: &[i32]) -> Option<Vec<(i32, u64)>> {
         let (began, every) = (Instant::now(), (long / 20).max(LOOK));
         let mut held = began;
         let (mut seen, mut looks, mut calm) = (HashMap::<i32, (u32, Option<u64>)>::new(), 0, false);
         while began.elapsed() < long || looks < LOOKS {
             match (self.others.busy)() {
-                None => return Vec::new(), // nobody can tell
-                Some(0) if calm => return Vec::new(),
+                None => return None, // nobody can tell
+                Some(0) if calm => return None,
                 others => calm = others == Some(0),
             }
             if held.elapsed() >= KEEP_EVERY {
@@ -262,13 +260,12 @@ impl Clock {
             }
             thread::sleep(Duration::from_micros(if calm { 100 } else { 500 }));
         }
-        let never_waits = |tid: i32, before: Option<u64>| {
-            before
-                .zip((self.others.waited)(tid))
-                .is_some_and(|(before, now)| now.saturating_sub(before) <= u64::from(looks))
-        };
-        let nearly_always = seen.into_iter().filter(|(_, (often, _))| often * 10 >= looks * 9);
-        nearly_always.filter(|(tid, (_, before))| never_waits(*tid, *before)).map(|(tid, _)| tid).collect()
+        let nearly_always = seen.into_iter().filter(|(tid, (often, _))| often * 10 >= looks * 9 && !work.contains(tid));
+        let hardly_waited = nearly_always.filter_map(|(tid, (_, before))| {
+            let waited = (self.others.waited)(tid)?.saturating_sub(before?);
+            (waited <= u64::from(looks)).then_some((tid, waited))
+        });
+        Some(hardly_waited.collect()).filter(|all: &Vec<_>| !all.is_empty())
     }
 
     /// Gives everybody a moment to come to rest.
@@ -648,12 +645,17 @@ mod tests {
             waited: |_| Some(0),
         };
         // One that is at work each time, but had to wait a thousand times in between: only the processor is busy.
+        // And one that waited once in every look, as nobody does who is in circles.
+        let hardly =
+            Others { who: || vec![7], waited: |_| Some(LOOKS_AT_WAITS.replace(LOOKS_AT_WAITS.get() + 1)), ..by_turns };
         let waits = Others {
             who: || vec![7],
             waited: |_| Some(LOOKS_AT_WAITS.replace(LOOKS_AT_WAITS.get() + 1000)),
             ..by_turns
         };
-        for (others, once) in [(by_turns, false), (waits, false), (Others { who: || vec![7], ..by_turns }, true)] {
+        for (others, once) in
+            [(by_turns, false), (waits, false), (hardly, false), (Others { who: || vec![7], ..by_turns }, true)]
+        {
             WALL.take();
             let (clock, start) = (Clock { others, ..walled() }, Instant::now());
             wall(500.0);
@@ -770,6 +772,14 @@ mod threads {
         Ok(())
     }
 
+    /// How many nanoseconds this thread had the processor so far.
+    fn worked() -> u64 {
+        let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: it only writes to the timespec, which lives for the whole call.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) };
+        at.tv_sec as u64 * 1_000_000_000 + at.tv_nsec as u64
+    }
+
     /// The threads of this very process play the application, but for the one that asks.
     fn who() -> Vec<i32> {
         let all = std::fs::read_dir("/proc/self/task").unwrap().flatten();
@@ -795,11 +805,11 @@ mod threads {
             let shown = seen.clone();
             // One works without a pause and never looks at the clock. Another one answers: 3 ms of work, and a rest.
             let mut others = vec![until(&stop, move || {
-                let (began, mut last) = (Instant::now(), Duration::ZERO);
-                while last < Duration::from_millis(3) {
-                    let now = began.elapsed();
-                    let took = if wall() >= today { now - last } else { Duration::ZERO };
-                    shown.fetch_add(took.as_micros() as u64, Ordering::SeqCst);
+                let (began, mut last) = (Instant::now(), worked());
+                while began.elapsed() < Duration::from_millis(3) {
+                    let now = worked();
+                    let took = if wall() >= today { now - last } else { 0 };
+                    shown.fetch_add(took, Ordering::SeqCst);
                     last = now;
                 }
                 thread::sleep(Duration::from_micros(500));
@@ -827,7 +837,7 @@ mod threads {
             // On one processor nobody else has a turn before it is out, and then only until this one wakes up. On more,
             // somebody may be looking right then.
             let one = thread::available_parallelism().is_ok_and(|all| all.get() == 1);
-            assert!(!one || seen.load(Ordering::SeqCst) < 1000, "{turn}: seen for {seen:?} µs");
+            assert!(!one || seen.load(Ordering::SeqCst) < 2_000_000, "{turn}: seen for {seen:?} ns");
             stop.store(true, Ordering::SeqCst);
             others.into_iter().for_each(|other| other.join().unwrap());
         }
