@@ -116,6 +116,8 @@ pub const AT_ONCE: usize = 4;
 /// How many of the places are kept in which an attack is answered otherwise: whoever has to say whether that is a no has
 /// to see it.
 const TOLD: usize = 4;
+/// Of how many such requests both answers are kept.
+const LOOKED_AT: usize = 20;
 
 /// What a flow says on the way: passed on to the client as it comes, and kept with its time for the report.
 pub struct Say {
@@ -1339,7 +1341,7 @@ impl Flow {
         }
         left_behind.extend(join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten());
         say(to, "the twins that are not needed are cleared away".to_string());
-        let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to);
+        let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["left_behind"] = json!(left_behind);
         report["in_haste"] = json!(in_haste);
@@ -1453,7 +1455,7 @@ impl Flow {
     }
 
     /// What is told of a patch, whatever came of it.
-    fn write_up(
+    async fn write_up(
         &self,
         ask: &PatchAsk,
         birth: &Birth,
@@ -1481,12 +1483,26 @@ impl Flow {
         }
         if !ask.attack.is_empty() {
             let became = |(no, c): (&u64, &Change)| {
-                let told: Vec<Value> = c.diffs.iter().take(TOLD).map(|d| json!([d.was, d.now])).collect();
-                json!({"no": no, "status": [c.status.0, c.status.1], "example": told.first(), "told": told})
+                let places = c.diffs.iter().filter(|d| !(d.was.trim().is_empty() && d.now.trim().is_empty()));
+                let all: Vec<Value> = places.map(|d| json!([d.was, d.now])).collect();
+                let told = &all[..all.len().min(TOLD)];
+                json!({"no": no, "status": [c.status.0, c.status.1], "example": told.first(), "told": told,
+                       "more": all.len() - told.len()})
             };
+            let mut became: Vec<Value> = judged.fended.iter().map(became).collect();
+            // Whoever has to say whether that is a no needs what is the same as well: a page that says no first and goes on
+            // as before has only that to tell it by.
+            for b in became.iter_mut().filter(|b| report::to_look_at(b)).take(LOOKED_AT) {
+                let no = b["no"].as_u64().unwrap_or(0);
+                let then = self.tail.lock().await.record(no).ok().flatten();
+                let now = judged.fended.get(&no).and_then(|c| c.response.clone());
+                if let Some((then, now)) = then.zip(now) {
+                    b["both"] = report::both(&then.response, &now);
+                }
+            }
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
                 "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent, "unsure": judged.unsure,
-                "became": judged.fended.iter().map(became).collect::<Vec<_>>(),
+                "became": became,
                 "undone": judged.undone.len(), "healed": judged.undone, "shows": judged.shows});
         }
         match ran {

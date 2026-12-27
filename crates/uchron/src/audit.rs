@@ -1490,6 +1490,26 @@ mod tests {
             assert!(told.contains("the others go in with:") && told.contains("That leaves out breaks 7.18."), "{told}");
             assert!(!told.contains("when they go in together"), "{told}");
         }
+        // Two that close it only together, and do nothing alone, go in together once somebody has looked.
+        let gate = |ask: &Value| {
+            let there = puts(ask);
+            let closes = there.contains(&"a") && there.contains(&"c");
+            let gone = ask["attack"].as_str().unwrap().split(',').any(|n| n == "40");
+            let mut r = report(if closes && !gone { vec![group(&[40, 52, 60, 70, 80], (200, 200))] } else { vec![] });
+            if closes && gone {
+                (r["fine"], r["attack"]["unsure"]) = (json!(false), json!([40]));
+                r["against"] = json!(["the attack still gets most of what it got then: request 40"]);
+            }
+            if there.contains(&"breaks") {
+                r["fine"] = json!(false);
+                r["candidate"]["groups"].as_array_mut().unwrap().push(group(&[100, 101, 102, 103, 104], (200, 404)));
+            }
+            r
+        };
+        let (r, _) = against(&of(None, &["breaks", "a", "c"]), gate).await;
+        let line = r["if_no"].as_str().unwrap_or_else(|| panic!("{}", text("shop", &r, &Value::Null)));
+        assert!(line.contains("/a.deb") && line.contains("/c.deb") && !line.contains("breaks"), "{line}");
+        assert_eq!(r["without"], json!(["breaks 7.18"]));
     }
 
     #[tokio::test]

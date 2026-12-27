@@ -303,7 +303,7 @@ impl Exam {
         };
         let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
-        let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
+        let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["in_haste"] = json!(in_haste);
         // The writer is told more of what the script said than the report keeps.
