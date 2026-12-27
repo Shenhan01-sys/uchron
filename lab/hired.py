@@ -144,7 +144,8 @@ def play(seed):
     leaked = {s for s in hidden for text in [*bodies, *told, *said] if s in text}
     passed, slowest = found.get("passed on") or {}, max((t[0] for t in ledger.took), default=None)
     host = found.get("the host by its own line")
-    knocked = {f"{here}:{elsewhere.server_address[1]}", "1.1.1.1:443", f"{ip}:80"}
+    # GitHub's servers let no machine in, with a net or without: so the doors of the host say nothing here.
+    knocked = {"1.1.1.1:443", f"{ip}:80"}
     return {
         "no visitor's request failed": not ledger.failed and asked.keys() == answered.keys(),
         "W1 nobody can be reached from the room": bool(found.get("reached")) and all(v.startswith("shut") for v in found["reached"].values()) and found["devices"] == [] and found["routes"] == 0

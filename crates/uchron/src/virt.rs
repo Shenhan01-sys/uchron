@@ -579,7 +579,7 @@ impl Virt {
         let disk = disk.await.map_err(|e| format!("{image}: {e}"))?;
         let size = virtax::Size::new(1, virtax::Bytes::gib(1));
         let made = self.client.machines().create_oci(disk.id.clone(), size).name(name);
-        let made = made.command(["sleep", "infinity"]).wait();
+        let made = made.command(["sleep"]).args(["infinity"]).wait();
         let made = match within(TWIN, &format!("the birth of {name}"), made).await {
             Ok(Arrival::Arrived(m)) if m.shape.nets().next().is_none() => match self.answers(m.id.as_ref()).await {
                 Ok(()) => return Ok(m.id.to_string()),
