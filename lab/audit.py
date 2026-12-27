@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""What would have been otherwise, had an update been in since then: `uchron audit`, while the shop goes on.
+
+    audit.py [SEED]
+
+Four updates are held against the same hours: one that closes a hole nobody came through, the one Ubuntu pulled back the
+same day (nginx 7.16), the one that works (7.18), and the same with nobody to start nginx again. Then an intruder comes
+through the hole, and the first update is held against that. The command that the last report ends with has to put it in,
+and somebody who wants to go back in the middle of one more audit must not have to wait for it."""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from box import FIRST, LAB, SHOP, UCHRON, arch, clear, inside, log, loose_disks, machines, promises, tasks, twin_networks, vx
+from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
+from visitors import Ledger, Visitor, warm_up
+
+RENAMED = "an intruder was here"
+# It tells when the shop was opened: a mere restart changes that, with any update and with none.
+OPENED = "/old/opened.php"
+RESTART = """#!/bin/sh
+gone() { for i in $(seq 100); do pgrep -x "$1" >/dev/null || return 0; sleep 0.1; done; }
+nginx -s stop; gone nginx
+pkill -o -x php-fpm8.3; gone php-fpm8.3
+mkdir -p /run/php /run/shop && date +%H:%M:%S >/run/shop/opened
+php-fpm8.3 -D && nginx
+"""
+CLOSED = "<?php\nif (($_SERVER['HTTP_X_KEY'] ?? '') !== 'lab-only-key') { http_response_code(403); exit; }\n"
+
+
+def visitor(no):
+    return Visitor(no, ("127.0.0.1", PORT), Ledger(), threading.Event())
+
+
+def shop_tools(version, folder):
+    """The shop's own package, with the helper that has the hole. From 1.1 on it asks who is calling."""
+    root = Path(tempfile.mkdtemp())
+    hole = (LAB / "machine" / "rename.php").read_text()
+    files = {"DEBIAN/control": f"Package: shop-tools\nVersion: {version}\nArchitecture: all\nMaintainer: the lab <lab@example.com>\nDescription: odds and ends\n",
+             "var/www/app/old/rename.php": hole if version == "1.0" else hole.replace("<?php\n", CLOSED, 1),
+             "var/www/app/old/opened.php": "<?php\necho 'Open since ', file_get_contents('/run/shop/opened');\n",
+             "usr/local/sbin/shop-restart": RESTART}
+    for name, text in files.items():
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        file.chmod(0o755 if name.startswith("usr") else 0o644)
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(root), str(folder / f"shop-tools_{version}_all.deb")], check=True, capture_output=True)
+    return folder
+
+
+def nginx(version, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in (f"nginx_1.24.0-2ubuntu{version}_{arch()}.deb", f"nginx-common_1.24.0-2ubuntu{version}_all.deb"):
+        os.link(LAB / "parts" / name, folder / name)
+    return folder
+
+
+def untouched(shop):
+    """What an audit must leave alone in the machine that answers visitors: its processes, and every file of its packages."""
+    look = "ps -eo pid,ppid,comm --no-headers | awk '$2 != 2 && $3 !~ /^(ps|awk|sh|sort)$/' | sort; find /usr /etc /var/lib/dpkg /var/lib/apt /var/cache/apt /root -newer /run/mark -type f"
+    return inside(shop, "sh", "-c", look).decode()
+
+
+def audit(folder, *how, restart="shop-restart"):
+    """One audit as somebody reads it, and what it left for programs."""
+    command = [str(UCHRON), "audit", SHOP, "--data", str(DATA), "--updates", str(folder), *how, *(["--restart", restart] if restart else [])]
+    began = time.time()
+    done = subprocess.run(command, capture_output=True, text=True, timeout=1100)
+    print(done.stderr[-3000:], done.stdout, flush=True)
+    kept = sorted((DATA / "audits").glob("*/audit.json"), key=lambda f: int(f.parent.name))
+    r = json.loads(kept[-1].read_text()) if kept and kept[-1].stat().st_mtime >= began else {"error": done.stderr[-300:]}
+    log(f"{folder.name}: {r.get('verdict') or r.get('error')} after {len(r.get('runs', []))} rehearsals in {time.time() - began:.0f} s")
+    return r | {"exit": done.returncode, "text": done.stdout, "seconds": time.time() - began}
+
+
+def play(seed):
+    shop, _ = begin()
+    updates = Path(tempfile.mkdtemp())
+    before_it = shop_tools("1.0", updates / "before")
+    tools, pulled, good = shop_tools("1.1", updates / "tools"), nginx("7.16", updates / "pulled"), nginx("7.18", updates / "good")
+    inside(shop, "sh", "-c", "cat >/root/tools.deb && dpkg -i /root/tools.deb && shop-restart && sleep 1 && touch /run/mark",
+           stdin=(before_it / "shop-tools_1.0_all.deb").read_bytes())
+    disks, seen, stop, told = loose_disks(), {}, threading.Event(), {}
+    gate = open_gate()
+    try:
+        warm_up(visitor(7))
+        ledger, clerk = Ledger(), visitor(6)
+        go_home = five_visitors(ledger, 3.0, seed)
+        clerk.log_in()
+        for _ in range(4):
+            time.sleep(3)
+            clerk.board(1)
+            clerk.ask("when it was opened", "GET", OPENED)
+        threading.Thread(target=watch_nets, args=(seen, stop, ("control", "candidate", "without")), daemon=True).start()
+        before, status = untouched(shop), uchron("status")
+        told["unused"] = audit(tools)
+        told["pulled"] = audit(pulled)
+        told["good"] = audit(good)
+        told["still old"] = audit(good, restart=None)
+        intruder = visitor(66)
+        log("an intruder renames a task on everybody's board:", intruder.ask("the hole", "POST", HOLE, {"id": 1, "title": RENAMED})[0])
+        for _ in range(3):
+            time.sleep(2)
+            clerk.board(1)
+        told["used"] = audit(tools)
+        after, status_after = untouched(shop), uchron("status")
+        came = [r["no"] for r in uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or []]
+        # Exactly the line that the report ends with, as somebody copies it.
+        line = told["used"].get("put_in") or "false"
+        put_in = subprocess.run(line, shell=True, capture_output=True, text=True, env=os.environ | {"PATH": f"{UCHRON.parent}:{os.environ['PATH']}"}, timeout=1100)
+        print(put_in.stdout, put_in.stderr[-2000:], flush=True)
+        serving = uchron("status").get("machine")
+        new = next((m["id"] for m in machines() if m["name"] == serving), shop)
+        first = {"old": first_task(shop), "new": first_task(new)}
+        again = intruder.ask("the hole", "POST", HOLE, {"id": 1, "title": "back again"})[0]
+        kept = promises(dict(ledger.promised), new)
+        time.sleep(3)
+        # Somebody wants to go back while an audit of the night is at it.
+        late = {}
+        numbers = lambda: {m["name"] for m in machines() if m["name"].startswith(f"{SHOP}-control-")}
+        there = numbers()
+        job = threading.Thread(target=lambda: late.update(audit(good, "--from", "now"), ended=time.time()))
+        job.start()
+        until = time.time() + 60
+        while numbers() <= there and time.time() < until:
+            time.sleep(0.2)
+        asked = time.time()
+        undone = uchron("undo")
+        job.join(120)
+        time.sleep(4)
+        go_home()
+        stop.set()
+        time.sleep(8)
+        left = [m["name"] for m in machines() if m["name"].startswith(f"{SHOP}-")]
+        disks_left, nets_left = loose_disks() - disks, twin_networks()
+        kept_after = promises(ledger.promised, shop)
+        requests, answered = journal()
+    finally:
+        stop.set()
+        close_gate(gate)
+        clear()
+    verdict = {k: r.get("verdict") for k, r in told.items()}
+    slowest = max((t[0] for t in ledger.took), default=None)
+    words = " ".join(r["text"].lower() for r in told.values())
+    return {
+        "N2 the machine that answers was not touched": before == after and status == status | {k: status_after.get(k) for k in ("machine", "upstream")},
+        "N4 the update that works would have changed nothing": verdict["good"] == "put in" and told["good"]["exit"] == 0,
+        "N5 the one Ubuntu pulled back breaks something": verdict["pulled"] == "breaks" and told["pulled"]["exit"] == 3
+            and told["pulled"]["put_in"] is None and "404" in told["pulled"]["text"],
+        "N6 what follows from the intruder leads to the intruder alone": verdict["used"] == "look" and told["used"]["exit"] == 3
+            and len(came) == 1 and told["used"]["roots"] == came and told["used"]["changed"] > 1,
+        "N7 for a hole that nobody came through nobody is named": verdict["unused"] == "put in" and told["unused"]["roots"] == [],
+        "N8 while nginx runs the old code there is no verdict": verdict["still old"] == "not known" and told["still old"]["exit"] == 1
+            and "nginx" in told["still old"]["why"] and told["still old"]["put_in"] is None,
+        "N10 no visitor's request failed": not ledger.failed and not clerk.ledger.failed and requests.keys() == answered.keys(),
+        "N10 nobody waited for more than four seconds": slowest is not None and slowest < 4,
+        "N10 no twin had a way out, and none is left": len(seen) >= 10 and all(out and not any(out) for _, out in seen.values())
+            and left == [] and not disks_left and not nets_left,
+        "N11 the line in the report puts it in": put_in.returncode == 0 and serving != SHOP and again == 403
+            and first == {"old": RENAMED, "new": FIRST},
+        "N11 every promise is kept, once": whole(kept) and whole(kept_after),
+        "N15 what a restart changes is not the update's doing": all(told[k].get("restart_alone", 0) > 0 for k in ("unused", "good")),
+        "N16 who wants to go back goes first": undone.get("undone") is True and late.get("verdict") == "not known"
+            and "gave way" in late.get("why", "") and late["ended"] - asked < 10,
+        "N17 no report says more than answers show": not any(w in words for w in ("safe", "prove", "nobody", "hacked")),
+    }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
+        "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
+        "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
+        "slowest_request_s": slowest, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
+        "put_in": put_in.returncode, "first": first, "again": again, "left": left}
+
+
+def first_task(machine):
+    return next(t["title"] for t in tasks(machine) if t["id"] == 1)
+
+
+if __name__ == "__main__":
+    finish(*play(int(sys.argv[1]) if len(sys.argv) > 1 else 1))
