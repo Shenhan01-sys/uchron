@@ -109,8 +109,13 @@ impl Alarm {
         // SAFETY: both only touch these two, which live for the whole call.
         unsafe {
             let how = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
-            if libc::timerfd_settime(timer.as_raw_fd(), how, &never, std::ptr::null_mut()) != 0 {
-                return std::thread::sleep(most);
+            let arm = || libc::timerfd_settime(timer.as_raw_fd(), how, &never, std::ptr::null_mut()) == 0;
+            // The first try tells of a clock that was set since the last sleep, as whoever holds it does all the time.
+            if !arm() && !arm() {
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ECANCELED) => {} // and it was set again just now
+                    _ => std::thread::sleep(most),
+                };
             }
             libc::poll(&mut wait, 1, most.as_millis() as libc::c_int);
         }
@@ -160,6 +165,25 @@ mod tests {
         for one in [&mut circles, &mut waits] {
             one.kill().unwrap();
             one.wait().unwrap();
+        }
+    }
+
+    /// Sets the wall clock, to the time it is: `sudo -E cargo test -p uchron-clock -- --ignored`.
+    #[test]
+    #[ignore = "it needs the right to set the clock"]
+    #[cfg(target_os = "linux")]
+    fn an_alarm_rings_whenever_somebody_sets_the_clock_also_right_after_they_did() {
+        let (alarm, long) = (Alarm::new(), Duration::from_secs(2));
+        for turn in 0..4 {
+            crate::set(crate::now()).unwrap(); // as the one who holds the clock does before every sleep
+            let sets = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::set(crate::now()).unwrap();
+            });
+            let began = std::time::Instant::now();
+            alarm.sleep(long);
+            assert!((40..500).contains(&began.elapsed().as_millis()), "{turn}: {:?}", began.elapsed());
+            sets.join().unwrap();
         }
     }
 
