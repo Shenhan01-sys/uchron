@@ -16,9 +16,12 @@ fn running(loadavg: &str) -> Option<usize> {
 /// well as it can.
 #[cfg(target_os = "linux")]
 pub fn before_others() {
-    let first = libc::sched_param { sched_priority: 1, ..unsafe { std::mem::zeroed() } };
-    // SAFETY: it only reads the parameter, which lives for the whole call.
-    unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &first) };
+    // SAFETY: a parameter of nothing but zeros is one, and the call only reads it.
+    unsafe {
+        let mut first: libc::sched_param = std::mem::zeroed();
+        first.sched_priority = 1;
+        libc::sched_setscheduler(0, libc::SCHED_FIFO, &first);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
