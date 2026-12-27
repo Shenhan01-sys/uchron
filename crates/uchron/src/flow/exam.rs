@@ -28,14 +28,16 @@ const SHOWN_AT_ONCE: usize = 6;
 const REMEMBERED: u64 = 50_000;
 
 pub struct Exam {
-    flow: Arc<Flow>,
+    pub(super) flow: Arc<Flow>,
     ask: PatchAsk,
     birth: Birth,
     /// The first request the exam does not ask for.
     until: u64,
     unpatched: Unpatched,
     workbench: Twin,
-    secrets: std::sync::Mutex<Secrets>,
+    pub(super) secrets: Arc<std::sync::Mutex<Secrets>>,
+    /// Where the agent lives, when it does not live beside uchron.
+    pub(super) room: Option<super::room::Room>,
     /// The first run of the exam: every one since is its own, for nothing else can run.
     first: u64,
     _one: OwnedMutexGuard<()>,
@@ -132,8 +134,18 @@ impl Flow {
             let unpatched = Unpatched::new(control, Some(without.sparing(ask.spared())), window);
             let until = self.complete().await?;
             let secrets = Default::default();
-            let mut exam =
-                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
+            let mut exam = Exam {
+                flow: self.clone(),
+                ask,
+                birth,
+                until,
+                unpatched,
+                workbench,
+                secrets,
+                room: None,
+                first,
+                _one: one,
+            };
             let why = match exam.begin(to).await {
                 Ok(brief) => {
                     // Every patch is held against these twins, so they had better write in the right second.

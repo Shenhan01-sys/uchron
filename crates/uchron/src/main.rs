@@ -57,9 +57,9 @@ usage:
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
                          [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
-                        [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
+                        [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json] [ROOM]
   uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
-                         [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json]
+                         [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json] [ROOM]
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
@@ -126,6 +126,12 @@ attack and what it did, may run commands on a copy nobody patched, and gets a re
 touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
 with the command by which a person puts it in.
 
+ROOM is for an agent that you do not trust: --agent-image IMAGE [--agent-with FILE]... [--model-at URL
+[--model-key-file FILE] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
+device, and COMMAND runs there beside the files. What it asks http://127.0.0.1:8080, which is $UCHRON_MODEL and
+$ANTHROPIC_BASE_URL in there, uchron passes on to URL when it is a question to a model and nothing else, so many times at
+most, with the headers in the key file, such as \"x-api-key: ...\". The agent never sees them.
+
 audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
 since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
 every request since again, and looks for the few requests that everything else follows from. When several updates change
@@ -184,7 +190,23 @@ const WATCHING: [&str; 13] = [
     "keep-daily",
 ];
 const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
-const MENDING: [&str; 10] = ["attack", "agent", "from", "accept", "with", "in", "tries", "looks", "json", "at-once"];
+const MENDING: [&str; 15] = [
+    "attack",
+    "agent",
+    "agent-image",
+    "agent-with",
+    "model-at",
+    "model-key-file",
+    "asks",
+    "from",
+    "accept",
+    "with",
+    "in",
+    "tries",
+    "looks",
+    "json",
+    "at-once",
+];
 
 struct Args {
     words: Vec<String>,
@@ -752,6 +774,31 @@ async fn patch(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// Who the agent is and where it lives: beside uchron, or with --agent-image in a machine of its own.
+fn living(a: &Args, agent: &str) -> Res<mend::Agent> {
+    let command = agent.to_string();
+    let Some(image) = a.flag("agent-image") else {
+        let needs = ["agent-with", "model-at", "model-key-file", "asks"].into_iter().find(|f| a.flag(f).is_some());
+        return match needs {
+            Some(flag) => {
+                Err(format!("--{flag} is for an agent in a machine of its own: give --agent-image as well").into())
+            }
+            None => Ok(mend::Agent { command, room: None }),
+        };
+    };
+    let there = |file: &str| std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"));
+    let with = a.flag("agent-with").into_iter().flat_map(str::lines).map(there).collect::<Result<Vec<_>, _>>()?;
+    let key = a.flag("model-key-file").map(there).transpose()?;
+    if let Some(at) = a.flag("model-at") {
+        relay::Model::new(at, key.clone())?;
+    } else if key.is_some() {
+        return Err("--model-key-file needs --model-at, the address it is for".into());
+    }
+    let asks = a.flag("asks").map_or(Ok(200), str::parse::<u64>)?;
+    let room = json!({"image": image, "with": with, "model": a.flag("model-at"), "key": key, "asks": asks});
+    Ok(mend::Agent { command, room: Some(room) })
+}
+
 /// Lets an agent write the patch. What comes out is a file and the command that puts it in, for a person.
 async fn mend(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw, &MENDING, 1, false)?;
@@ -768,7 +815,7 @@ async fn mend(raw: &[String]) -> Res<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let plan = mend::Plan {
         ask,
-        agent: agent.to_string(),
+        agent: living(&a, agent)?,
         tries: number("tries", 5)?.max(1),
         looks: number("looks", 20)?,
         dir: std::fs::canonicalize(&dir)?,
@@ -830,7 +877,22 @@ async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &
 
 /// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
 async fn audit(raw: &[String]) -> Res<()> {
-    let known = ["updates", "restart", "from", "accept", "agent", "looks", "in", "at-once", "json"];
+    let known = [
+        "updates",
+        "restart",
+        "from",
+        "accept",
+        "agent",
+        "agent-image",
+        "agent-with",
+        "model-at",
+        "model-key-file",
+        "asks",
+        "looks",
+        "in",
+        "at-once",
+        "json",
+    ];
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
     let data = a.data(machine);
@@ -875,7 +937,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         ask["with"] = json!([]);
         let updates = plan.updates.all.iter().map(|u| u.name.clone()).collect();
         let dir = std::fs::canonicalize(&dir)?;
-        let asked = explain::Plan { ask, updates, agent: agent.to_string(), looks, dir };
+        let asked = explain::Plan { ask, updates, agent: living(&a, agent)?, looks, dir };
         r["agent"] = explain::explain(&mut line, &asked).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
     std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;

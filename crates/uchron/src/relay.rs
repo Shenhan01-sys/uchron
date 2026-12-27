@@ -12,7 +12,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -158,6 +158,7 @@ pub struct Relay {
     left: AtomicU64,
     asked: AtomicU64,
     refused: Mutex<Vec<String>>,
+    listens: tokio::sync::Notify,
     /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
     clean: Box<dyn Fn(&mut Value) + Send + Sync>,
     /// Where everything that was asked and told is kept.
@@ -173,15 +174,21 @@ impl Relay {
     ) -> Res<Arc<Self>> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let (asked, refused) = (AtomicU64::new(0), Mutex::default());
+        let (asked, refused, listens) = (AtomicU64::new(0), Mutex::default(), Default::default());
         Ok(Arc::new(Relay {
             model,
             left: AtomicU64::new(asks),
             asked,
             refused,
+            listens,
             clean: Box::new(clean),
             dir: dir.into(),
         }))
+    }
+
+    /// Waits until the helper beside the agent says that it listens.
+    pub async fn listens(&self) {
+        self.listens.notified().await;
     }
 
     /// How often the model was asked, and what was not passed on.
@@ -208,6 +215,7 @@ impl Relay {
             while let Some((no, piece)) = next_piece(&mut buf)? {
                 while at_work.try_join_next().is_some() {}
                 if no == 0 {
+                    self.listens.notify_one();
                     continue;
                 }
                 if piece.is_empty() {
@@ -217,7 +225,7 @@ impl Relay {
                     }
                     continue;
                 }
-                if !open.contains_key(&no) {
+                if let Entry::Vacant(new) = open.entry(no) {
                     if at_work.len() >= OPEN {
                         self.refuse(429, format!("more than {OPEN} connections at a time"));
                         let _ = say.send(pieced(no, &[])).await;
@@ -226,7 +234,7 @@ impl Relay {
                     let (theirs, ours) = tokio::io::duplex(PIECE);
                     let (relay, say) = (self.clone(), say.clone());
                     at_work.spawn(async move { relay.one(no, ours, say).await });
-                    open.insert(no, theirs);
+                    new.insert(theirs);
                 }
                 if let Some(theirs) = open.get_mut(&no)
                     && theirs.write_all(&piece).await.is_err()
@@ -269,7 +277,7 @@ impl Relay {
         if let Some(why) = refused(&body) {
             return Err(self.refuse(400, why));
         }
-        if self.left.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
+        if self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
             return Err(self.refuse(429, "it has asked as often as it may".into()));
         }
         (self.clean)(&mut body);

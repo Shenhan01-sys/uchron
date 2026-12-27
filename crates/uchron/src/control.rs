@@ -236,6 +236,14 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
                     Err(e) => json!({"error": e.to_string()}),
                 }
             }
+            ("room", _) => match crate::flow::room::Plan::read(&serde_json::from_str(text).unwrap_or_default()) {
+                Err(e) => json!({"error": e.to_string()}),
+                Ok(plan) => match attended(lines, wr, async |_| exam.open_room(&plan).await).await? {
+                    Ok(()) => json!({"open": true}),
+                    Err(e) => json!({"error": format!("the agent has no room: {e}")}),
+                },
+            },
+            ("ask", [told]) => attended(lines, wr, async |_| exam.ask(told).await).await?,
             _ => json!({"error": format!("an exam knows look [\"COMMAND\"] and attempt [\"PATCH\", …], not {word:?}")}),
         };
         send(wr, &answer).await?;

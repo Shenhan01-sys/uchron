@@ -8,7 +8,7 @@
 use crate::{
     Res,
     control::Line,
-    mend::{asked, blocks, evidence, first_line, rand, what_it_did},
+    mend::{Agent, blocks, evidence, first_line, rand, what_it_did},
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ pub struct Plan {
     /// Which requests, and from which point, as `uchron patch` sends it.
     pub ask: Value,
     pub updates: Vec<String>,
-    pub agent: String,
+    pub agent: Agent,
     pub looks: usize,
     /// Where everything the agent was told and said is kept.
     pub dir: PathBuf,
@@ -100,13 +100,13 @@ pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
     if let Some(e) = brief["error"].as_str() {
         return Err(e.into());
     }
-    let (mark, folder) = (format!("{:016x}", rand()), plan.dir.join("agent"));
-    std::fs::create_dir_all(&folder)?;
+    let mark = format!("{:016x}", rand());
+    plan.agent.moves_in(line, &plan.dir).await?;
     let (mut came, mut looks) = (String::new(), plan.looks);
     for turn in 1..=TURNS {
         let text = prompt(plan, &brief, &mark, &came, looks);
         std::fs::write(plan.dir.join(format!("{turn:02}-told.txt")), &text)?;
-        let answer = asked(&plan.agent, &folder, &text).await?;
+        let answer = plan.agent.asked(line, &plan.dir, &text).await?;
         std::fs::write(plan.dir.join(format!("{turn:02}-said.txt")), &answer)?;
         if let Some(found) = opinion(&answer) {
             line.ask("done", |_| ()).await?;
@@ -176,7 +176,7 @@ mod tests {
         let plan = Plan {
             ask: Value::Null,
             updates: vec!["shop-tools 1.1".into()],
-            agent: String::new(),
+            agent: Agent { command: String::new(), room: None },
             looks: 5,
             dir: PathBuf::new(),
         };

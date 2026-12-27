@@ -29,10 +29,48 @@ const AT_ONCE: usize = 5;
 /// How much of what happened before an agent is told again: with more, the oldest looks are shortened.
 const REMEMBERED: usize = 120_000;
 
+/// Who is asked, and where that one lives.
+pub struct Agent {
+    /// A command that reads a text and writes its answer.
+    pub command: String,
+    /// What the gate has to know of the machine it gets for itself. Without one it runs beside uchron, as any program that
+    /// somebody starts here.
+    pub room: Option<Value>,
+}
+
+impl Agent {
+    /// Has the gate make the room, once an exam is open.
+    pub async fn moves_in(&self, line: &mut Line, dir: &Path) -> Res<()> {
+        let Some(room) = &self.room else { return Ok(()) };
+        let mut room = room.clone();
+        (room["agent"], room["dir"]) = (json!(self.command), json!(dir));
+        eprintln!("uchron: the agent gets a machine of its own, without a network");
+        let r = line.ask(&format!("room {room}"), |said| eprintln!("uchron: {said}")).await?;
+        r["error"].as_str().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Asks it once. What its model was asked meanwhile, and what was not passed on, is kept beside its answers.
+    pub async fn asked(&self, line: &mut Line, dir: &Path, prompt: &str) -> Res<String> {
+        if self.room.is_none() {
+            let folder = dir.join("agent");
+            std::fs::create_dir_all(&folder)?;
+            return asked(&self.command, &folder, prompt).await;
+        }
+        let r = line.ask(&format!("ask {}", json!([prompt])), |said| eprintln!("uchron: {said}")).await?;
+        if !r["model"].is_null() {
+            std::fs::write(dir.join("model.json"), serde_json::to_vec_pretty(&r["model"])?)?;
+        }
+        match r["said"].as_str() {
+            Some(said) => Ok(said.to_string()),
+            None => Err(format!("the agent: {}", r["error"].as_str().unwrap_or("it said nothing")).into()),
+        }
+    }
+}
+
 pub struct Plan {
     /// What to patch and how to judge it, as `uchron patch` sends it.
     pub ask: Value,
-    pub agent: String,
+    pub agent: Agent,
     pub tries: usize,
     pub looks: usize,
     /// Where everything the agent was told and said is kept.
@@ -219,7 +257,7 @@ fn verdict(r: &Value, mark: &str) -> String {
 
 /// Asks the agent once. It runs in an empty folder of its own and learns nothing of virtax, and whatever it started
 /// ends with it.
-pub async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
+async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
     let mut command = Command::new("sh");
     command.arg("-c").arg(agent).current_dir(folder).process_group(0).kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
@@ -270,13 +308,12 @@ async fn passed(line: &mut Line, plan: &Plan) -> Res<Value> {
         return Err(e.into());
     }
     let mark = format!("{:016x}", rand());
-    let folder = plan.dir.join("agent");
-    std::fs::create_dir_all(&folder)?;
+    plan.agent.moves_in(line, &plan.dir).await?;
     let (mut steps, mut looks, mut tries, mut misses): (Vec<Step>, _, _, _) = (Vec::new(), plan.looks, plan.tries, 0);
     for turn in 1.. {
         let text = prompt(&brief, &mark, &steps, looks, tries);
         std::fs::write(plan.dir.join(format!("{turn:02}-told.txt")), &text)?;
-        let answer = asked(&plan.agent, &folder, &text).await?;
+        let answer = plan.agent.asked(line, &plan.dir, &text).await?;
         std::fs::write(plan.dir.join(format!("{turn:02}-said.txt")), &answer)?;
         let missed = match wish(&answer) {
             Wish::Looks(commands) if looks > 0 => {

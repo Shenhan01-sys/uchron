@@ -15,6 +15,7 @@ mod needed;
 mod rehearse;
 #[cfg(test)]
 mod review;
+pub mod room;
 mod seconds;
 
 pub use bench::Bench;
@@ -86,7 +87,7 @@ const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What a twin can be.
-const ROLES: [&str; 7] = ["control", "without", "workbench", "candidate", "second", "search", "bench"];
+const ROLES: [&str; 8] = ["control", "without", "workbench", "candidate", "second", "search", "bench", "room"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
@@ -1389,6 +1390,11 @@ impl Flow {
              in the wrong one: once more, in the other",
             birth.up.name, odd?
         ))
+    }
+
+    /// What a machine is called that is born for this part of a flow now.
+    fn next_name(&self, role: &str) -> String {
+        format!("{}-{role}-{}", self.name, self.next_run())
     }
 
     fn next_run(&self) -> u64 {
