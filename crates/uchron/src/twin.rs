@@ -522,6 +522,8 @@ pub struct Twin {
     wrote: Option<(Instant, f64)>,
     /// Writes that are taken never to have reached the machine, though nobody knows.
     left_out: Arc<BTreeSet<u64>>,
+    /// Reads that nobody needs of this twin. It is never asked them.
+    idle: Arc<BTreeSet<u64>>,
     /// The largest body of an answer it reads.
     largest: usize,
     /// How many bytes of answers are kept.
@@ -680,6 +682,7 @@ impl Twin {
             in_step: 0,
             wrote: None,
             left_out: Arc::default(),
+            idle: Arc::default(),
             largest: gate::MAX_BODY,
             kept: 0,
             strict: false,
@@ -751,6 +754,11 @@ impl Twin {
         }
         self.set_clock(held(at)).await?;
         Ok(self.send(question).await)
+    }
+
+    pub fn without(mut self, idle: &Arc<BTreeSet<u64>>) -> Self {
+        self.idle = idle.clone();
+        self
     }
 
     pub fn leaving_out(mut self, writes: &Arc<BTreeSet<u64>>) -> Self {
@@ -2400,6 +2408,12 @@ impl Twin {
                 continue;
             }
             behind = Instant::now();
+            if self.idle.contains(&self.next) {
+                self.next += 1;
+                since = behind;
+                continue;
+            }
+            let until = self.idle.range(self.next..).next().map_or(until, |idle| until.min(*idle));
             let turn = {
                 let mut t = tail.lock().await;
                 t.poll()?;

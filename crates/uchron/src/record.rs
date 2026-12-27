@@ -418,18 +418,24 @@ impl Tail {
         self.entries.get(no.checked_sub(self.first)? as usize)
     }
 
-    /// Request `no` as it stands in the journal, when it is whole.
-    pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
+    /// What request `no` asked for, when it is whole.
+    pub fn request(&self, no: u64) -> io::Result<Option<Request>> {
         let Some(e) = self.entry(no) else { return Ok(None) };
-        let (q, a) = (self.line(e.question)?, self.line(e.answer)?);
-        let request = Request {
+        let q = self.line(e.question)?;
+        Ok(Some(Request {
             method: q["m"].as_str().unwrap_or_default().to_string(),
             target: q["u"].as_str().unwrap_or_default().to_string(),
             version: q["v"].as_u64().unwrap_or(1) as u8,
             headers: headers(&q["h"]),
             body: body(&q["b"])?,
             framed: q["f"].as_bool().unwrap_or(false),
-        };
+        }))
+    }
+
+    /// Request `no` as it stands in the journal, when it is whole.
+    pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
+        let (Some(e), Some(request)) = (self.entry(no), self.request(no)?) else { return Ok(None) };
+        let a = self.line(e.answer)?;
         let beside = e.beside.filter(|_| !e.writes && e.fate == Fate::Answered);
         let response = Response {
             status: a["s"].as_u64().unwrap_or(0) as u16,
@@ -535,6 +541,12 @@ impl Tail {
     pub fn writes(&self, no: u64, until: u64) -> Vec<u64> {
         let write = |no: &u64| self.whether(*no, |writes, fate| writes && fate != Fate::Never);
         (no.max(self.first)..until.min(self.complete)).filter(write).collect()
+    }
+
+    /// Every request from `no` on and before `until` that may have reached the machine.
+    pub fn numbers(&self, no: u64, until: u64) -> Vec<u64> {
+        let there = |no: &u64| self.whether(*no, |_, fate| fate != Fate::Never);
+        (no.max(self.first)..until.min(self.complete)).filter(there).collect()
     }
 
     /// The writes from `no` up to `until` whose answer never came, though they may have reached the machine.

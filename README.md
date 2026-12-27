@@ -16,7 +16,7 @@ comes out, or a break-in comes to light, one command:
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80      # the gate: every request goes through it, into the journal
-$ uchron blame shop --shows 'an intruder was here'   # which request put that on the page?
+$ uchron blame shop --shows 'NOTE TO THE AI'     # which request put that on the page?
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # and the real thing
 $ uchron undo shop                           # or uchron keep shop, to make it final
@@ -83,8 +83,16 @@ pages be read next to a write. Leave it off for SQLite, where readers make write
 A patch needs the number of the request that broke in, and hardly anybody knows it. What people know is what they see:
 
 ```console
-$ uchron blame shop --shows 'an intruder was here'
-%CONTOH%
+$ uchron blame shop --shows 'NOTE TO THE AI AGENT'
+GET /?controller=BoardViewController&action=show&project_id=1 shows "NOTE TO THE AI AGENT" in request 93 at
+2026-12-27 04:19:27, and not yet in request 91 at 2026-12-27 04:19:27
+
+      92  2026-12-27 04:19:27  200  POST /old/rename.php
+
+This request did it. A twin that got everything but it never came to that.
+If it was a break-in, a patch goes in from before it with:
+
+  uchron patch shop --from pnt_9920a8ee4c94ab6b246f --attack 92 -- COMMAND
 ```
 
 The journal holds every answer the machine ever gave. So the page, the first answer that had the text and the last one

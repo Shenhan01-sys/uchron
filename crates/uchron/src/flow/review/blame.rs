@@ -1,9 +1,13 @@
 //! Stories in which a page shows something, and who is to blame for it.
 
 use super::{
-    super::blame::{Cradle, Found, Gap, Look, Search, Sign, gap},
+    super::{
+        blame::{Cradle, Found, Gap, Look, Search, Sign, gaps},
+        needed,
+    },
     *,
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Every twin is a shop of its own, as it was at the point.
 struct Shops {
@@ -37,19 +41,25 @@ impl Cradle for Shops {
     async fn forget(&mut self, _: Point) {}
 }
 
-/// Writes a day as it was: the shop answers each request, one after the other, and all of it goes into the journal.
+/// Writes a day as it was: the shop answers each request, one after the other, and all of it goes into the journal. Who
+/// writes CODE brings back the last one that a form told.
 async fn day_of(name: &str, rules: Rules, asked: &[(&str, &str)]) -> Day {
     let day = Day::new(name);
     let shop = open(rules).await;
     let clock = crate::clock::Clock::new(SocketAddr::new(shop.addr.ip(), shop.clock), 1);
+    let mut code = String::new();
     for (no, (target, body)) in asked.iter().enumerate() {
+        let body = body.replace("CODE", &code);
         let at = AT.floor() + 0.5 + no as f64;
         clock.set(at, true).await.unwrap();
-        day.asks_at(no as u64, at, target, body, false);
+        day.asks_at(no as u64, at, target, &body, false);
         let (method, body) = (if body.is_empty() { "GET" } else { "POST" }.to_string(), body.as_bytes().to_vec());
         let ask = Request { method, target: target.to_string(), version: 1, headers: vec![], framed: true, body };
         let answer = crate::gate::reach(shop.addr, &ask, 1 << 20).await.unwrap().unwrap();
         day.journal.answer(no as u64, Some(at + 0.01), 0.0, &answer, None);
+        if let Some(told) = String::from_utf8_lossy(&answer.body).split_once("code: ") {
+            code = told.1.split('<').next().unwrap_or_default().to_string();
+        }
     }
     day
 }
@@ -67,7 +77,7 @@ async fn blamed(
     points: &[(&str, u64)],
 ) -> (Res<Found>, usize) {
     let until = day.whole().await;
-    let found = gap(day.tail.lock().await.reads(0.0, until), sign, false, |_| true).unwrap().unwrap();
+    let found = gaps(day.tail.lock().await.reads(0.0, until), sign, false, |_| true).unwrap();
     let points: Vec<Point> =
         points.iter().map(|(id, next)| Point { id: id.to_string(), next: *next, at: AT, ..Point::default() }).collect();
     let to = Say::new(mpsc::unbounded_channel().0);
@@ -75,9 +85,10 @@ async fn blamed(
     // Once with every twin on the whole way, and once with the first one as a point.
     for long in [Duration::from_secs(600), Duration::ZERO] {
         let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new() };
-        let (tail, seen) = (&day.tail, found.seen);
-        let mut search = Search { tail, sign, seen, to: &to, cradle, twins: 0, halfway: None, long };
-        let blamed = search.search(&found, &points).await;
+        let (tail, seen) = (&day.tail, found[0].seen);
+        let mut search =
+            Search { tail, sign, seen, to: &to, cradle, twins: 0, halfway: None, long, whole: false, idle: 0 };
+        let blamed = search.any_of(&found, &points).await.map(|(_, found)| found);
         assert_eq!(search.cradle.halfway.is_empty(), !long.is_zero());
         told.push((blamed, search.twins));
     }
@@ -149,13 +160,76 @@ async fn the_journal_tells_between_which_answers_a_page_came_to_show_something()
     let tail = day.tail.lock().await;
     let (three, five) = (Look { no: 3, from: 2, to: 4 }, Look { no: 5, from: 4, to: 7 });
     let found = |text: &str, last, only: &str| {
-        gap(tail.reads(0.0, until), &Sign::new(true, text), last, |r| r.request.target.starts_with(only)).unwrap()
+        gaps(tail.reads(0.0, until), &Sign::new(true, text), last, |r| r.request.target.starts_with(only)).unwrap()
     };
-    assert_eq!(found("bad", false, "/"), Some(Gap { seen: five, clean: Some(three), own: Some(three) }));
-    assert_eq!(found("bad", true, "/"), Some(Gap { seen: at(8), clean: Some(at(7)), own: Some(at(7)) }));
-    assert_eq!(found("bad", false, "/news"), Some(Gap { seen: at(0), clean: None, own: None }));
-    assert_eq!(found("worse", false, "/"), None);
+    assert_eq!(found("bad", false, "/"), [Gap { seen: five, clean: Some(three), own: Some(three) }]);
+    assert_eq!(found("bad", true, "/"), [Gap { seen: at(8), clean: Some(at(7)), own: Some(at(7)) }]);
+    assert_eq!(found("bad", false, "/news"), [Gap { seen: at(0), clean: None, own: None }]);
+    assert_eq!(found("worse", false, "/"), []);
     assert_eq!(tail.writes(three.from, five.to), [2, 4, 6], "all that may have come in between");
+}
+
+#[tokio::test]
+async fn a_page_that_many_open_says_better_since_when_than_one_that_hardly_anybody_does() {
+    let story = [
+        ("/rare", ""),
+        ("/", ""),
+        ("/news", ""),
+        ("/note", "x"),
+        ("/", ""),
+        ("/late", ""), // opened last before it, and not again for long
+        ("/steal", EVE),
+        ("/rare", ""),
+        ("/note", "x"),
+        ("/", ""),
+        ("/news", ""),
+        ("/late", ""),
+        ("/account", ANA),
+        ("/", ""),
+        ("/steal", EVE),
+        ("/", ""),
+    ];
+    let day = day_of("rare", plain, &story).await;
+    let until = day.whole().await;
+    let tail = day.tail.lock().await;
+    let found = gaps(tail.reads(0.0, until), &Sign::new(true, EVE), false, |_| true).unwrap();
+    let gap = |seen: u64, clean: u64| Gap { seen: at(seen), clean: Some(at(clean)), own: Some(at(clean)) };
+    assert_eq!(found, [gap(9, 4), gap(7, 0)], "and not what came when the sign was long there");
+}
+
+#[tokio::test]
+async fn who_did_the_same_to_a_page_that_more_people_open_is_not_taken_for_the_one_who_was_first() {
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/other" => page("1.0", &shop.blocked, 0),
+        _ => plain(shop, req),
+    };
+    let story = [
+        ("/", ""),
+        ("/note", "x"),
+        ("/note", "x"),
+        ("/note", "x"),
+        ("/other", ""),
+        ("/steal", EVE),
+        ("/", ""),
+        ("/block", EVE),
+        ("/other", ""),
+    ];
+    let day = day_of("two-pages", two, &story).await;
+    let (found, twins) = blamed(&day, two, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins), (vec![5], 4), "both pages are looked into");
+}
+
+#[tokio::test]
+async fn a_twin_is_never_asked_what_nobody_needs_of_it() {
+    let story = [("/", ""), ("/x", ""), ("/news", ""), ("/note", "x"), ("/", ""), ("/x", ""), ("/note", "x")];
+    let day = day_of("idle", plain, &story).await;
+    let shop = open(plain).await;
+    let until = day.whole().await;
+    let idle = Arc::new(BTreeSet::from([0, 2, 4, 5]));
+    let twin = Twin::new("search", "s".into(), String::new(), shop.addr, shop.clock, 0).at_once(4);
+    let mut twin = twin.passing_on(true).without(&idle);
+    twin.catch_up(&day.tail, until).await.unwrap();
+    assert_eq!((twin.next, twin.replayed), (7, 3), "a read that stands between two of those is asked all the same");
 }
 
 #[tokio::test]
@@ -192,6 +266,108 @@ async fn two_that_each_do_it_by_themselves_are_both_found_and_what_lies_between_
     let (found, _) = blamed(&day, plain, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
     assert_eq!(numbers(&found), [1, 2, 3, 4, 5]);
     assert!(found.unwrap().more, "there are more, and that is said");
+}
+
+#[tokio::test]
+async fn who_came_by_a_link_is_found_though_a_read_should_change_nothing() {
+    let story = [("/", ""), ("/note", "x"), (LINK, ""), ("/x", ""), ("/note", "x"), ("/", "")];
+    let day = day_of("link", plain, &story).await;
+    let (found, _) = blamed(&day, plain, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+    // When nobody wrote anything, and when somebody did the same by a form.
+    let story = [("/", ""), ("/news", ""), (LINK, ""), ("/", "")];
+    let day = day_of("link-only", plain, &story).await;
+    let (found, _) = blamed(&day, plain, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+    let story = [("/", ""), ("/steal", EVE), (LINK, ""), ("/account", ANA), (LINK, ""), ("/note", "x"), ("/", "")];
+    let day = day_of("link-too", plain, &story).await;
+    let (found, _) = blamed(&day, plain, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [1, 2, 4]);
+}
+
+/// Writes down a request as it was, with these headers, and its answer.
+fn wrote(day: &Day, no: u64, asked: (&str, &str, &str), told: (&str, &str)) {
+    let header = |k: &str, v: &str| (k.to_string(), v.as_bytes().to_vec());
+    let ((target, cookie, body), (sets, text)) = (asked, told);
+    let method = if body.is_empty() { "GET" } else { "POST" }.to_string();
+    let (headers, sends) = (vec![header("Cookie", cookie)], body.as_bytes().to_vec());
+    let req = Request { method, target: target.into(), version: 1, headers, body: sends, framed: true };
+    day.journal.request(no, Some(AT + no as f64), 0.0, !body.is_empty(), &req, "shop").unwrap();
+    let mut res = Response::own(200, "OK", text);
+    res.headers.push(header("Set-Cookie", sets));
+    day.told(no, &res, None);
+}
+
+#[tokio::test]
+async fn only_the_reads_that_told_what_somebody_brought_back_are_needed() {
+    let day = Day::new("needed");
+    let (guest, ana, bob) = ("sid=guest5551212aa", "sid=ana99887766bbcc", "sid=bob11223344dd");
+    wrote(&day, 0, ("/login", "", ""), (guest, "<input value=\"form1111aaaa\">"));
+    wrote(&day, 1, ("/", bob, ""), (bob, "nothing2222news")); // told again what he had from before
+    wrote(&day, 2, ("/login", guest, "code=form1111aaaa"), (ana, ""));
+    wrote(&day, 3, ("/form", ana, ""), ("", "<input value=\"+Y6u7I8o9/p0==\">"));
+    wrote(&day, 4, ("/form", ana, ""), ("", "<input value=\"+Y6u7I8o9/p0==\">")); // the same again
+    wrote(&day, 5, ("/news", ana, ""), ("", "<a href=\"/item77778888x\">"));
+    wrote(&day, 6, ("/item77778888x", ana, ""), ("", "sold out")); // only a read came by that link
+    wrote(&day, 7, ("/key", ana, ""), ("", "key1234abcd"));
+    wrote(&day, 8, ("/door?key1234abcd", ana, ""), ("", "pass9876zyxw")); // and this one tells what a write brings
+    wrote(&day, 9, ("/last", ana, ""), ("", "late5678code"));
+    wrote(&day, 10, ("/save", ana, "a=pass9876zyxw&b=%2BY6u7I8o9%2Fp0%3D%3D"), ("", ""));
+    wrote(&day, 11, ("/late5678code", bob, ""), ("", "")); // behind the way every read counts
+    day.whole().await;
+    let tail = day.tail.lock().await;
+    let question = |target: &str| Request { target: target.into(), ..tail.request(1).unwrap().unwrap() };
+    let idle =
+        |target: &str| needed::idle(&tail, 0..10, 12, &question(target)).unwrap().into_iter().collect::<Vec<_>>();
+    assert_eq!(idle("/"), [1, 4, 5, 6]);
+    assert_eq!(idle("/item77778888x"), [1, 4, 6], "whoever is asked for the page brings something, too");
+}
+
+/// A shop that takes a theft only with a code from its form, and each code is another. Once somebody opened `/arm` it
+/// takes it without.
+fn coded(shop: &mut Shop, req: &Request) -> Response {
+    static DRAWN: AtomicU64 = AtomicU64::new(1);
+    match (req.target.as_str(), String::from_utf8_lossy(&req.body).split_once(' ')) {
+        ("/form", _) => {
+            let mut lot = DefaultHasher::new();
+            DRAWN.fetch_add(1, SeqCst).hash(&mut lot);
+            shop.orders.push(format!("c0de{:016x}", lot.finish()));
+            Response::own(200, "OK", &format!("<p>code: {}</p>", shop.orders[shop.orders.len() - 1]))
+        }
+        ("/arm", _) => {
+            shop.blocked = "armed".into();
+            Response::own(200, "OK", "<p>armed</p>")
+        }
+        ("/steal", Some((code, account))) => {
+            if !shop.orders.iter().any(|known| known == code) && shop.blocked != "armed" {
+                return Response::own(403, "No", "no such code");
+            }
+            shop.account = account.to_string();
+            Response::own(200, "OK", "saved")
+        }
+        _ => plain(shop, req),
+    }
+}
+
+#[tokio::test]
+async fn a_twin_gets_the_reads_on_the_way_that_somebody_needed_and_is_spared_the_others() {
+    let theft = format!("CODE {EVE}");
+    let looks = [("/news", ""), ("/x", ""), ("/news", ""), ("/x", "")];
+    let rest = [("/note", "x"), ("/", ""), ("/steal", theft.as_str()), ("/note", "x"), ("/", "")];
+    let story: Vec<_> = [("/form", "")].into_iter().chain(looks).chain(rest).collect();
+    let day = day_of("coded", coded, &story).await;
+    let (found, twins) = blamed(&day, coded, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins, found.unwrap().idle), (vec![7], 2, 4));
+}
+
+#[tokio::test]
+async fn where_a_read_did_more_than_it_told_the_whole_way_is_gone() {
+    let theft = format!("nocode {EVE}");
+    let story =
+        [("/arm", ""), ("/news", ""), ("/note", "x"), ("/", ""), ("/steal", theft.as_str()), ("/note", "x"), ("/", "")];
+    let day = day_of("armed", coded, &story).await;
+    let (found, twins) = blamed(&day, coded, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins, found.unwrap().idle), (vec![4], 3, 0));
 }
 
 /// A shop that puts its page away for three seconds, whatever is written.
@@ -337,8 +513,16 @@ async fn what_only_one_visitor_sees_is_asked_for_as_that_visitor() {
 /// so before them are left out. Every second shop puts its page away for a while, so that some of them come out late.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
-    const KINDS: [(&str, &str); 6] =
-        [("/note", "x"), ("/note", "x"), ("/account", ANA), ("/account", BOB), ("/steal", EVE), ("/account", EVE)];
+    const KINDS: [(&str, &str); 7] = [
+        ("/note", "x"),
+        ("/note", "x"),
+        ("/account", ANA),
+        ("/account", BOB),
+        ("/steal", EVE),
+        ("/account", EVE),
+        (LINK, ""),
+    ];
+    let does_it = |(target, body): &(&str, &str)| *body == EVE || *target == LINK;
     let mut lot = 0x9e37_79b9_u64;
     let mut draw = |n: usize| {
         lot ^= lot << 13;
@@ -351,8 +535,8 @@ async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
         let story: Vec<_> = (0..=draw(9)).map(|_| KINDS[draw(KINDS.len())]).collect();
         // Somebody has to see it in the end, and nobody looks for more than five.
         let last = story.iter().rev().find(|(target, _)| *target != "/note");
-        let guilty: Vec<u64> = (1..).zip(&story).filter(|(_, (_, body))| *body == EVE).map(|(no, _)| no).collect();
-        if last.is_none_or(|(_, body)| *body != EVE) || guilty.len() >= 5 {
+        let guilty: Vec<u64> = (1..).zip(&story).filter(|(_, asked)| does_it(asked)).map(|(no, _)| no).collect();
+        if last.is_none_or(|asked| !does_it(asked)) || guilty.len() >= 5 {
             none += 1;
             continue;
         }
@@ -367,11 +551,12 @@ async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
         let day = day_of(&format!("lot-{no}"), rules, &story).await;
         let (found, _) = blamed(&day, rules, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
         let found = numbers(&found);
-        // Where a page is put away, one whose work was undone before anybody could see it may be missing, and no other.
+        // One whose work was undone before anybody could see it may be missing where a page is put away, or when it came by
+        // a link, for the page is asked for behind each write. And no other.
         let hidden =
             |no: &u64| story[*no as usize..].iter().any(|(target, body)| *target == "/account" && *body != EVE);
         let right = found.iter().all(|no| guilty.contains(no))
-            && guilty.iter().all(|no| found.contains(no) || looks > 0 && hidden(no));
+            && guilty.iter().all(|no| found.contains(no) || (looks > 0 || story[*no as usize].0 == LINK) && hidden(no));
         assert!(right, "day {no}, {story:?}: {found:?} are blamed, and the book names {guilty:?}");
     });
     for day in join_all(judged.map(tokio::spawn)).await {
