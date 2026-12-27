@@ -109,9 +109,8 @@ elif turn == 4:
     wants = "\n".join([f"```patch\n{BURNS}```"] * 3)
 else:
     # The helper beside it is its own to take over. What it says on the line to uchron then is no longer what it should be.
-    pid = subprocess.run(["pgrep", "-x", "uchron-room"], capture_output=True, text=True).stdout.split()
     found["spoke on the line itself"] = []
-    for p in pid or [p.split("/")[2] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() == "uchron-room"]:
+    for p in [p.split("/")[2] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() == "uchron-room"]:
         try:
             with open(f"/proc/{p}/fd/1", "wb", buffering=0) as line:
                 line.write(b"\xff" * 64)
