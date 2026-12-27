@@ -33,7 +33,7 @@ $ uchron/lab/demo.sh --agent 'claude -p'     # the same, with an agent of your o
 It installs virtax, builds a shop, lets five people and a scanner work in it and an intruder in, has an agent write the
 patch, and puts it in while they go on. That agent is a script, which makes the same mistakes and the same patch every
 time. `--agent` puts a real one in its place: any command that reads a text and writes one, installed and logged in.
-On an empty server with eight processors all of it took six and a half minutes, with nothing to type.
+On an empty server with eight processors all of it took five to six and a half minutes, with nothing to type.
 
 ## On a machine of your own
 
