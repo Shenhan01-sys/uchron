@@ -58,9 +58,11 @@ const LAG: Duration = Duration::from_millis(120);
 /// In 8829 a rare order was taken for two halves, in 22142 two things had one code, and in 19438 and 23584 a bad patch
 /// may or may not be seen by the answers, as in 28341. News that a page told were held against it later than they came in
 /// 25305, and in 28214 a page that the intruder still read had another order, and passed for one they were refused.
-/// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up.
-const ONCE_WRONG: [u64; 18] = [
+/// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up. In
+/// 55989 and 56640 a second turned before a kind of page was asked for, whose code two copies of the shop drew alike.
+const ONCE_WRONG: [u64; 20] = [
     615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
+    55989, 56640,
 ];
 
 struct Dice(u64);
@@ -846,7 +848,7 @@ async fn history(seed: u64) -> Outcome {
     let window = tail.lock().await.window.clone();
     let (mut heard, mut slowly, mut early, mut seconds, mut moved) = (false, false, Vec::new(), Seconds::default(), 0);
     let (unpatched, candidate, judged) = loop {
-        let (shown, held) = (Shown::from(0), Arc::new(seconds.held.clone()));
+        let (shown, held) = (Shown::after(0, &seconds.before), Arc::new(seconds.held.clone()));
         let twin = async |role, n: u64, patch| {
             let drawn = if alike && role != "candidate" { 0xa1 } else { n };
             let (addr, clock, shop) = Shop::open(seed ^ drawn, patch, None).await;
@@ -897,6 +899,7 @@ async fn history(seed: u64) -> Outcome {
         if refused || odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
             break (unpatched, candidate, judged);
         }
+        seconds.before.push(shown.heard());
         moved += 1;
     };
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();

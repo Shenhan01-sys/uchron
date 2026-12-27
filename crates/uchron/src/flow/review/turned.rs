@@ -53,7 +53,7 @@ async fn examined_of(name: &str, [machine, copy, patched]: [Rules; 3], tries: us
     seen(4, TURN + 0.5, TURN + 0.51, "/steal", "x", TURN);
     let (until, ask, mut seconds) = (day.whole().await, ask("none"), Seconds::default());
     for replays in 1.. {
-        let (shown, held) = (Shown::from(0), Arc::new(seconds.held.clone()));
+        let (shown, held) = (Shown::after(0, &seconds.before), Arc::new(seconds.held.clone()));
         let shops = [open(copy).await, open(copy).await, open(patched).await];
         let twin = |role, shop: &Open| {
             Twin::new(role, role.into(), String::new(), shop.addr, shop.clock, 0).going_by(&shown).writing_at(&held)
@@ -73,6 +73,7 @@ async fn examined_of(name: &str, [machine, copy, patched]: [Rules; 3], tries: us
         if replays == tries || odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
             return (judged.against, judged.unexpected.into_keys().collect(), replays);
         }
+        seconds.before.push(shown.heard());
     }
     unreachable!()
 }
@@ -113,6 +114,31 @@ async fn codes_that_two_copies_of_a_program_draw_alike_are_not_held_against_a_go
     let closes: Rules = |shop, req| draws(shop, req, true, 500);
     let (against, _, replays) = examined_of("drawn", [machine, copy, closes], 9).await;
     assert_eq!((against.len(), replays), (0, 1), "{against:?}");
+}
+
+/// The same on a page that nobody had asked for before the second turned. Moved into the other second, the receipts are
+/// others and that code is not, so it was made of none.
+#[tokio::test]
+async fn a_code_that_is_the_same_in_either_second_was_drawn_and_not_made_of_one() {
+    fn forms(shop: &mut Shop, req: &Request, closed: bool, salt: &str, from: u64) -> Response {
+        let mut answer = sells(shop, req, closed, salt);
+        if (req.method.as_str(), req.target.as_str()) == ("GET", "/") && !shop.orders.is_empty() {
+            let code = hash(format!("drawn {from}").as_bytes());
+            answer.body.extend_from_slice(format!("<input name=code value={code:016x}a7>").as_bytes());
+        }
+        answer
+    }
+    let machine: Rules = |shop, req| forms(shop, req, false, "", 100);
+    let copy: Rules = |shop, req| forms(shop, req, false, "", 0);
+    let closes: Rules = |shop, req| forms(shop, req, true, "", 500);
+    let (against, _, replays) = examined_of("drawn-late", [machine, copy, closes], 1).await;
+    assert!(against.len() == 1 && against[0].contains("another code"), "{replays} replay cannot know: {against:?}");
+    let (against, _, replays) = examined_of("drawn-late-twice", [machine, copy, closes], 9).await;
+    assert_eq!((against.len(), replays), (0, 2), "{against:?}");
+    // It is no excuse for one that spoils the receipts.
+    let spoils: Rules = |shop, req| forms(shop, req, true, "spoilt", 500);
+    let (against, blamed, _) = examined_of("drawn-late-spoilt", [machine, copy, spoils], 9).await;
+    assert!(blamed.contains(&1) && blamed.contains(&3), "{blamed:?}: {against:?}");
 }
 
 /// A second turned over a later receipt, so the witness made another one there. That does not excuse the patch for one that

@@ -1372,6 +1372,7 @@ impl Flow {
     async fn other_second(&self, seconds: &mut Seconds, birth: &Birth, odd: Option<u64>) -> Option<String> {
         let turned = self.tail.lock().await.turned(birth.next, odd?);
         let no = seconds.next(odd?, &turned)?;
+        seconds.before.push(birth.shown.heard());
         Some(format!(
             "a second turned while {} was at request {no}, and a code in the answer to request {} shows that the twins did it \
              in the wrong one: once more, in the other",
@@ -1425,7 +1426,7 @@ impl Flow {
         }
         let units = ask.accept.iter().filter_map(Rule::unit).collect();
         self.tail.lock().await.window.overlook(ask.accept.iter().filter_map(Rule::line));
-        let (accept, shown) = (ask.accept.clone(), Shown::from(next));
+        let (accept, shown) = (ask.accept.clone(), Shown::after(next, &seconds.before));
         let (at_once, late) = (ask.at_once, self.late.clone());
         let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));
         let seconds = Arc::new(seconds.held.clone());

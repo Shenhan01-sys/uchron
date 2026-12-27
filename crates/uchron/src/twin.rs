@@ -282,6 +282,18 @@ pub struct Shown {
     /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
+    /// The writes in the middle of which a second turned, and the one the witness did them in.
+    turned: Slot<BTreeMap<u64, i64>>,
+    /// What earlier replays heard of the same requests, with some of those writes done in another second.
+    before: Vec<Heard>,
+}
+
+/// What both unpatched twins of a replay told alike in place of the original's codes, and in which second they did each
+/// write in the middle of which one had turned.
+#[derive(Clone, Default)]
+pub struct Heard {
+    turned: BTreeMap<u64, i64>,
+    codes: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 /// What the witness told in place of a code, and first at which request. When the other unpatched twin tells the same, the
@@ -383,6 +395,36 @@ impl Shown {
         })
     }
 
+    /// The same for a replay of what others went through before.
+    pub fn after(next: u64, before: &[Heard]) -> Arc<Self> {
+        let mut shown = Arc::into_inner(Shown::from(next)).expect("nobody else has it yet");
+        shown.before = before.to_vec();
+        Arc::new(shown)
+    }
+
+    /// What the next replay should know of this one.
+    pub fn heard(&self) -> Heard {
+        let by_both = |(was, m): (&Vec<u8>, &Made)| m.by_both.then(|| (was.clone(), m.now.clone()));
+        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect() }
+    }
+
+    fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, i64>> {
+        self.turned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this code came out the same however the writes before it were moved, each of them, into another second. Then
+    /// it was made of none, and two copies of a program drew it alike from what both have in memory.
+    fn of_no_second(&self, was: &[u8], m: &Made) -> bool {
+        let told = |h: &&Heard| h.codes.contains_key(was);
+        let same = self.before.iter().filter(told).all(|h| h.codes[was] == m.now);
+        let turned = self.turned();
+        let mut writes = turned.range(..=m.no).peekable();
+        let moved = |(no, at): (&u64, &i64)| {
+            self.before.iter().filter(told).any(|h| h.turned.get(no).is_some_and(|before| before != at))
+        };
+        same && writes.peek().is_some() && writes.all(moved)
+    }
+
     /// How far the witness is, and how far the patched twin.
     pub fn how_far(&self) -> (u64, u64) {
         (self.seen.load(SeqCst), self.patched.load(SeqCst))
@@ -409,8 +451,10 @@ impl Shown {
 
     /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn.
     fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
-        let of_a_second = |m: &Made| m.by_both && !self.is_drawn(&m.label, &report::kind(&m.target));
-        self.made().iter().filter(|(_, m)| of_a_second(m)).filter_map(|(was, m)| wanted(was, m)).collect()
+        let drawn =
+            |was: &[u8], m: &Made| self.is_drawn(&m.label, &report::kind(&m.target)) || self.of_no_second(was, m);
+        let of_a_second = |(was, m): &(&Vec<u8>, &Made)| m.by_both && !drawn(was, m);
+        self.made().iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
     }
 
     /// Whether the codes behind this label are drawn, and not made of a second: on this kind of page, or on so many that it
@@ -2119,7 +2163,12 @@ impl Twin {
         self.set_clock(self.held(rec)).await?;
         self.at_write = (self.passes_on.is_some() && rec.writes).then_some(rec.no);
         // Of one that was never answered nobody knows how long it took.
-        self.turned |= rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown);
+        if rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown) {
+            self.turned = true;
+            if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
+                shown.turned().insert(rec.no, self.held(rec).floor() as i64);
+            }
+        }
         let told = self.ask(rec, window).await;
         self.at_write = None;
         self.count(rec.no, &told);
@@ -3203,6 +3252,27 @@ mod tests {
     fn week_page(version: &str, now: u64) -> String {
         let week = jiff::Timestamp::from_second(now as i64 - 7 * 86400).unwrap();
         format!("<p>since <i title=\"{week}\">a week</i></p><p>shop {version}</p>")
+    }
+
+    #[test]
+    fn a_code_is_of_no_second_only_when_every_write_before_it_was_tried_in_another() {
+        let heard = |turned: &[(u64, i64)], now: &str| Heard {
+            turned: turned.iter().copied().collect(),
+            codes: HashMap::from([(b"was".to_vec(), now.into())]),
+        };
+        let of_none = |before: &[Heard], turned: &[(u64, i64)]| {
+            let (shown, target) = (Shown::after(0, before), "/".to_string());
+            shown.turned().extend(turned.iter().copied());
+            let made = Made { now: b"now".to_vec(), label: vec![], no: 5, target, marks: vec![], by_both: true };
+            shown.of_no_second(b"was", &made)
+        };
+        let (first, moved) = (heard(&[(1, 10), (3, 20)], "now"), heard(&[(1, 10), (3, 21)], "now"));
+        assert!(!of_none(&[], &[(3, 20)]), "nothing was tried yet");
+        assert!(of_none(&[heard(&[(3, 20), (9, 30)], "now")], &[(3, 21), (9, 30)]), "what comes later does not count");
+        assert!(!of_none(std::slice::from_ref(&first), &[(1, 10), (3, 21)]), "the first may still be the reason");
+        assert!(of_none(&[first.clone(), moved], &[(1, 11), (3, 20)]));
+        assert!(!of_none(&[first, heard(&[(1, 10), (3, 21)], "other")], &[(1, 11), (3, 20)]), "it was another once");
+        assert!(!of_none(&[heard(&[], "now")], &[]), "no write is the reason, so none can be ruled out");
     }
 
     #[tokio::test]
