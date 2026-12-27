@@ -175,6 +175,8 @@ pub struct PatchAsk {
     /// What the twin runs that is spared the attack, or, without an attack, one more unpatched twin: starting services
     /// again, say. What comes of that alone is not the patch's doing.
     pub baseline: Option<String>,
+    /// A rehearsal sees no request from this number on, although there are more by now: so one can be held against another.
+    pub until: Option<u64>,
 }
 
 impl PatchAsk {
@@ -337,15 +339,20 @@ impl Unpatched {
         self.swayed().left(&question.target, diffs.to_vec())
     }
 
-    /// Looks whether the witness wavers where it told something else than the machine: then so did the machine.
+    /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
+    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application are known by
+    /// then to tell the same words now in one order and then in another, that is no difference either.
     async fn know_itself(&mut self) {
-        if !self.control.askable() {
+        if self.control.changed.values().filter(|c| c.question.is_some()).count() > QUESTIONS {
             return;
         }
-        for (no, mut change) in std::mem::take(&mut self.control.changed) {
-            if let Some(question) = &change.question {
-                change.diffs = self.left(question, &change.diffs).await;
-            }
+        let (asked, unasked): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.control.changed).into_iter().partition(|(_, c)| c.question.is_some());
+        for (no, mut change) in asked.into_iter().chain(unasked) {
+            change.diffs = match &change.question {
+                Some(question) => self.left(question, &change.diffs).await,
+                None => self.swayed().left_unasked(change.diffs),
+            };
             if !change.diffs.is_empty() {
                 self.control.changed.insert(no, change);
             }
@@ -537,7 +544,10 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
     let still = |all: &BTreeMap<u64, Change>| -> BTreeMap<u64, Change> {
         let all: Vec<(&u64, &Change)> = all.iter().collect();
         let left = twin::at_once(&all, |(no, c)| {
-            let diffs = sways.left(&c.target, c.diffs.clone());
+            let diffs = match &c.question {
+                Some(_) => sways.left(&c.target, c.diffs.clone()),
+                None => sways.left_unasked(c.diffs.clone()),
+            };
             (!diffs.is_empty()).then(|| (**no, Change { diffs, ..Change::clone(c) }))
         });
         left.into_iter().flatten().collect()
@@ -1440,6 +1450,7 @@ impl Flow {
         let without = unpatched.without.as_ref().map(Twin::summary);
         let mut report = json!({
             "machine": birth.up.name, "point": birth.point, "point_at": birth.at, "late": birth.late.at(), "replayed_from": birth.next,
+            "replayed_until": candidate.next,
             "accept": ask.accepting, "swap_asked": ask.swap, "control": unpatched.control.summary(),
             "candidate": candidate.summary(), "without": without, "against": judged.against,
             "left_out": birth.left_out.range(birth.next..candidate.next.max(birth.next)).collect::<Vec<_>>(),
@@ -1609,7 +1620,8 @@ impl Flow {
         // Nobody waits for another: the unpatched twins set out at once, and the patched one follows them as soon as the
         // patch is in. When that breaks, the others need not go on. A rehearsal has seen enough with what had come when
         // the patch was in. Only a swap must overtake visitors.
-        let ahead = self.complete().await?;
+        let enough = |ahead: u64| ask.until.filter(|_| !ask.swap).map_or(ahead, |until| ahead.min(until));
+        let ahead = enough(self.complete().await?);
         let race = Race::of(ask.swap, ahead, &[unpatched.next(), unpatched.next(), candidate.next]);
         if let (Some(_), Some(twin)) = (&ask.baseline, &unpatched.without) {
             candidate.stand_still(twin).await?;
@@ -1621,7 +1633,7 @@ impl Flow {
             }
             candidate.ready().await.map_err(|e| Stop::Failed(e.into()))?;
             say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
-            race.end.store(self.complete().await.map_err(Stop::Failed)?, SeqCst);
+            race.end.store(enough(self.complete().await.map_err(Stop::Failed)?), SeqCst);
             race.go();
             self.keep_up(candidate, &race, PATCHED).await.map_err(Stop::Failed)?;
             Ok(patch)

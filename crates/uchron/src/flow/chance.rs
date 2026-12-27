@@ -51,8 +51,10 @@ const THINKS: Duration = Duration::from_millis(110);
 const LAG: Duration = Duration::from_millis(120);
 
 /// Histories in which uchron and the key once disagreed: a page led to another thing of the same name, the witness showed
-/// a rare order in none of 64 answers, and nobody asked for the page that would have told of the intruder's work.
-const ONCE_WRONG: [u64; 4] = [615, 830, 1758, 2888];
+/// a rare order in none of 64 answers, and nobody asked for the page that would have told of the intruder's work. In the
+/// others a page that is always of the time before was right for whoever asked, a rare order stood in the answer to a
+/// login, and a read was replayed before the write that it had come after.
+const ONCE_WRONG: [u64; 7] = [615, 830, 1758, 2888, 7223, 9411, 10964];
 
 struct Dice(u64);
 
@@ -743,7 +745,17 @@ async fn history(seed: u64) -> Outcome {
     // matter of luck.
     let unsure = |i: &usize| matches!(acts[*i].1, Act::News) && company(*i);
     let wrong = numbers(others().filter(|i| renamed || !unsure(i) && differ(i) == now[*i].len()).collect());
-    let maybe = numbers(others().filter(|i| renamed || unsure(i) || differ(i) > 0).collect());
+    let mut maybe = numbers(others().filter(|i| renamed || unsure(i) || differ(i) > 0).collect());
+    // A read beside writes may be asked for before them in a twin, where it came in. Whoever gets an error there and got
+    // none in the machine has no slip for the next form, and so on.
+    let mut came: Vec<usize> = order.iter().copied().filter(|i| !(acts[*i].1.reads() && company(*i))).collect();
+    for i in (0..acts.len()).filter(|i| acts[*i].1.reads() && company(*i)) {
+        let at = came.iter().position(|o| *o > i && !acts[*o].1.reads()).unwrap_or(came.len());
+        came.insert(at, i);
+    }
+    let there = |patch, attack| played(&acts, &came, patch, attack, Some(&was)).0;
+    let (now_there, without_there) = (there(patch, true), there(Patch::Nothing, false));
+    maybe.extend(others().filter(|i| now_there[*i] != without_there[*i]).map(|i| i as u64));
     // Which answers of these are wrong is a matter of luck, but some are.
     let lucky = matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Rolls | Patch::Jams | Patch::Stale);
     let several =
@@ -776,6 +788,7 @@ async fn history(seed: u64) -> Outcome {
         at_once: 4,
         anew: false,
         baseline: None,
+        until: None,
     };
     let (late, shops) = (Arc::<Late>::default(), Slot::new(BTreeMap::new()));
     // Often the twins stop now and then, wherever a replay may, as they do when visitors still come.
@@ -868,7 +881,9 @@ async fn history(seed: u64) -> Outcome {
     }
     // These stand out where two came at once, or one right after the other. Elsewhere it is a matter of luck.
     let by_chance = matches!(patch, Patch::Jams | Patch::Lags);
-    if judged.against.is_empty() != fine && !(by_chance && fine) && !(unclear && !lucky) {
+    // And a front page of the time before is right for whoever asks twice in a row. Uchron asks more often than they did.
+    let hidden = by_chance || patch == Patch::Stale;
+    if judged.against.is_empty() != fine && !(hidden && fine) && !(unclear && !lucky) {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
     let told = |no: &u64| {
@@ -880,9 +895,11 @@ async fn history(seed: u64) -> Outcome {
             order.iter().position(|o| *o == i).and_then(|at| order[..at].iter().rfind(|o| !acts[**o].1.reads()));
         let beside = crowd[i].map(|(from, until)| format!(" beside {from}..{until}, done after {after:?}"));
         format!(
-            "{no} {:?}{} changed {changed:?} unsteady {unsteady:?} without the attack {spared:?}",
+            "{no} {:?}{} told {:?}, and without the attack {:?}; changed {changed:?} unsteady {unsteady:?} without the attack {spared:?}",
             acts[i],
-            beside.unwrap_or_default()
+            beside.unwrap_or_default(),
+            was[i],
+            without[i],
         )
     };
     // News that came too early are looked into only when they alone speak against the patch.

@@ -179,6 +179,9 @@ def play(seed):
         close_gate(gate)
         clear()
     verdict = {k: r.get("verdict") for k, r in told.items()}
+    # A rehearsal that told nothing, or that somebody broke off, may have ended anywhere.
+    runs = {k: [f for n in r.get("runs") or [] if (f := DATA / "reports" / f"run-{n}.json").exists()] for k, r in told.items()}
+    ends = {k: [json.loads(f.read_text()).get("replayed_until") for f in files] for k, files in runs.items() if verdict[k] != "not known"}
     # Where the machine that came back told somebody something else, undo keeps the other one and says so.
     kept_by_undo = {serving} if undone.get("undone") and undone.get("otherwise") else set()
     slowest = max((t[0] for t in ledger.took), default=None)
@@ -196,6 +199,7 @@ def play(seed):
             and "nginx" not in line_of_three,
         "without a folder it gets what is missing, and has a verdict on it": any(u.startswith("nginx 1.24.0-2ubuntu") for u in told["by itself"].get("updates", []))
             and verdict["by itself"] in ("put in", "look", "changes", "breaks") and told["by itself"]["exit"] in (0, 3),
+        "N20 every rehearsal of an audit is about the same requests": len(ends["three"]) > 3 and all(len(set(e)) == 1 for e in ends.values() if e),
         "N12 no audit took more than three minutes": max(r["seconds"] for r in told.values()) < 180,
         "N6 what follows from the intruder leads to the intruder alone": verdict["used"] == "look" and told["used"]["exit"] == 3
             and len(came) == 1 and told["used"]["roots"] == came and told["used"]["changed"] > 1,
@@ -220,7 +224,7 @@ def play(seed):
     }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
-        "slowest_request_s": slowest, "missing": told["by itself"].get("updates"), "left_out": told["by itself"].get("left_out"), "parts": told["three"].get("parts"), "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
+        "slowest_request_s": slowest, "missing": told["by itself"].get("updates"), "left_out": told["by itself"].get("left_out"), "parts": told["three"].get("parts"), "ends": ends, "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
         "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left, "kept_by_undo": sorted(kept_by_undo)}
 
 

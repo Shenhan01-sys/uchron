@@ -273,6 +273,9 @@ struct Audit<'a, F> {
     runs: Vec<u64>,
     /// Every rehearsal starts from the point of the first, whatever comes in between.
     point: Option<String>,
+    /// And ends where the first that told something did. People go on, and what they did since would stand out as the
+    /// doing of whichever updates are tried last, and make each rehearsal longer than the one before.
+    until: Option<u64>,
     /// Writes that got no answer and that a rehearsal went without.
     dropped: BTreeSet<u64>,
 }
@@ -314,11 +317,15 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             ask["from"] = json!(point);
             ask["before"] = Value::Null;
         }
+        ask["until"] = json!(self.until);
         let r = (self.rehearse)(ask).await?;
         self.runs.extend(r["run"].as_u64());
         self.dropped.extend(r["left_out"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         if let Some(point) = r["point"].as_str() {
             self.point.get_or_insert_with(|| point.to_string());
+        }
+        if self.until.is_none() && mute(&r).is_none() {
+            self.until = r["replayed_until"].as_u64();
         }
         Ok(r)
     }
@@ -594,7 +601,7 @@ fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
 /// each. `rehearse` puts one `uchron patch` to the gate.
 pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) -> Res<Value> {
     let updates = &plan.updates.all;
-    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None, dropped: BTreeSet::new() };
+    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None, until: None, dropped: BTreeSet::new() };
     let mut out = match updates.len() {
         0 => json!({"updates": [], "verdict": "nothing", "roots": [], "put_in": null}),
         1 => a.of(updates, &[], BEGINNINGS).await?.out,
@@ -1065,6 +1072,26 @@ mod tests {
             assert!(told.contains(said), "{said:?} is not in {told}");
         }
         assert!(!told.contains("everything else is as it was") && !told.contains("They go in"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn every_rehearsal_is_about_the_same_requests() {
+        let (mut no, mut far) = (0, 90);
+        let plan = of(None, &["a", "breaks", "b"]);
+        let (_, asked) = against(&plan, |ask| {
+            (no, far) = (no + 1, far + 10); // people go on
+            let mut r = gate(ask);
+            r["replayed_until"] = json!(ask["until"].as_u64().unwrap_or(far));
+            if no == 1 {
+                r["patch"]["exit"] = json!(1); // it told nothing, and need not have come that far
+                r["replayed_until"] = json!(3);
+            }
+            r
+        })
+        .await;
+        let until: Vec<_> = asked.iter().map(|a| a["until"].as_u64()).collect();
+        assert!(until.len() > 3 && until[..2] == [None, None], "{until:?}");
+        assert!(until[2..].iter().all(|u| *u == Some(110)), "{until:?}");
     }
 
     #[tokio::test]
