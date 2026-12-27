@@ -3,7 +3,8 @@
 //! the few writes in between, and is asked for the page after each of them. What it finds is believed only when another
 //! twin, which is spared that request, does not come to show it.
 //!
-//! The gate stays open all the while, one twin lives at a time, and nothing here can swap.
+//! The gate stays open all the while, one twin lives at a time, and nothing here can swap. When the way from the point to
+//! the first of those writes was long, the first twin becomes a point itself there, and the others are born from that.
 
 use super::{Birth, Flow, PatchAsk, Say, Start, say};
 use crate::{
@@ -11,13 +12,14 @@ use crate::{
     http1::{Request, Response},
     record::{Point, Record, Tail},
     rules::Rule,
-    twin::{self, Twin},
+    twin::{self, Shown, Twin},
 };
 use memchr::memmem::Finder;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -26,6 +28,8 @@ use tokio::sync::Mutex;
 const MANY: usize = 5;
 /// How long a twin that does not have the sign in the end is given before it is asked once more.
 const AGAIN: Duration = Duration::from_millis(100);
+/// How long the first twin's way to the first write in question may be before it is worth a point.
+const LONG: Duration = Duration::from_secs(2);
 
 /// What somebody sees that should not be there, or misses.
 pub struct Sign {
@@ -191,28 +195,62 @@ pub(super) enum Walked {
 pub(super) trait Cradle {
     async fn twin(&mut self, point: &Point) -> Res<Twin>;
     async fn clear(&mut self, twin: &Twin);
+    /// The twin as it is now, for others to be born from it, when that can be had.
+    async fn halfway(&mut self, twin: &Twin, from: &Point, at: f64) -> Option<Point>;
+    async fn forget(&mut self, halfway: Point);
 }
 
 struct Twins<'a> {
     flow: &'a Flow,
     to: &'a Say,
     at_once: usize,
-    birth: Option<Birth>,
+    /// What a twin is born with, by the point it is born from.
+    births: HashMap<String, Birth>,
+    /// The twin that became a point.
+    halfway: Option<String>,
     left_behind: Vec<String>,
 }
 
 impl Cradle for Twins<'_> {
     async fn twin(&mut self, point: &Point) -> Res<Twin> {
-        if self.birth.as_ref().is_none_or(|b| b.point != point.id) {
+        if !self.births.contains_key(&point.id) {
             let ask = looking(point.id.clone(), self.at_once);
-            self.birth = Some(self.flow.prepare(&ask, 0, &self.flow.doubts(), self.to).await?);
+            let birth = self.flow.prepare(&ask, 0, &self.flow.doubts(), self.to).await?;
+            self.births.insert(point.id.clone(), birth);
         }
-        let birth = self.birth.as_ref().ok_or("no twin can be born")?;
+        let birth = self.births.get(&point.id).ok_or("no twin can be born")?;
         Ok(self.flow.bear(birth, self.flow.next_run(), &["search"]).await?.pop().ok_or("a twin was not born")?)
     }
 
     async fn clear(&mut self, twin: &Twin) {
         self.left_behind.extend(self.flow.remove(&twin.id).await);
+    }
+
+    async fn halfway(&mut self, twin: &Twin, from: &Point, at: f64) -> Option<Point> {
+        let birth = self.births.get(&from.id)?;
+        let taken = match self.flow.full().await {
+            Ok(None) => self.flow.virt.halfway(&twin.id, &twin.name).await,
+            Ok(Some(full)) => Err(full.into()),
+            Err(e) => Err(e),
+        };
+        let id = match taken {
+            Ok(id) => id,
+            Err(e) => {
+                say(self.to, format!("every twin has the whole way to go, for the first became no point: {e}"));
+                return None;
+            }
+        };
+        let (next, tokens) = (twin.next, Arc::new(twin.tokens()));
+        let (point, shown) = (id.clone(), Shown::from(next));
+        let birth = Birth { point, at, next, tokens: tokens.clone(), shown, ..birth.clone() };
+        self.births.insert(id.clone(), birth);
+        self.halfway = Some(twin.name.clone());
+        Some(Point { id, next, at, own: true, tokens, ..Point::default() })
+    }
+
+    async fn forget(&mut self, halfway: Point) {
+        let name = self.halfway.take().unwrap_or_default();
+        self.left_behind.extend(self.flow.virt.forget_halfway(&halfway.id, &name).await.err().map(|e| e.to_string()));
     }
 }
 
@@ -250,6 +288,10 @@ pub(super) struct Search<'a, C> {
     pub(super) to: &'a Say,
     pub(super) cradle: C,
     pub(super) twins: usize,
+    /// The first twin as it was before the first of the writes in question, when it had taken longer than this to get
+    /// there.
+    pub(super) halfway: Option<Point>,
+    pub(super) long: Duration,
 }
 
 /// A history to live through again and again: from this point, with this question asked from this write on.
@@ -317,6 +359,7 @@ impl<C: Cradle> Search<'_, C> {
         while let Some(point) = points.last() {
             let first = from.take().unwrap_or(point.next);
             let look = path.insert(Path { point: Point::clone(point), question: question.clone(), from: first });
+            self.forget_halfway().await;
             say(self.to, format!("a twin from {} is asked for the page after each request that may write", point.id));
             match self.walk(look, &BTreeSet::new(), true).await? {
                 Walked::There if first > point.next => {} // the same point again, and every request since
@@ -325,6 +368,12 @@ impl<C: Cradle> Search<'_, C> {
             }
         }
         Ok(None)
+    }
+
+    async fn forget_halfway(&mut self) {
+        if let Some(halfway) = self.halfway.take() {
+            self.cradle.forget(halfway).await;
+        }
     }
 
     /// The requests without which the page is without the sign. A twin that is spared them has to say so, and each of them
@@ -401,15 +450,25 @@ impl<C: Cradle> Search<'_, C> {
     /// after every write from `from` on, or only in the end.
     async fn walk(&mut self, path: &Path, spared: &BTreeSet<u64>, every: bool) -> Res<Walked> {
         self.twins += 1;
-        let mut twin = self.cradle.twin(&path.point).await?.sparing(spared.iter().map(|no| Rule::No(*no)).collect());
-        let walked = self.steps(&mut twin, path, spared, every).await;
+        let point = self.halfway.as_ref().unwrap_or(&path.point).clone();
+        let spare = spared.iter().map(|no| Rule::No(*no)).collect();
+        let mut twin = self.cradle.twin(&point).await?.sparing(spare);
+        let walked = self.steps(&mut twin, &point, path, spared, every).await;
         self.cradle.clear(&twin).await;
         walked
     }
 
-    async fn steps(&self, twin: &mut Twin, path: &Path, spared: &BTreeSet<u64>, every: bool) -> Res<Walked> {
-        let Path { point, question, from } = path;
+    async fn steps(
+        &mut self,
+        twin: &mut Twin,
+        point: &Point,
+        path: &Path,
+        spared: &BTreeSet<u64>,
+        every: bool,
+    ) -> Res<Walked> {
+        let Path { question, from, .. } = path;
         twin.ready().await?;
+        let began = Instant::now();
         // As fast as any twin at first, and then one after the other, for only so can it stop behind each of them.
         let near = self.tail.lock().await.cut(point.next, *from);
         if near <= *from {
@@ -417,9 +476,12 @@ impl<C: Cradle> Search<'_, C> {
         }
         twin.pass_on_from_here();
         twin.catch_up(self.tail, *from).await?;
+        let at = if *from > point.next { self.record(from - 1).await?.t0 } else { point.at };
+        if self.halfway.is_none() && began.elapsed() >= self.long {
+            self.halfway = self.cradle.halfway(twin, point, at).await;
+        }
         let last = self.record(self.seen.no).await?;
         if every {
-            let at = if *from > point.next { self.record(from - 1).await?.t0 } else { point.at };
             let before = Record { t0: at, t1: at, ..last.clone() };
             if self.sign.on(&twin.tells(question, &before, false).await?) == Some(true) {
                 return Ok(Walked::There);
@@ -510,9 +572,12 @@ impl Flow {
                 None => format!("GET {page} {} in the first answer that is known, request {}", ask.sign, gap.seen.no),
             },
         );
-        let cradle = Twins { flow: self, to, at_once: ask.at_once, birth: None, left_behind: Vec::new() };
-        let mut search = Search { tail: &self.tail, sign: &ask.sign, seen: gap.seen, to, cradle, twins: 0 };
+        let (births, at_once) = (HashMap::new(), ask.at_once);
+        let cradle = Twins { flow: self, to, at_once, births, halfway: None, left_behind: Vec::new() };
+        let (tail, sign) = (&self.tail, &ask.sign);
+        let mut search = Search { tail, sign, seen: gap.seen, to, cradle, twins: 0, halfway: None, long: LONG };
         let found = search.search(&gap, &points).await;
+        search.forget_halfway().await;
         let (twins, left_behind) = (search.twins, search.cradle.left_behind);
         let found = found?;
         let mut blamed = Vec::new();

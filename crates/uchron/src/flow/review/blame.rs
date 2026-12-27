@@ -11,18 +11,30 @@ struct Shops {
     /// What was in it at each point.
     then: fn(&mut Shop, &str),
     open: Vec<Open>,
+    /// Twins that became points, as they were.
+    halfway: Vec<Shop>,
 }
 
 impl Cradle for Shops {
     async fn twin(&mut self, point: &Point) -> Res<Twin> {
         let shop = open(self.rules).await;
-        (self.then)(&mut shop.shop.lock().unwrap(), &point.id);
+        match point.id.strip_prefix("halfway-").map(|no| self.halfway[no.parse::<usize>().unwrap()].clone()) {
+            Some(was) => *shop.shop.lock().unwrap() = was,
+            None => (self.then)(&mut shop.shop.lock().unwrap(), &point.id),
+        }
         let twin = Twin::new("search", "s".into(), String::new(), shop.addr, shop.clock, point.next).at_once(4);
         self.open.push(shop);
         Ok(twin)
     }
 
     async fn clear(&mut self, _: &Twin) {}
+
+    async fn halfway(&mut self, twin: &Twin, _: &Point, at: f64) -> Option<Point> {
+        self.halfway.push(self.open.last()?.shop.lock().unwrap().clone());
+        Some(Point { id: format!("halfway-{}", self.halfway.len() - 1), next: twin.next, at, ..Point::default() })
+    }
+
+    async fn forget(&mut self, _: Point) {}
 }
 
 /// Writes a day as it was: the shop answers each request, one after the other, and all of it goes into the journal.
@@ -59,9 +71,21 @@ async fn blamed(
     let points: Vec<Point> =
         points.iter().map(|(id, next)| Point { id: id.to_string(), next: *next, at: AT, ..Point::default() }).collect();
     let to = Say::new(mpsc::unbounded_channel().0);
-    let cradle = Shops { rules, then, open: Vec::new() };
-    let mut search = Search { tail: &day.tail, sign, seen: found.seen, to: &to, cradle, twins: 0 };
-    (search.search(&found, &points).await, search.twins)
+    let mut told = Vec::new();
+    // Once with every twin on the whole way, and once with the first one as a point.
+    for long in [Duration::from_secs(600), Duration::ZERO] {
+        let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new() };
+        let (tail, seen) = (&day.tail, found.seen);
+        let mut search = Search { tail, sign, seen, to: &to, cradle, twins: 0, halfway: None, long };
+        let blamed = search.search(&found, &points).await;
+        assert_eq!(search.cradle.halfway.is_empty(), !long.is_zero());
+        told.push((blamed, search.twins));
+    }
+    let same = |(found, twins): &(Res<Found>, usize)| {
+        (found.as_ref().map(|f| f.blamed.clone()).map_err(|e| e.to_string()), *twins)
+    };
+    assert_eq!(same(&told[0]), same(&told[1]), "whether the first twin became a point or not");
+    told.remove(0)
 }
 
 fn numbers(found: &Res<Found>) -> Vec<u64> {
@@ -269,6 +293,44 @@ async fn a_visitor_is_not_blamed_for_logging_in_to_see_what_was_there() {
     let (found, _) = blamed(&day, members, stolen, &Sign::new(true, EVE), &[("early", 0)]).await;
     let said = why(found);
     assert!(said.contains("lets that visitor see it"), "{said}");
+}
+
+/// Somebody asks with a header, and is answered.
+fn asks_with(day: &Day, no: u64, header: (&str, &str), res: &Response) {
+    let headers = vec![(header.0.to_string(), header.1.as_bytes().to_vec())];
+    let req = Request { method: "GET".into(), target: "/".into(), version: 1, headers, body: vec![], framed: false };
+    day.journal.request(no, Some(AT + no as f64), 0.0, false, &req, "shop").unwrap();
+    day.told(no, res, None);
+}
+
+fn sent<'a>(req: &'a Request, header: &str) -> Option<&'a [u8]> {
+    req.headers.iter().find(|(k, _)| k == header).map(|(_, v)| v.as_slice())
+}
+
+#[tokio::test]
+async fn a_browser_that_has_the_page_already_does_not_keep_the_twins_silent() {
+    let saves: Rules = |shop, req| match sent(req, "If-None-Match") {
+        Some(has) if has == shop.account.as_bytes() => Response::own(304, "Not Modified", ""),
+        _ => plain(shop, req),
+    };
+    let day = day_of("has-it", saves, &[("/account", ANA), ("/", ""), ("/steal", EVE)]).await;
+    asks_with(&day, 3, ("If-None-Match", ANA), &page("1.0", EVE, 1));
+    let (found, _) = blamed(&day, saves, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+}
+
+#[tokio::test]
+async fn what_only_one_visitor_sees_is_asked_for_as_that_visitor() {
+    let private: Rules = |shop, req| match (req.target.as_str(), sent(req, "Cookie")) {
+        ("/", Some(b"sid=bob")) => page("1.0", &shop.account, 0),
+        ("/", _) => page("1.0", "", 0),
+        _ => plain(shop, req),
+    };
+    let day = day_of("private", private, &[("/", ""), ("/note", "x"), ("/steal", EVE), ("/note", "x")]).await;
+    asks_with(&day, 4, ("Cookie", "sid=bob"), &page("1.0", EVE, 0));
+    let (found, twins) = blamed(&day, private, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins), (vec![2], 3));
+    assert!(found.unwrap().alone, "the others never saw it, and that is said");
 }
 
 /// Days drawn by lot, and who is to blame by the shop's book alone: whoever puts Eve's account in, though all who did

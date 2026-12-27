@@ -197,6 +197,31 @@ impl Virt {
         Ok(point.id.to_string())
     }
 
+    /// A point of a twin, for others to be born from. Like the twin it is only passing, and its name is written down.
+    pub async fn halfway(&self, twin: &str, name: &str) -> Res<String> {
+        self.passing.change(|names| names.insert(name.to_string()))?;
+        let point = self.capture(twin, name).await;
+        if point.is_err() {
+            self.passing.change(|names| names.remove(name))?;
+        }
+        point
+    }
+
+    /// Lets go of such a point when no twin is left that was born from it.
+    pub async fn forget_halfway(&self, point: &str, name: &str) -> Res<()> {
+        self.forget(point).await?;
+        Ok(self.passing.change(|names| names.remove(name))?)
+    }
+
+    /// Lets go of points of twins that nobody needs any more.
+    pub async fn clear_points(&self, names: &BTreeSet<String>) {
+        for p in self.client.points().list().await.unwrap_or_default() {
+            if names.contains(&p.name) {
+                let _ = self.forget(p.id.as_ref()).await;
+            }
+        }
+    }
+
     /// Every point virtax has that a machine can be born from.
     pub async fn points(&self) -> Res<HashSet<String>> {
         let all = within(CLEAR, "the list of points", self.client.points().list()).await?;

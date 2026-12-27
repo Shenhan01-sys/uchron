@@ -16,7 +16,7 @@ comes out, or a break-in comes to light, one command:
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80      # the gate: every request goes through it, into the journal
-$ uchron requests shop --only path:/old/     # which requests were the attack?
+$ uchron blame shop --shows 'an intruder was here'   # which request put that on the page?
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # and the real thing
 $ uchron undo shop                           # or uchron keep shop, to make it final
@@ -55,6 +55,31 @@ Two things `watch` cannot see for itself. Some applications write when a page is
 that way. `--writes path:/index.php?route=checkout` names such pages, and they are treated as the writes they are. And
 an application with a database server, MariaDB for one, need not hold up its readers while somebody saves: `--beside` lets
 pages be read next to a write. Leave it off for SQLite, where readers make writers fail.
+
+## Who did it
+
+A patch needs the number of the request that broke in, and hardly anybody knows it. What people know is what they see:
+
+```console
+$ uchron blame shop --shows 'an intruder was here'
+%CONTOH%
+```
+
+The journal holds every answer the machine ever gave. So the page, the first answer that had the text and the last one
+that did not are read there, and no machine is started for that. What is left is the few requests in between. A twin lives
+through them, and after each that may write it is asked for the same page, as the same visitor. Then the finding is put to
+the test: another twin lives through the same history without that one request, and must never come to show the text.
+
+- `--lacks TEXT` asks the same of something that is gone, `--page` says which page is meant.
+- **When several did it, each by itself, all of them are found**, up to five.
+- **Whoever happened to come next is not blamed.** Many an application puts pages away for a few seconds, or works on after
+  it answered, and the text then comes up behind somebody else's request. If a twin without that request shows the text
+  all the same, shorter and shorter histories are tried until it is clear with whom it begins.
+- **It says so when it does not know**: when nobody was ever shown the text, when a twin with every request never shows it
+  (then it did not come through the gate), when it came only because time went on, and when the oldest point has it already.
+
+It finds what made the page so, and does not judge. If the owner wrote it, the owner's request is named. What the intruder
+did to get there, and what left no trace on any page, is for a person to find, with `uchron requests`.
 
 ## Three histories
 
@@ -207,6 +232,8 @@ application (Kanboard, unchanged) and lets these through uchron, while five visi
 - the nginx update that works: uchron must swap it in, and undo must swap back;
 - a patch that comes after the break-in, put in from a point before it: what the intruder did must never have happened,
   and nothing a visitor did may be lost;
+- a text on the board, and nothing else is known: uchron must name the very request that put it there, among those of five
+  visitors, two when two did it, and an honest author when it was one;
 - four patches after a break-in whose request is known: one that does nothing, one that says no and does it all the
   same, and one that breaks pages must be refused, the right one swapped in;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
@@ -310,7 +337,7 @@ machines are three deep: one layer less, and touching a page of memory cost a si
   for part of its answers will answer differently there, and uchron then refuses to swap.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
-- **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
+- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
 - **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
   honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor

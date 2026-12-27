@@ -760,6 +760,7 @@ impl Flow {
                     Some(why) => eprintln!("uchron: {name}, which an earlier flow left behind, is still there: {why}"),
                 }
             }
+            flow.virt.clear_points(&names).await;
             flow.virt.clear_networks(names.iter().filter(|name| !there.iter().any(|(_, n)| n == *name))).await;
         }
     }

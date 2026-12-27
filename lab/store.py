@@ -272,7 +272,8 @@ def blame(seed, shoppers=300, enough=50_000, pause=20):
         asked = lambda rules: {q["no"] for q in uchron("requests", "--json", "--only", rules).get("requests", [])}
         did = sorted(asked(f"path:{HOLE}") - asked("header:x-key"))
         before, n, began = uchron("status"), len(ledger.took), time.time()
-        told = uchron("blame", "--json", "--shows", "$1.00")
+        # Not just $1.00: that is also the tax on sending something, and whoever sent something first would be found.
+        told = uchron("blame", "--json", "--at-once", "8", "--shows", '<span class="price-new">$1.00')
         after, ended = uchron("status"), time.time()
         busy = [t for t in ledger.took[n:] if t[1] < ended]
         left = twins()
@@ -282,6 +283,7 @@ def blame(seed, shoppers=300, enough=50_000, pause=20):
         close_gate(gate)
         clear()
     seconds = ended - began
+    waits = [{"seconds": round(t[0], 1), "what": t[2], "at": round(t[1] - began, 1)} for t in sorted(busy, reverse=True)[:8]]
     per_second, slowest = round(len(busy) / seconds, 1), max(t[0] for t in busy)
     log(f"request {told.get('blamed')} by {told.get('twins')} twins in {seconds:.1f} s, {per_second} requests a second meanwhile")
     checks = {
@@ -294,7 +296,7 @@ def blame(seed, shoppers=300, enough=50_000, pause=20):
         "every order is there, once": orders["promised"] > 0 and orders["missing"] == orders["doubled"] == orders["other"] == 0,
     }
     return checks, {"kind": "store-blame", "seed": seed, "shoppers": shoppers, "requests": len(ledger.took), "behind_the_point": before["requests"] - first,
-                    "seconds": round(seconds, 1), "per_second": per_second, "slowest": round(slowest, 2), "orders": orders, "did": did, "failed": ledger.failed[:5],
+                    "seconds": round(seconds, 1), "per_second": per_second, "slowest": waits, "orders": orders, "did": did, "failed": ledger.failed[:5],
                     "told": told}
 
 
