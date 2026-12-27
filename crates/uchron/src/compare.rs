@@ -10,16 +10,21 @@ use crate::http1::Response;
 use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
 pub const SHOWN: usize = 120;
 /// A word this long that mixes letters and digits may be a code drawn by lot.
-const CODE: usize = 16;
+pub const CODE: usize = 16;
 /// No code is longer. What is may be a picture inside the page.
 const LONGEST: usize = 8192;
+/// Where the words of the headers are counted from: behind those of any page.
+const HEADERS: usize = 1 << 40;
 /// Headers of the connection and of the moment, and the names and versions of what a patch is meant to change.
 const LEFT_OUT: [&str; 20] = [
     "date",
@@ -115,10 +120,51 @@ enum Moment {
 }
 
 const QUARTER: i64 = 900;
+/// So many words in a row are not all changed where they stand: signs, tags and blanks between them stay.
+const SHIFTED: usize = 4;
 
 /// The label a value stands behind, and the value's shape with what it counts: `Page:` and `#ms` for
 /// `Page: <strong>13ms</strong>`, `Inbox` and `# new` for `Inbox 3 new`.
 pub type Habit = (Vec<u8>, Vec<u8>);
+
+/// Some words of an answer: the first of them, and how many.
+type Words = (usize, usize);
+
+/// Which words of the original's answer a difference is about. Two differences are the same wherever they stand.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Place(pub Option<Words>);
+
+impl Place {
+    /// Whether both are about the same part, when that is known.
+    pub fn touches(self, other: Place) -> Option<bool> {
+        let ((a, long), (b, wide)) = self.0.zip(other.0)?;
+        Some(a == b || a < b + wide && b < a + long)
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Place {}
+
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Place {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+impl Hash for Place {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
 
 /// One difference nothing explains: the original's part and the twin's, cut short when they are long.
 #[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -130,6 +176,7 @@ pub struct Diff {
     pub unit: Option<String>,
     /// Of two codes: the label they stand behind.
     pub code: Option<Vec<u8>>,
+    pub at: Place,
 }
 
 impl Diff {
@@ -153,7 +200,7 @@ pub struct Code {
 }
 
 /// What one comparison found.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Outcome {
     /// What looks like a random code in the original, and the twin's in its place.
     pub codes: Vec<Code>,
@@ -432,11 +479,34 @@ fn moment(s: &[u8]) -> Option<Moment> {
 
 /// Whether both are times, and no further apart than that many seconds.
 pub fn as_time_goes(d: &Diff, secs: f64) -> bool {
+    earlier_by(d).is_some_and(|by| by.abs() as f64 <= secs)
+}
+
+/// Whether both tell for how long something lasts, and the original's lasts less, by no more than that many seconds: an
+/// application that settles until when a cookie is good, and then says for how long, has lost one when the second turned
+/// between the two.
+pub fn as_time_runs_out(d: &Diff, secs: f64) -> bool {
+    let lasts = |(label, _): &Habit| {
+        let label = label.to_ascii_lowercase();
+        label.windows(7).any(|w| matches!(w, b"max-age" | b"expires"))
+    };
+    let left = d.was.parse::<u64>().ok().zip(d.now.parse::<u64>().ok());
+    d.habit.as_ref().is_some_and(lasts) && left.is_some_and(|(was, now)| was < now && (now - was) as f64 <= secs)
+}
+
+/// Whether both are right about a request in which the second turned so many times. Every part of an answer is made in one of
+/// its seconds, and the twins' clocks are held at one of them, which need not be the same.
+pub fn as_it_turned(d: &Diff, turned: f64) -> bool {
+    turned > 0.0 && (as_time_goes(d, turned) || as_time_runs_out(d, turned))
+}
+
+/// By how many seconds a twin told an earlier time than the original, where both told one.
+pub fn earlier_by(d: &Diff) -> Option<i64> {
     match (moment(d.was.as_bytes()), moment(d.now.as_bytes())) {
         (Some(Moment::Exact(u)), Some(Moment::Exact(v))) | (Some(Moment::Local(u)), Some(Moment::Local(v))) => {
-            (u - v).abs() as f64 <= secs
+            Some(u - v)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -463,6 +533,76 @@ fn drawn(words: &[&[u8]], at: usize) -> bool {
     words[..at].iter().rposition(sign).is_some_and(|i| words[i] == b"<" && SHAPES.contains(&words[i + 1]))
 }
 
+/// What stands in the place of what: some words of the original's answer, and of the twin's.
+type InPlace = (Range<usize>, Range<usize>);
+
+/// The same for a stretch in which nothing but blanks is left between the parts that changed, as in `now 3v5uk` and
+/// `thing of ey4p7`. Any blank could be any other one there, and which is taken depends on what else is on the page. So
+/// words are held against each other from both ends as long as they are of a kind, and what is left is one difference: two
+/// twins that tell the same are heard to tell the same.
+fn between_blanks(a: &[&[u8]], b: &[&[u8]], stretch: &InPlace) -> Vec<InPlace> {
+    let parts = |words: &[&[u8]], all: &Range<usize>| {
+        let blanks = all.clone().filter(|i| blank(words[*i]));
+        let ends = blanks.clone().chain([all.end]);
+        [all.start].into_iter().chain(blanks.map(|i| i + 1)).zip(ends).map(|(from, to)| from..to).collect::<Vec<_>>()
+    };
+    let (old, new) = (parts(a, &stretch.0), parts(b, &stretch.1));
+    let of_a_kind = |(x, y): &(&Range<usize>, &Range<usize>)| {
+        let (x, y) = (a[(*x).clone()].concat(), b[(*y).clone()].concat());
+        let shapes = shape(&x).is_some_and(|s| shape(&y) == Some(s));
+        old.len() == new.len()
+            || x == y
+            || shapes
+            || random_like(&x, &y)
+            || moment(&x).is_some() && moment(&y).is_some()
+    };
+    let end = old.iter().rev().zip(new.iter().rev()).take_while(of_a_kind).count();
+    let start = old.iter().zip(&new).take(old.len().min(new.len()) - end).take_while(of_a_kind).count();
+    let (last, there) = (old.len() - end, new.len() - end);
+    let left = |parts: &[Range<usize>], whole: &Range<usize>| match parts {
+        [] => whole.end..whole.end,
+        [first, .., last] => first.start..last.end,
+        [one] => one.clone(),
+    };
+    let left = (left(&old[start..last], &stretch.0), left(&new[start..there], &stretch.1));
+    let mut out: Vec<InPlace> = old[..start].iter().cloned().zip(new[..start].iter().cloned()).collect();
+    out.extend((start < last.max(there)).then_some(left));
+    out.extend(old[last..].iter().cloned().zip(new[there..].iter().cloned()));
+    out
+}
+
+fn blank(word: &[u8]) -> bool {
+    word.iter().all(u8::is_ascii_whitespace)
+}
+
+/// What changed between two answers in which words may have come or gone.
+fn changed(a: &[&[u8]], b: &[&[u8]]) -> Vec<InPlace> {
+    let deadline = Some(Instant::now() + Duration::from_secs(2));
+    let (mut out, mut stretch, mut parts): (Vec<InPlace>, Option<InPlace>, usize) = (Vec::new(), None, 0);
+    let mut end = |stretch: Option<InPlace>, parts: usize| match stretch {
+        Some(stretch) if parts > 1 => out.extend(between_blanks(a, b, &stretch)),
+        one => out.extend(one),
+    };
+    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, deadline) {
+        let (tag, old, new) = op.as_tag_tuple();
+        if tag != similar::DiffTag::Equal {
+            let from = stretch.take().unwrap_or((old.start..old.start, new.start..new.start));
+            (stretch, parts) = (Some((from.0.start..old.end, from.1.start..new.end)), parts + 1);
+        } else if !a[old].iter().all(|w| blank(w)) {
+            end(stretch.take(), parts);
+            parts = 0;
+        }
+    }
+    end(stretch, parts);
+    out.retain(|(x, y)| a[x.clone()] != b[y.clone()]);
+    out
+}
+
+/// Whether so many words in a row differ that it looks as if some came and others went, though there are as many.
+fn shifted(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    a.windows(SHIFTED).zip(b.windows(SHIFTED)).any(|(x, y)| x.iter().zip(y).all(|(x, y)| x != y))
+}
+
 /// Compares two byte strings word by word.
 pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
     let mut out = Outcome::default();
@@ -470,35 +610,37 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         return out;
     }
     let (a, b) = (words(orig), words(twin));
-    // Where in the original's answer a word was, and it and the twin's in its place.
-    let mut pairs: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+    // Which words of the original's answer, and what the twin has in their place.
+    let mut pairs: Vec<(Words, Vec<u8>, Vec<u8>)> = Vec::new();
+    let one_by_one = |x: Range<usize>, y: Range<usize>| {
+        let both = x.clone().zip(a[x].iter().zip(&b[y])).filter(|(_, (p, q))| p != q);
+        both.map(|(i, (p, q))| ((i, 1), p.to_vec(), q.to_vec())).collect::<Vec<_>>()
+    };
     if a.len() == b.len() {
-        let both = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y);
-        pairs.extend(both.map(|(i, (x, y))| (i, x.to_vec(), y.to_vec())));
-    } else {
-        out.reshaped = true;
-        let deadline = Some(Instant::now() + Duration::from_secs(2));
-        for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &a, &b, deadline) {
-            let (_, old, new) = op.as_tag_tuple();
-            let (x, y) = (&a[old.clone()], &b[new.clone()]);
-            match op.tag() {
-                similar::DiffTag::Equal => {}
-                similar::DiffTag::Replace if x.len() == y.len() => {
-                    let both = x.iter().zip(y).enumerate().filter(|(_, (p, q))| p != q);
-                    pairs.extend(both.map(|(i, (p, q))| (old.start + i, p.to_vec(), q.to_vec())))
+        pairs = one_by_one(0..a.len(), 0..b.len());
+    }
+    if a.len() != b.len() || shifted(&a, &b) {
+        let changed = changed(&a, &b);
+        let less = changed.iter().map(|(x, y)| x.len().max(y.len())).sum::<usize>() < pairs.len();
+        if a.len() != b.len() || less {
+            (out.reshaped, pairs) = (true, Vec::new());
+            for (x, y) in changed {
+                match x.len() == y.len() {
+                    true => pairs.extend(one_by_one(x, y)),
+                    false => pairs.push(((x.start, x.len()), a[x].concat(), b[y].concat())),
                 }
-                _ => pairs.push((old.start, x.concat(), y.concat())),
             }
         }
     }
-    for (at, x, y) in pairs {
+    for ((at, long), x, y) in pairs {
+        let place = Place(Some((at, long)));
         let times = moment(&x).zip(moment(&y));
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
             out.times += 1;
         } else if times.is_none() && random_like(&x, &y) {
             out.codes.push(Code { was: x, now: y, label: code_label(&a, at) });
         } else if drawn(&a, at) {
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), ..Diff::default() });
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), at: place, ..Diff::default() });
         } else {
             let both = shape(&x).filter(|s| shape(&y).as_ref() == Some(s));
             let unit = both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(&a, at));
@@ -506,7 +648,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
                 let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
                 Some((label(&a, at)?, counts.unwrap_or(s)))
             });
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None });
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place });
         }
     }
     out
@@ -532,7 +674,11 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
         out.diffs.push(Diff { was: status(orig), now: status(twin), ..Diff::default() });
         return out;
     }
-    out.add(bytes(&compared_headers(orig), &compared_headers(twin), window));
+    let mut headers = bytes(&compared_headers(orig), &compared_headers(twin), window);
+    for d in &mut headers.diffs {
+        d.at.0 = d.at.0.map(|(at, long)| (at + HEADERS, long));
+    }
+    out.add(headers);
     out.add(bytes(&window.compared(orig.plain()), &window.compared(twin.plain()), window));
     out
 }
@@ -552,6 +698,25 @@ pub fn substitute(map: &HashMap<Vec<u8>, Vec<u8>>, b: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The third of three pages that were read in different places tells what the others do.
+    #[test]
+    fn words_with_nothing_but_blanks_between_them_are_held_against_each_other_the_same_wherever_they_stand() {
+        let told = |was: &str, now: &str| {
+            let all = bytes(was.as_bytes(), now.as_bytes(), &Window::default()).diffs;
+            all.into_iter().map(|d| (d.was, d.now)).collect::<Vec<_>>()
+        };
+        let of = |all: &[(&str, &str)]| all.iter().map(|(x, y)| (x.to_string(), y.to_string())).collect::<Vec<_>>();
+        for (before, after) in [("", ""), ("<li>new thing 7</li>", "<li>new 5</li>"), ("a b", "a of b c"), ("of", "")] {
+            let was = format!("{before}<li>now 3v5uk</li>{before}");
+            let all = told(&was, &format!("{after}<li>thing of ey4p7</li>{after}"));
+            assert!(all.contains(&of(&[("now 3v5uk", "thing of ey4p7")])[0]), "{all:?}");
+        }
+        assert_eq!(told("now 12", "thing of 13"), of(&[("now", "thing of"), ("12", "13")]));
+        assert_eq!(told("thing of a 13", "now 12"), of(&[("thing of a", "now"), ("13", "12")]));
+        assert_eq!(told("a b c", "a x y"), of(&[("b", "x"), ("c", "y")]));
+        assert_eq!(told("a b c<b>1</b>", "a x y<b>1</b><i>"), of(&[("b", "x"), ("c", "y"), ("", "<i>")]));
+    }
 
     #[test]
     fn a_line_the_operator_names_is_compared_on_no_machine_and_the_next_one_is() {

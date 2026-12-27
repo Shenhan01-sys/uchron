@@ -171,7 +171,39 @@ pub fn judge(
     if !lost.is_empty() {
         j.against.push(format!("without the attack, {} of honest visitors would have failed", numbers(&lost)));
     }
+    let given = |c: &Change| c.question.is_none() && c.diffs.iter().any(counted_address);
+    let moved: BTreeMap<u64, &Change> =
+        clean.iter().filter(|(no, w)| given(w) && !named(no, w)).map(|(no, w)| (*no, w)).collect();
+    if !moved.is_empty() {
+        let pairs = moved.values().filter_map(|w| w.diffs.iter().find(|d| counted_address(d)));
+        let pairs: Vec<String> = pairs.take(3).map(|d| format!("{} is {}", d.was, d.now)).collect();
+        j.against.push(format!(
+            "the attack took a number, and all that came after it moved up: {} would have been sent elsewhere ({}{}), and \
+             whoever comes back to the old place finds somebody else's. If that does no harm, --accept it by its number",
+            numbers(moved.keys()),
+            pairs.join(", "),
+            if moved.len() > pairs.len() { ", ..." } else { "" }
+        ));
+    }
     j
+}
+
+/// Whether an answer leads to one number where the other leads to another one: `/order/12` and `/order/11`, `id=12`, or
+/// `"orderId": 12`.
+fn counted_address(d: &Diff) -> bool {
+    let Some((label, _)) = d.habit.as_ref().filter(|(label, shape)| shape == b"#" && !label.contains(&b'#')) else {
+        return false;
+    };
+    let label = String::from_utf8_lossy(label);
+    let key = label.trim_end_matches('"').trim_end().strip_suffix(':').and_then(|l| l.trim_end().strip_suffix('"'));
+    // Not `paid`, and not `valid`.
+    let names = |key: &str| match key.strip_suffix("id") {
+        Some(of) => !of.ends_with(|c: char| c.is_ascii_alphanumeric()),
+        None => ["Id", "ID", "number", "Number"].iter().any(|name| key.ends_with(name)),
+    };
+    // `Max-Age=` is a time, and `<td colspan=` a measure.
+    let asked = label.ends_with('=') && !label.to_ascii_lowercase().ends_with("max-age=");
+    label.ends_with('/') || asked && (!label.starts_with('<') || label.contains('?')) || key.is_some_and(names)
 }
 
 #[cfg(test)]
@@ -191,6 +223,7 @@ pub mod tests {
             question: None,
             response: None,
             still: vec![],
+            turned: 0.0,
         }
     }
 
@@ -340,5 +373,42 @@ pub mod tests {
         let j = judge(&candidate, None, &[], &[]);
         assert_eq!((j.unexpected.len(), j.undone.len(), j.against.len()), (1, 0, 1));
         assert!(judge(&BTreeMap::new(), None, &[], &[]).against.is_empty(), "nothing changed needs nothing accepted");
+    }
+
+    /// The intruder placed an order, and the shop counts them.
+    #[test]
+    fn a_visitor_who_was_sent_to_a_number_that_is_another_ones_now_stops_the_patch() {
+        let told = |was: &str, now: &str, label: &[u8]| {
+            let mut c = change("/order", &["cookie"], (303, 303), &[(was, now)]);
+            c.diffs[0].habit = Some((label.to_vec(), b"#".to_vec()));
+            c
+        };
+        let judged = |label: &[u8], read: bool, accept: &str| {
+            let mut c = told("12", "11", label);
+            c.question = read.then(|| crate::http1::Request {
+                method: "GET".into(),
+                target: "/".into(),
+                version: 1,
+                headers: vec![],
+                body: vec![],
+                framed: false,
+            });
+            let (clean, spared) = (BTreeMap::from([(5, c.clone())]), BTreeMap::from([(3, blow("/old/order", 200))]));
+            let candidate = BTreeMap::from([(3, change("/old/order", &[], (200, 403), &[("a", "b")])), (5, c)]);
+            let without = Without { changed: &clean, spared: &spared, apart: BTreeMap::new() };
+            let attack = Rule::attack("path:/old/").unwrap();
+            judge(&candidate, Some(without), &attack, &Rule::parse(accept).unwrap()).against
+        };
+        assert!(judged(b"order/", false, "none")[0].contains("request 5 would have been sent elsewhere"));
+        assert!(judged(b"order/", false, "none")[0].contains("(12 is 11)"));
+        for label in [&b"id="[..], b"<a href=\"/order?id=", b"id\":", b"order_id\": ", b"orderId\":\"", b"number\":"] {
+            assert_eq!(judged(label, false, "none").len(), 1, "{label:?}");
+        }
+        assert_eq!(judged(b"order/", false, "5"), Vec::<String>::new(), "somebody has looked, and it does no harm");
+        let counts = [&b"Max-Age="[..], b"<td colspan=", b"cart: ", b"page #/", b"paid\":", b"items\":", b"id: "]
+            .map(|label| (label, false));
+        for (label, read) in counts.into_iter().chain([(&b"order/"[..], true)]) {
+            assert_eq!(judged(label, read, "none"), Vec::<String>::new(), "{label:?}");
+        }
     }
 }

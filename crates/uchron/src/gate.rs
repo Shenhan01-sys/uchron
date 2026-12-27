@@ -1,13 +1,17 @@
 //! The gate: every visitor's request goes through here, in an order that makes the server's changes certain, and
 //! into the journal, with the server's own clock read before and after it.
 //!
-//! Requests that only read may run side by side; a request that may write runs alone. That is enough for a replay one
-//! request at a time to reach the same data: whatever a writer changed, everything numbered after it saw.
+//! Requests that may write run one after the other, so the order of the changes is certain. Requests that only read run
+//! side by side, and a write waits until they are out. That holds up everybody where many come, so a gate can be told to
+//! let them run beside a write as well. Then they may see the data as it was before it or after it. Which writes a read
+//! ran beside is written down with its answer, so that a replay can ask it in every place it may have had.
 
 use crate::{
     clock::Clock,
     http1::{Reader, Request, Response},
     journal::Journal,
+    rules::Rule,
+    twin::marks,
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,8 +29,8 @@ use tokio::{
         TcpListener, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
-    time::timeout,
+    sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
+    time::{sleep, timeout},
 };
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -83,12 +87,33 @@ impl Upstream {
     }
 }
 
+/// How far the writes have come: the number after that of the last one let in, and of the last one answered.
+#[derive(Default)]
+struct Writes {
+    begun: u64,
+    done: u64,
+}
+
+#[allow(dead_code)] // a turn is only ever held, for as long as its request runs
+enum Turn<'a> {
+    Shared(RwLockReadGuard<'a, ()>),
+    Alone(RwLockWriteGuard<'a, ()>),
+}
+
 pub struct Gate {
+    /// Every request inside has a share in it, and whoever closes the gate or may not have company has it alone.
     order: RwLock<()>,
+    /// The one request inside that may write holds it.
+    writing: Mutex<()>,
+    /// Whether reads run beside it.
+    beside: bool,
+    progress: std::sync::Mutex<Writes>,
     next: AtomicU64,
     upstream: Slot<Arc<Upstream>>,
     journal: Journal,
     max_body: usize,
+    /// The requests that write although their method says they only read.
+    also: Vec<Rule>,
     in_flight: AtomicU64,
     holds: AtomicU64,
     /// Tells the streams that another machine answers now.
@@ -105,10 +130,22 @@ struct Stream {
     moved: watch::Receiver<()>,
 }
 
+/// How long everybody waits for the requests inside before the gate is opened again, how long it is open then, and how
+/// often that is done.
+pub const PATIENCE: Duration = Duration::from_secs(3);
+pub const AIR: Duration = Duration::from_secs(6);
+pub const TRIES: usize = 7;
+
 /// How long a hold waited for the requests inside to finish, and how long it kept the gate closed.
 pub struct Held {
     pub waited: Duration,
     pub held: Duration,
+}
+
+/// The closed gate. It opens when this is dropped.
+pub struct Shut<'a> {
+    closed: RwLockWriteGuard<'a, ()>,
+    asked: Instant,
 }
 
 impl Held {
@@ -117,12 +154,6 @@ impl Held {
     pub fn whole(&self) -> Duration {
         self.waited + self.held
     }
-}
-
-#[allow(dead_code)] // a turn is only ever held, for as long as its request runs
-enum Turn<'a> {
-    Read(RwLockReadGuard<'a, ()>),
-    Write(RwLockWriteGuard<'a, ()>),
 }
 
 /// The gate's own wall clock, seconds since the epoch. Used only to say when the gate started, never for what the
@@ -141,16 +172,36 @@ impl Gate {
     pub fn new(upstream: Upstream, journal: Journal, next: u64, max_body: usize) -> Self {
         Gate {
             order: RwLock::new(()),
+            writing: Mutex::new(()),
+            beside: false,
+            progress: std::sync::Mutex::new(Writes { begun: next, done: next }),
             next: AtomicU64::new(next),
             upstream: Slot::new(Arc::new(upstream)),
             journal,
             max_body,
+            also: Vec::new(),
             in_flight: AtomicU64::new(0),
             holds: AtomicU64::new(0),
             moved: watch::Sender::new(()),
             large: Semaphore::new(LARGE_AT_ONCE),
             started: Instant::now(),
         }
+    }
+
+    /// Some applications write when they are only asked for a page. Those requests run alone as well.
+    pub fn writing(mut self, also: Vec<Rule>) -> Self {
+        self.also = also;
+        self
+    }
+
+    pub fn beside(mut self, beside: bool) -> Self {
+        self.beside = beside;
+        self
+    }
+
+    fn writes(&self, req: &Request) -> bool {
+        let named = || self.also.iter().any(|r| r.names(u64::MAX, &req.target, &marks(req)));
+        writes(&req.method) || !self.also.is_empty() && named()
     }
 
     /// Seconds since the gate started, by a clock that never jumps: the gate's times in the journal.
@@ -238,17 +289,24 @@ impl Gate {
     /// follows goes past the order: kept inside, it would hold back every write for as long as somebody looks at the
     /// page.
     async fn answer(&self, req: &Request) -> (Response, Option<Stream>) {
-        let write = writes(&req.method);
-        let _turn = if write { Turn::Write(self.order.write().await) } else { Turn::Read(self.order.read().await) };
+        let write = self.writes(req);
+        let _one_by_one = if write { Some(self.writing.lock().await) } else { None };
+        let _turn = match write && !self.beside {
+            true => Turn::Alone(self.order.write().await),
+            false => Turn::Shared(self.order.read().await),
+        };
         self.in_flight.fetch_add(1, SeqCst);
-        let no = self.next.fetch_add(1, SeqCst);
+        let (no, since) = self.lets_in(write);
         let moved = self.moved.subscribe();
         let up = self.upstream();
         let t0 = up.clock.read().await.ok();
         let g0 = self.since();
         let mut stream = None;
         let res = match self.journal.request(no, t0, g0, write, req, &up.name) {
-            Err(e) => Response::own(503, "Service Unavailable", &format!("the journal cannot be written: {e}")),
+            Err(e) => {
+                self.lets_out(no, write, since);
+                Response::own(503, "Service Unavailable", &format!("the journal cannot be written: {e}"))
+            }
             Ok(()) => {
                 let translated = up.translate(req);
                 let (reached, answer) = match connect(up.addr).await {
@@ -258,12 +316,12 @@ impl Gate {
                 match answer {
                     Ok((res, rest, open)) => {
                         let t1 = up.clock.read().await.ok();
-                        self.journal.answer(no, t1, self.since(), &res);
+                        self.journal.answer(no, t1, self.since(), &res, self.lets_out(no, write, since));
                         stream = res.streams().then_some(Stream { rest, _open: open, moved });
                         res
                     }
                     Err(e) => {
-                        self.journal.silence(no, reached, &e.to_string());
+                        self.journal.silence(no, reached, &e.to_string(), self.lets_out(no, write, since));
                         Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", up.name))
                     }
                 }
@@ -273,13 +331,45 @@ impl Gate {
         (res, stream)
     }
 
+    /// The number of a request, and for a read how far the writes had come when it was let in. Both at one moment: what
+    /// was answered before that it surely sees.
+    fn lets_in(&self, write: bool) -> (u64, u64) {
+        let mut writes = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let no = self.next.fetch_add(1, SeqCst);
+        if write {
+            writes.begun = no + 1;
+        }
+        (no, writes.done)
+    }
+
+    /// What ran beside a request that was answered. For a read: how far the writes had come when it was let in, and how
+    /// far when it was answered. For a write: the numbers that were given while it was inside. None when it was alone.
+    fn lets_out(&self, no: u64, write: bool, since: u64) -> Option<(u64, u64)> {
+        let mut writes = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if write {
+            writes.done = no + 1;
+            let next = self.next.load(SeqCst);
+            return (next > no + 1).then_some((no + 1, next));
+        }
+        (writes.begun > since).then_some((since, writes.begun))
+    }
+
     /// Closes the gate at a quiet moment: waits for every request inside to finish, lets no new one start, then
     /// starts `work` and opens again when it is done. Visitors only wait; none is turned away. The work is made only
     /// once the gate is closed, so a timer in it counts from then.
+    ///
+    /// While a request inside takes long, everybody who comes would wait for it, and that can be a report of half a minute
+    /// that one of them asked for. So the gate opens again after a while, and it is tried anew. The last time it stays
+    /// closed: in some places there is always one inside.
     pub async fn hold<F: Future>(&self, work: impl FnOnce() -> F) -> (F::Output, Held) {
-        let asked = Instant::now();
-        let closed = self.order.write().await;
-        self.held(closed, asked, work).await
+        for _ in 0..TRIES {
+            if let Some(shut) = self.shut_within(PATIENCE).await {
+                return self.held(shut, work).await;
+            }
+            sleep(AIR).await;
+        }
+        let shut = self.shut().await;
+        self.held(shut, work).await
     }
 
     /// The same for work nobody waits for: when the requests inside are not done within `patience`, it is left for
@@ -289,18 +379,31 @@ impl Gate {
         patience: Duration,
         work: impl FnOnce() -> F,
     ) -> Option<(F::Output, Held)> {
-        let asked = Instant::now();
-        let closed = timeout(patience, self.order.write()).await.ok()?;
-        Some(self.held(closed, asked, work).await)
+        let shut = self.shut_within(patience).await?;
+        Some(self.held(shut, work).await)
     }
 
-    async fn held<F: Future>(
-        &self,
-        closed: RwLockWriteGuard<'_, ()>,
-        asked: Instant,
-        work: impl FnOnce() -> F,
-    ) -> (F::Output, Held) {
-        let shut = Instant::now();
+    /// The turn of a read of ours at the machine, which goes to it past the gate. Where reads do not run beside a write, it
+    /// has to wait like anybody's.
+    pub async fn turn_to_read(&self) -> RwLockReadGuard<'_, ()> {
+        self.order.read().await
+    }
+
+    /// Closes the gate, however long the requests inside still take.
+    pub async fn shut(&self) -> Shut<'_> {
+        let asked = Instant::now();
+        Shut { closed: self.order.write().await, asked }
+    }
+
+    /// The same when they are done within `patience`; or else the gate is open again.
+    pub async fn shut_within(&self, patience: Duration) -> Option<Shut<'_>> {
+        let asked = Instant::now();
+        Some(Shut { closed: timeout(patience, self.order.write()).await.ok()?, asked })
+    }
+
+    /// Does the work behind the closed gate, and opens it.
+    pub async fn held<F: Future>(&self, shut: Shut<'_>, work: impl FnOnce() -> F) -> (F::Output, Held) {
+        let (Shut { closed, asked }, shut) = (shut, Instant::now());
         let g0 = self.since();
         let out = work().await;
         let held = shut.elapsed();
@@ -393,7 +496,13 @@ async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) 
 
 /// Sends one request to the server on a connection of its own and reads the whole answer.
 pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
-    Ok(ask(connect(addr).await?, req, max).await?.0)
+    reach(addr, req, max).await?
+}
+
+/// The same, for whoever has to know whether the server got the request: an error within is one after that.
+pub async fn reach(addr: SocketAddr, req: &Request, max: usize) -> io::Result<io::Result<Response>> {
+    let sock = connect(addr).await?;
+    Ok(ask(sock, req, max).await.map(|(res, ..)| res))
 }
 
 async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
@@ -445,27 +554,35 @@ mod tests {
         addr
     }
 
-    /// A server that counts how often a write had company, and notes when each request reached it.
+    /// A server that counts how often a write met another, notes when each request reached it, and tells everybody how
+    /// many writes there were before.
     async fn counting_server(crowded: Arc<AtomicI64>, arrived: Arc<Mutex<Vec<Instant>>>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let inside = Arc::new(AtomicI64::new(0));
+        let (inside, written) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicU64::new(0)));
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
                 let (inside, crowded, arrived) = (inside.clone(), crowded.clone(), arrived.clone());
+                let written = written.clone();
                 tokio::spawn(async move {
                     let (rd, mut wr) = s.into_split();
                     let mut rd = Reader::new(rd);
                     let head = rd.request_head().await.unwrap().unwrap();
                     let req = rd.request_body(head, 1 << 20).await.unwrap();
                     arrived.lock().unwrap().push(Instant::now());
-                    let others = inside.fetch_add(1, SeqCst);
-                    tokio::time::sleep(Duration::from_millis(3)).await;
-                    if writes(&req.method) && (others > 0 || inside.load(SeqCst) > 1) {
+                    let write = writes(&req.method) || req.target.starts_with("/also");
+                    if write && inside.fetch_add(1, SeqCst) > 0 {
                         crowded.fetch_add(1, SeqCst);
                     }
-                    inside.fetch_sub(1, SeqCst);
-                    let _ = wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    tokio::time::sleep(Duration::from_millis(1 + req.target.len() as u64 % 3)).await;
+                    let before = written.fetch_add(u64::from(write), SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    if write {
+                        inside.fetch_sub(1, SeqCst);
+                    }
+                    let _ = wr
+                        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{before:4}").as_bytes())
+                        .await;
                 });
             }
         });
@@ -473,11 +590,16 @@ mod tests {
     }
 
     async fn gate(name: &str, server: SocketAddr) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
+        gate_that(name, server, false).await
+    }
+
+    async fn gate_that(name: &str, server: SocketAddr, beside: bool) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("uchron-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
         let (journal, tail) = Journal::open(&dir, name, &up.is(), &server.to_string()).unwrap();
-        let gate = Arc::new(Gate::new(up, journal, tail.next, 1 << 20));
+        let gate = Gate::new(up, journal, tail.next, 1 << 20).writing(vec![Rule::Path("/also".into())]).beside(beside);
+        let gate = Arc::new(gate);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(gate.clone().serve(listener));
@@ -489,7 +611,8 @@ mod tests {
         let req = if write {
             format!("POST /{n} HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
         } else {
-            format!("GET /{n} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            let also = if n % 5 == 1 { "also/" } else { "" };
+            format!("GET /{also}{n} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
         };
         s.write_all(req.as_bytes()).await.unwrap();
         let mut answer = String::new();
@@ -498,10 +621,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_write_never_has_company_and_every_request_is_numbered_once() {
+    async fn writes_come_one_after_the_other_and_a_read_tells_which_of_them_it_ran_beside() {
+        for beside in [false, true] {
+            one_after_the_other(beside).await;
+        }
+    }
+
+    async fn one_after_the_other(beside: bool) {
         let crowded = Arc::new(AtomicI64::new(0));
         let server = counting_server(crowded.clone(), Arc::new(Mutex::new(Vec::new()))).await;
-        let (gate, addr, dir) = gate("order", server).await;
+        let (gate, addr, dir) = gate_that(if beside { "beside" } else { "order" }, server, beside).await;
         let visits: Vec<_> = (0..60).map(|n| tokio::spawn(visit(addr, n % 3 == 0, n))).collect();
         for v in visits {
             assert!(v.await.unwrap().starts_with("HTTP/1.1 200 OK"));
@@ -516,6 +645,24 @@ mod tests {
             numbers.sort();
             assert_eq!(numbers, (0..60).collect::<Vec<u64>>());
         }
+        let tail = crate::record::Tail::open(gate.journal_path()).map(|mut t| t.poll().map(|()| t)).unwrap().unwrap();
+        let all: Vec<_> = (0..60).map(|no| tail.record(no).unwrap().unwrap()).collect();
+        let written = |until: u64| all[..until as usize].iter().filter(|r| r.writes).count();
+        for r in &all {
+            let saw: usize = String::from_utf8_lossy(&r.response.body).trim().parse().unwrap();
+            let (from, until) = r.beside.unwrap_or((r.no, r.no));
+            assert!((written(from)..=written(until)).contains(&saw), "{} saw {saw}, beside {:?}", r.no, r.beside);
+            if !r.writes && r.beside.is_some_and(|(since, _)| since < r.no) {
+                let before = all[from as usize..r.no as usize].iter().filter(|w| w.writes);
+                for w in before {
+                    assert!(tail.beside(w.no).unwrap().iter().any(|b| b.no == r.no), "{} ran beside {}", w.no, r.no);
+                }
+            }
+        }
+        let company = all.iter().filter(|r| r.beside.is_some()).count();
+        assert!(if beside { company > 5 } else { company == 0 }, "{company} reads ran beside a write");
+        let named = lines.iter().filter(|l| l["k"] == "q" && l["m"] == "GET" && l["w"] == true);
+        assert_eq!(named.count(), 8, "a page that writes is written down as such");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -524,7 +671,7 @@ mod tests {
         let (gate, addr, _) = gate("quiet", server).await;
         let long = gate.order.read().await; // a request that takes its time
         assert!(gate.hold_if_quiet(Duration::from_millis(50), || async {}).await.is_none());
-        let others = tokio::time::timeout(Duration::from_secs(2), visit(addr, false, 1)).await;
+        let others = tokio::time::timeout(Duration::from_secs(2), visit(addr, false, 2)).await;
         assert!(others.unwrap().starts_with("HTTP/1.1 200"), "nobody waits behind it any more");
         drop(long);
         assert!(gate.hold_if_quiet(Duration::from_secs(2), || async {}).await.is_some());

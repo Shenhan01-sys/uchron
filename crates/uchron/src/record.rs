@@ -8,7 +8,7 @@ use crate::{
     compare::Window,
     gate,
     http1::{Headers, Request, Response},
-    names::Tokens,
+    names::{self, Tokens},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use std::{
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 /// What is known of how the server answered a request.
@@ -41,6 +41,18 @@ pub struct Record {
     pub request: Request,
     pub response: Response,
     pub fate: Fate,
+    /// Whether it may have changed something, as the gate judged it.
+    pub writes: bool,
+    /// For a read that ran beside writes: it saw every write before the first number, and none from the second on. What
+    /// it saw of those between, nobody knows.
+    pub beside: Option<(u64, u64)>,
+}
+
+impl Record {
+    /// How many times the second turned while the machine was at it.
+    pub fn turned(&self) -> f64 {
+        (self.t1.floor() - self.t0.floor()).max(0.0)
+    }
 }
 
 /// A point taken while the gate was closed: it holds every request numbered below `next`, and none from `next` on.
@@ -110,6 +122,7 @@ struct Half {
     never: bool,
     silent: bool,
     writes: bool,
+    beside: Option<(u64, u64)>,
 }
 
 /// What is known of a whole request without reading it.
@@ -121,6 +134,8 @@ struct Entry {
     t1: f64,
     fate: Fate,
     writes: bool,
+    /// As the gate wrote it down: for a read as in [`Record`], for a write the numbers given while it was inside.
+    beside: Option<(u64, u64)>,
 }
 
 pub struct Tail {
@@ -135,6 +150,10 @@ pub struct Tail {
     early: BTreeMap<u64, Entry>,
     /// How many requests have both halves written, counted from 0 without a gap.
     pub complete: u64,
+    /// The same, as far as everything that ran beside them is whole, too.
+    settled: u64,
+    /// The last number up to there which nobody's read goes across: see [`Tail::cut`].
+    pub clean: u64,
     /// The number after the highest one seen.
     pub next: u64,
     /// The machine that answers since the newest `start` or `swap` line.
@@ -150,6 +169,49 @@ pub struct Tail {
     whole: u64,
     /// The latest time any machine told, for a request whose own time is not known.
     latest: f64,
+    pub written: Written,
+}
+
+/// How many codes from before the beginning of the journal are still known to be a visitor's own: a few dozen megabytes.
+const RECALLED: usize = 1_000_000;
+
+/// The codes that visitors wrote, as hashes, and in which request first. A clone sees the same.
+#[derive(Default, Clone)]
+pub struct Written(Arc<RwLock<HashMap<u64, u64>>>);
+
+impl Written {
+    fn add(&self, no: u64, part: &[u8]) {
+        let mut codes = names::codes(part).peekable();
+        if codes.peek().is_some() {
+            let mut all = self.0.write().unwrap_or_else(|e| e.into_inner());
+            codes.for_each(|code| _ = all.entry(names::hash(&code)).or_insert(no));
+        }
+    }
+
+    /// Whether somebody wrote this code before that request.
+    pub fn before(&self, no: u64, code: &[u8]) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&names::hash(code)).is_some_and(|first| *first < no)
+    }
+
+    /// Of what was written before that request, keeps no more than the newest codes. Gives them, the oldest first, for
+    /// whoever reads a journal whose beginning is gone.
+    fn recall(&self, no: u64, most: usize) -> Vec<u64> {
+        let mut all = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut old: Vec<(u64, u64)> =
+            all.iter().map(|(code, first)| (*first, *code)).filter(|(first, _)| *first < no).collect();
+        old.sort_unstable();
+        for (_, code) in old.drain(..old.len().saturating_sub(most)) {
+            all.remove(&code);
+        }
+        old.into_iter().map(|(_, code)| code).collect()
+    }
+
+    /// The same read again, by a journal that begins with that request.
+    fn recalled(v: &Value, begins: u64) -> Self {
+        let codes = v.as_array().into_iter().flatten().filter_map(Value::as_u64).zip(0..);
+        let all = codes.map(|(code, i): (u64, u64)| (code, i.min(begins.saturating_sub(1))));
+        Written(Arc::new(RwLock::new(all.collect())))
+    }
 }
 
 fn bad(why: impl Into<String>) -> io::Error {
@@ -180,7 +242,7 @@ fn whole(q: Half, a: Half, latest: f64) -> Entry {
     let t0 = q.time.unwrap_or(latest);
     // A clock that jumps while a request is inside tells nothing of how long it took.
     let t1 = a.time.filter(|t1| (0.0..LONGEST).contains(&(t1 - t0))).unwrap_or(t0);
-    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes }
+    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes, beside: a.beside }
 }
 
 impl Tail {
@@ -194,6 +256,8 @@ impl Tail {
             entries: Vec::new(),
             early: BTreeMap::new(),
             complete: 0,
+            settled: 0,
+            clean: 0,
             next: 0,
             machine: None,
             points: Vec::new(),
@@ -203,16 +267,19 @@ impl Tail {
             begun: 0,
             whole: 0,
             latest: 0.0,
+            written: Written::default(),
         };
         match std::fs::read(beginning(path)) {
             Ok(base) => {
                 let base: Value = serde_json::from_slice(&base).map_err(|e| bad(format!("where it begins: {e}")))?;
                 let number = |k: &str| base[k].as_u64().ok_or_else(|| bad(format!("where it begins: no {k}")));
                 (tail.whole, tail.first) = (number("line")?, number("next")?);
-                (tail.complete, tail.next) = (tail.first, tail.first);
+                (tail.complete, tail.settled, tail.next) = (tail.first, tail.first, tail.first);
+                tail.clean = tail.first;
                 (tail.swapped, tail.latest) = (base["swapped"].as_u64(), base["at"].as_f64().unwrap_or(0.0));
                 tail.machine = base["is"].as_str().map(String::from);
                 tail.tokens.insert(tail.machine.clone().unwrap_or_default(), Arc::new(pairs(&base["tokens"])?));
+                tail.written = Written::recalled(&base["written"], tail.first);
                 tail.begun = tail.whole;
                 tail.reader.seek(SeekFrom::Start(tail.whole))?;
             }
@@ -234,7 +301,9 @@ impl Tail {
         }
         let (to, new) = (beginning(path), beginning(path).with_extension("new"));
         let mut file = File::options().create(true).write(true).truncate(true).mode(0o600).open(&new)?;
-        file.write_all(base(p).to_string().as_bytes())?;
+        let mut base = base(p);
+        base["written"] = json!(self.written.recall(p.next, RECALLED));
+        file.write_all(base.to_string().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&new, &to)?;
         self.begun = p.line;
@@ -258,6 +327,12 @@ impl Tail {
 
     /// Reads whatever the gate wrote since the last call. A line still being written waits for the next call.
     pub fn poll(&mut self) -> io::Result<()> {
+        let read = self.read_on();
+        self.clean = self.cut(self.clean, self.settled);
+        read
+    }
+
+    fn read_on(&mut self) -> io::Result<()> {
         loop {
             // Bytes, not text: the gate may be halfway through writing a line, even halfway through a character.
             if self.reader.read_until(b'\n', &mut self.partial)? == 0 || self.partial.last() != Some(&b'\n') {
@@ -276,11 +351,14 @@ impl Tail {
                         time: v[if k == "q" { "t0" } else { "t1" }].as_f64(),
                         never: v["never"] == true,
                         silent: !v["e"].is_null() || matches!(v["s"].as_u64(), None | Some(502..=504)),
-                        writes: v["m"].as_str().is_some_and(gate::writes),
+                        writes: v["w"] == true || v["m"].as_str().is_some_and(gate::writes),
+                        beside: v["beside"][0].as_u64().zip(v["beside"][1].as_u64()),
                     };
                     let halves = self.halves.entry(no).or_default();
                     if k == "q" {
-                        halves.0 = Some(half)
+                        halves.0 = Some(half);
+                        self.written.add(no, v["u"].as_str().unwrap_or_default().as_bytes());
+                        self.written.add(no, &body(&v["b"])?);
                     } else {
                         halves.1 = Some(half)
                     }
@@ -322,6 +400,10 @@ impl Tail {
                 self.entries.push(e);
                 self.complete += 1;
             }
+            let ready = |e: &Entry| e.beside.is_none_or(|(_, next)| next <= self.complete);
+            while self.settled < self.complete && self.entry(self.settled).is_some_and(ready) {
+                self.settled += 1;
+            }
         }
     }
 
@@ -348,13 +430,91 @@ impl Tail {
             body: body(&q["b"])?,
             framed: q["f"].as_bool().unwrap_or(false),
         };
+        let beside = e.beside.filter(|_| !e.writes && e.fate == Fate::Answered);
         let response = Response {
             status: a["s"].as_u64().unwrap_or(0) as u16,
             reason: a["r"].as_str().unwrap_or_default().to_string(),
             headers: headers(&a["h"]),
             body: body(&a["b"])?,
         };
-        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, request, response }))
+        Ok(Some(Record { no, t0: e.t0, t1: e.t1, fate: e.fate, writes: e.writes, beside, request, response }))
+    }
+
+    /// Where a replay may stop: the last number up to `until`, or else the first one after it, which no read goes across.
+    /// A read that ran beside writes may stand before each of them or behind it, so whoever is to say where has to live
+    /// through all of these in one go. `from` is such a number, and what this gives when there is no other yet.
+    pub fn cut(&self, from: u64, until: u64) -> u64 {
+        // What is looked at so far, what has to be, how far those reads go that began before the cut, and the others.
+        let (mut best, mut looked, mut reach, mut held) = (from, from, from, from);
+        let mut later: BTreeMap<u64, u64> = BTreeMap::new();
+        for cut in from + 1..=self.settled {
+            if cut > until && best > from {
+                break;
+            }
+            // Who was let in beside a write before the cut has a number behind it.
+            let last = self.entry(cut - 1).filter(|e| e.writes);
+            let let_in = last.map(|e| match e.beside {
+                Some((_, next)) => next,
+                None => self.next_write(cut, self.complete).unwrap_or(self.complete),
+            });
+            reach = reach.max(cut).max(let_in.unwrap_or(0)).min(self.complete);
+            for (first, next) in (looked..reach).filter_map(|no| self.goes_across(no)) {
+                let to = later.entry(first).or_default();
+                *to = next.max(*to);
+            }
+            looked = looked.max(reach);
+            while let Some(began) = later.first_entry().filter(|began| *began.key() < cut) {
+                held = held.max(began.remove());
+            }
+            if held <= cut {
+                best = cut;
+            }
+        }
+        best
+    }
+
+    /// Between which numbers the replay of a read must not stop: behind the first, and before the second.
+    fn goes_across(&self, no: u64) -> Option<(u64, u64)> {
+        let e = self.entry(no).filter(|e| !e.writes && e.fate == Fate::Answered)?;
+        let (since, next) = e.beside?;
+        Some((self.next_write(since, next).map_or(no, |write| write.min(no)), next))
+    }
+
+    pub fn is_write(&self, no: u64) -> bool {
+        self.whether(no, |writes, _| writes)
+    }
+
+    /// Whether something is so of a request that is whole: that it may have changed something, and its fate.
+    pub fn whether(&self, no: u64, so: impl Fn(bool, Fate) -> bool) -> bool {
+        self.entry(no).is_some_and(|e| so(e.writes, e.fate))
+    }
+
+    /// The first write from `no` on and before `until`.
+    pub fn next_write(&self, no: u64, until: u64) -> Option<u64> {
+        (no.max(self.first)..until.min(self.complete)).find(|no| self.is_write(*no))
+    }
+
+    /// The reads numbered after the write `no` that were let in before it was answered, and may have seen the data as it
+    /// was before.
+    pub fn beside(&self, no: u64) -> io::Result<Vec<Record>> {
+        self.numbers_beside(no).filter_map(|n| self.record(n).transpose()).collect()
+    }
+
+    /// Whether a request was answered after another one was.
+    pub fn answered_after(&self, no: u64, other: u64) -> bool {
+        let at = |no| Some(self.entry(no)?.answer?.at);
+        at(no) > at(other)
+    }
+
+    pub fn numbers_beside(&self, no: u64) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        // A gate that was killed did not write down how far that goes: no further than the next write.
+        let told = self.entry(no).and_then(|e| e.beside).map(|(_, next)| next);
+        let until = told.unwrap_or_else(|| {
+            (no + 1..self.complete).find(|n| self.entry(*n).is_some_and(|e| e.writes)).unwrap_or(self.complete)
+        });
+        let early =
+            move |e: &Entry| !e.writes && e.fate == Fate::Answered && e.beside.is_some_and(|(since, _)| since <= no);
+        (no + 1..until).filter(move |n| self.entry(*n).is_some_and(early))
     }
 
     /// Every whole request from `no` on that came at or after `at`, one after the other.
@@ -404,12 +564,64 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn the_newest_codes_from_a_part_of_the_journal_that_is_gone_are_still_known() {
+        let written = Written::default();
+        let code = |n: u64| format!("account{n:013}").into_bytes();
+        (0..5).for_each(|no| written.add(no, &code(no)));
+        let kept = json!(written.recall(4, 3));
+        let again = Written::recalled(&kept, 4);
+        for (all, last) in [(&written, true), (&again, false)] {
+            let known: Vec<bool> = (0..5).map(|no| all.before(5, &code(no))).collect();
+            assert_eq!(known, [false, true, true, true, last], "three from before, and what came since");
+        }
+        assert!(!written.before(4, &code(4)), "that was written later");
+        assert_eq!(
+            json!(again.recall(4, 2)),
+            json!([names::hash(&code(2)), names::hash(&code(3))]),
+            "the oldest goes first"
+        );
+    }
+
+    #[test]
     fn a_clock_that_jumps_while_a_request_is_inside_explains_no_time() {
         for (t1, told) in [(6.5, 6.5), (4.0, 5.0), (5e9, 5.0)] {
-            let half = |time| Half { time: Some(time), place: None, never: false, silent: false, writes: false };
+            let half =
+                |time| Half { time: Some(time), place: None, never: false, silent: false, writes: false, beside: None };
             let e = whole(half(5.0), half(t1), 0.0);
             assert_eq!((e.t0, e.t1), (5.0, told), "answered at {t1}");
         }
+    }
+
+    #[test]
+    fn a_replay_stops_only_where_no_read_goes_across() {
+        let path = std::env::temp_dir().join(format!("uchron-cut-test-{}.jsonl", std::process::id()));
+        // Writes at 1, 3 and 6. Somebody looks from before the first until the second is begun, somebody else beside the
+        // second only, and the last one before the third comes and is told of it.
+        let (writes, beside) = ([1, 3, 6], [(2, (1, 4)), (4, (2, 4)), (5, (4, 7))]);
+        let q =
+            |no: u64| json!({"k": "q", "no": no, "t0": 5.0, "m": if writes.contains(&no) { "POST" } else { "GET" }});
+        let a = |no: u64| {
+            let ran = match no {
+                1 => json!([2, 3]),
+                3 => json!([4, 5]),
+                _ => json!(beside.iter().find(|(r, _)| *r == no).map(|(_, b)| b)),
+            };
+            json!({"k": "a", "no": no, "t1": 5.0, "s": 200, "beside": ran})
+        };
+        let mut file = File::create(&path).unwrap();
+        let mut say = |lines: Vec<Value>| lines.iter().for_each(|l| writeln!(file, "{l}").unwrap());
+        say((0..8).map(q).collect());
+        let mut tail = Tail::open(&path).unwrap();
+        for (answered, clean) in [(vec![0, 1], 1), (vec![2, 3], 1), (vec![4], 5), (vec![6, 7], 5), (vec![5], 8)] {
+            say(answered.iter().copied().map(a).collect());
+            tail.poll().unwrap();
+            assert_eq!(tail.clean, clean, "with {answered:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8].map(|until| tail.cut(0, until)), [1, 1, 1, 4, 5, 5, 7, 8]);
+        assert_eq!([2, 3, 4].map(|until| tail.cut(1, until)), [4, 4, 4], "the first one after it, when there is none");
+        assert_eq!(tail.cut(5, 6), 7);
+        assert_eq!(tail.cut(8, 9), 8, "nothing came since");
     }
 
     #[test]

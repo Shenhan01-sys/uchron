@@ -3,8 +3,9 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 cd "$(dirname "$0")"
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends git ca-certificates python3 iproute2 procps >/dev/null
+# A name that cannot be looked up for a moment is no error to apt, and then it finds no package at all.
+for _ in 1 2 3 4 5; do apt-get update -qq -o APT::Update::Error-Mode=any && break; sleep 5; done
+apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends git ca-certificates python3 iproute2 procps >/dev/null
 useradd --system --create-home --home-dir /var/lib/gitea git
 mkdir -p /etc/gitea
 cat >/etc/gitea/app.ini <<END

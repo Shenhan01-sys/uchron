@@ -100,7 +100,8 @@ fn without_short_codes(text: &str) -> String {
     out + rest
 }
 
-fn unescaped(text: &str) -> String {
+/// What a form or a link means where it writes signs as `%2B`.
+pub fn unescaped(text: &str) -> String {
     let (mut out, bytes, mut i) = (Vec::with_capacity(text.len()), text.as_bytes(), 0);
     while i < bytes.len() {
         let hex = bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
@@ -301,7 +302,7 @@ mod tests {
             headers: vec![("Set-Cookie".into(), b"sid=k3k3k3k3; Path=/".to_vec())],
             body: answer.into(),
         };
-        Record { no: 0, t0: 0.0, t1: 0.0, request, response, fate: Fate::Answered }
+        Record { no: 0, t0: 0.0, t1: 0.0, request, response, fate: Fate::Answered, writes: false, beside: None }
     }
 
     #[test]

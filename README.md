@@ -51,6 +51,11 @@ $ target/release/uchron watch shop --listen 0.0.0.0:8080  # shop is the machine'
 Let nothing else reach the machine. What comes in past the gate is not in the journal, and will be missing after a swap;
 and whoever reaches port 9 can set the machine's clock.
 
+Two things `watch` cannot see for itself. Some applications write when a page is merely opened: OpenCart saves an order
+that way. `--writes path:/index.php?route=checkout` names such pages, and they are treated as the writes they are. And
+an application with a database server, MariaDB for one, need not hold up its readers while somebody saves: `--beside` lets
+pages be read next to a write. Leave it off for SQLite, where readers make writers fail.
+
 ## Three histories
 
 | Twin | Patched | Gets the attack | What it is for |
@@ -73,6 +78,8 @@ One rule decides: **what an unpatched twin does as well is the application's way
 the patch's doing.**
 
 - A random code may differ in the patched twin only where the witness got another one there, too.
+- What a visitor wrote before any server told it is no random code, however much it looks like one: an account to pay to,
+  the number of a parcel.
 - A number may change from one answer to the next only if it also does so without the patch.
 - An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
   patched did the same.
@@ -137,6 +144,8 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
 - **Points of a machine at work.** Requests that write pass the gate one at a time, so there are instants in which none
   is half done. There the gate closes and virtax takes the point. The gate opens when the point is ready, not when the
   capture answers: a request in between could slip into the point, and be replayed into it a second time.
+  Should somebody's request take long, a report of half a minute, it opens again and tries later, so that the others do
+  not wait for it as well.
 - **Forks that do not boot.** A twin is born with the sessions, caches and worker processes the machine had that day.
   A patch needs two or three of them, and another when an answer calls for a second opinion; `mend` needs three, and one
   more for each patch it tries.
@@ -186,7 +195,8 @@ lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
 out: whoever broke into it may still be there. `undo` passes on to it every request since the swap, once each, and stops
-with everything as it was when it does not take a write.
+with everything as it was when it does not take a write. When it does not even say whether it took one, somebody has to
+look, for it is never given the same write twice.
 
 ## Status
 
@@ -215,34 +225,66 @@ notifications by who was faster, and three for what the release changes in its p
 
 The [x86-64 workflow](.github/workflows/x86-64.yml) does all of that from nothing on clean servers, every round on a new
 one. On 27 December, with the code as it is now, we ran each of the fifteen kinds three times, every time with other
-visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other a point
-held visitors for 1.6 seconds, where the limit we had set is one: it waited for three pages that the machine, just swapped
-in, took almost three seconds for. One round was started again because the server could not install PHP, before uchron
-had run. The applications had promised to keep 4,018 tasks, issues and commits; none was lost and none doubled. In each
-of the 90 tries to patch, the unpatched twin showed that the replay could be trusted. The rounds failed often on the way
-there, and what each failure taught is in the commits.
+visitors, in new Ubuntu servers on machines of [boxd](https://boxd.sh)'s: **44 of 45 rounds passed.** In the other uchron
+refused a good patch, and the reason was our own test. It opened the shop's database as root while people were writing,
+the machine that answers then refused one visitor's task, its twin did not, and uchron swaps nothing it cannot explain.
+The test now reads with the rights of the database's owner. In the 44 the applications had promised to keep 3,669 tasks,
+issues and commits; none was lost and none doubled. In each of their 91 tries to patch, the unpatched twin showed that the
+replay could be trusted. The rounds failed often on the way there, and what each failure taught is in the commits.
 
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 144 | 0.10 s | 0.20 s | 1.65 s |
-| the same, eighty in a row and three times over | 248 | 0.10 s | 0.38 s | 1.51 s |
-| a point of Gitea being taken | 12 | 0.21 s | 0.62 s | 1.81 s |
-| the patched shop taking over | 45 | 0.01 s | 0.04 s | 2.80 s |
-| the patched Gitea taking over | 6 | 0.37 s | 2.39 s | 2.82 s |
+| a point of the shop being taken | 137 | 0.10 s | 0.20 s | 0.53 s |
+| the same, eighty in a row and three times over | 248 | 0.11 s | 0.22 s | 0.69 s |
+| a point of Gitea being taken | 12 | 0.22 s | 0.52 s | 2.45 s |
+| the patched shop taking over | 46 | 0.01 s | 0.04 s | 0.99 s |
+| the patched Gitea taking over | 6 | 0.01 s | 0.54 s | 7.69 s |
 
-These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
-be judged within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, the twins
-replayed 45 seconds of visits in 11 to 13 seconds.
+These are times of virtual machines in a virtual machine in a virtual machine. Behind the 7.69 seconds was a Gitea that,
+just updated, took three to six seconds for some of its pages. When the last requests before a swap cannot be judged
+within 20 seconds, nothing is swapped and the machine goes on. At 15 to 16 requests a second, two twins lived through 45
+seconds of visits in 19 to 26 seconds.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
 20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
+
+## A store on a busy day
+
+The third application is an online store, OpenCart 4.1.0.4 with MariaDB, unchanged, with 1,200 things in its catalogue and
+300 shoppers at once, played by a program: they look around, search, fill carts, and pay. One in eight visits ends with an
+order. In the middle of that somebody finds a page that sets prices, and 300 things cost 1.00. (That hole is ours, for we
+publish no way into the real store.) People go on buying. Then, while they do:
+
+- a patch that closes the hole, but after which nobody can pay any more, is refused;
+- the right patch goes in from before the prices were changed. Afterwards every price is what it was, and every order that
+  anybody was promised is there, once, with the things they bought, at the price it would have had.
+
+| Requests, and a second | Orders promised | Replayed into each twin | Taken for the patch, all in all | Visitors waited for the swap | Slowest answer of the day |
+|---|---|---|---|---|---|
+| 56,718, 116 | 51 | 44,156 | 4 min 18 s | 0.55 s | 3.0 s |
+| 77,422, 117 | 67 | 64,638 | 5 min 45 s | 0.44 s | 4.0 s |
+| 53,535, 115 | 55 | 40,746 | 3 min 55 s | 0.37 s | 2.8 s |
+
+These are three such days in a row, on 27 December, in a machine of [boxd](https://boxd.sh)'s with 16 processors. Of 173
+orders none was lost and none doubled, and no request failed. Going back to a backup from the same moment would have lost
+40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. On the second day the
+witness told other prices than the store on nine pages: it had put a list away for the next visitor a moment earlier. Asked
+again, the two agreed, and nobody had to wait for that. Several such days had failed before, and what each failure taught
+is in the commits.
+
+What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
+the history that goes on nobody ever changed it. The journal knows who they are.
 
 ## What it costs
 
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
 waits 1 to 2.4 ms longer. A server that is busy to its limit gets through 7 to 24 percent fewer requests a second. In
 return the application fails less: Kanboard keeps its data in SQLite, and in our three tests with many visitors at once
-36 requests failed without the gate, most of them because the database was locked. Behind the gate none did.
+36 requests failed without the gate, 22 of them saying that the database was locked. Behind the gate none did.
+
+In a shop with hundreds of visitors at once that rule costs too much: OpenCart got through 37 percent of what it can do.
+With `--beside`, where writes still go one after the other but pages are read next to them, it was 92 percent: 311
+requests a second instead of 336.
 
 The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until no
 point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
@@ -255,6 +297,10 @@ long as the machine's disk lives, even after the point is let go of, for virtax 
 that hold data yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every
 hour. Hours in which nobody came cost nothing.
 
+After a point the machine's memory is mapped anew as it is read, and copied as it is written to. In the store with its 300
+shoppers, pages took up to 5 seconds for some seconds after one. Most of that is there without uchron as well, and our
+machines are three deep: one layer less, and touching a page of memory cost a sixth or less of the time.
+
 ## What it cannot do
 
 - **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
@@ -266,6 +312,10 @@ hour. Hours in which nobody came cost nothing.
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
+  honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
+  who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody
+  was told the number, it does not notice.
 - **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
   and is gone after a swap.
 - **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
@@ -280,10 +330,12 @@ hour. Hours in which nobody came cost nothing.
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
-  visitors keep coming. When they have not caught up after 15 minutes, nothing is swapped.
+  visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
+  busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today. Of a stream of events only the
   beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds
-  back every write for as long.
+  back every write for as long. With `--beside` it holds back points and swaps, and where there is always one inside while
+  hundreds of others go past it, no swap comes about.
 
 The journal holds passwords and customers' data. Only its owner may read it, and it lets go of what no point needs any
 more: with the usual points, of everything older than two weeks.

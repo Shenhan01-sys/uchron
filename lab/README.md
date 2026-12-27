@@ -42,6 +42,17 @@ $ python3 lab/forge.py same   # nothing is patched, so nothing may differ: five 
 $ python3 lab/forge.py update # the release goes in under them
 ```
 
+And a real online store on a busy day. This one wants 16 processors and 28 GB of memory, for three twins have to be
+faster than three hundred people:
+
+```console
+$ lab/fetch.sh store                                # OpenCart 4.1.0.4
+$ POOL_SIZE=40GiB lab/install-virtax.sh
+$ python3 lab/store.py build                        # with MariaDB and a catalogue of 1,200 things
+$ python3 lab/store.py rush 1                       # somebody sets 300 prices to 1.00, and people go on buying
+$ python3 lab/store.py load 300 40                  # what the store gets through, straight and through the gate
+```
+
 Each prints what it checked, exits with 1 when a check failed, and adds its result to `results.jsonl`. One line only
 informs: whether replaying reads side by side is worth it (S4 of `speed.py`), which depends on the server's processors.
 
@@ -60,4 +71,7 @@ What the checks rest on:
   page tells it, and must get nowhere; and no password, key or cookie of the lab may stand in anything it was told.
 
 The shop has one processor and 640 MB. Two things are added to it: uchron's clock helper, and `machine/rename.php`, a
-hole of our own. It renames any task for anybody who asks, which is all the intruder does. The forge is as it was released.
+hole of our own. It renames any task for anybody who asks, which is all the intruder does. The forge is as it was
+released. The store has a hole of our own as well, `machine/price.php`, which sets prices for anybody who asks. In its
+settings we changed two things that made it slow without uchron: it tidies its sessions once in 1,000 requests instead
+of once in five, and MariaDB remembers the answers for the menu.
