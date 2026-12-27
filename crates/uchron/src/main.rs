@@ -269,6 +269,12 @@ fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The same for what hardly ever needs it.
+fn named(s: &str) -> String {
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if plain { s.to_string() } else { quoted(s) }
+}
+
 /// Asks the running watch and passes on what it says on the way. The watch does the work, so that a lost connection never
 /// leaves it half done; whoever stops waiting is told so.
 async fn asked(dir: &Path, command: &str) -> Res<Value> {
@@ -681,7 +687,7 @@ async fn blame(raw: &[String]) -> Res<()> {
     let data = a.flag("data").map(|data| format!(" --data {}", quoted(data))).unwrap_or_default();
     if !numbers.is_empty() {
         let (from, attack) = (r["point"].as_str().unwrap_or("?"), numbers.join(","));
-        r["patch"] = json!(format!("uchron patch {machine}{data} --from {from} --attack {attack} -- COMMAND"));
+        r["patch"] = json!(format!("uchron patch {}{data} --from {from} --attack {attack} -- COMMAND", named(machine)));
     }
     if a.flag("json").is_some() {
         println!("{r}");
@@ -777,7 +783,7 @@ async fn mend(raw: &[String]) -> Res<()> {
         std::process::exit(REFUSED);
     };
     let name = Path::new(script).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let mut put_in = format!("uchron patch {machine} --from {}", r["point"].as_str().unwrap_or("?"));
+    let mut put_in = format!("uchron patch {} --from {}", named(machine), r["point"].as_str().unwrap_or("?"));
     for flag in ["data", "attack", "accept", "in", "at-once"] {
         if let Some(v) = a.flag(flag) {
             put_in.push_str(&format!(" --{flag} {}", quoted(v)));
@@ -805,15 +811,19 @@ async fn gathered(ask: &updates::Ask<'_>) -> Res<Value> {
     }
 }
 
-/// Fetches what the machine lacks now. The files stay for the command that puts them in, until the next audit fetches anew.
-async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path) -> Res<PathBuf> {
-    let (next, folder) = (audits.join(format!("next-{}", std::process::id())), audits.join("updates"));
-    let ask = updates::Ask { socket: &data.join("control.sock"), inside, into: &next };
-    gathered(&ask).await?;
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder)?;
+/// How long the files of an audit are kept, for the command that puts them in.
+const KEPT: Duration = Duration::from_secs(14 * 86_400);
+
+/// Fetches what the machine lacks now, for this audit alone: what an earlier one ended with goes on meaning its own files.
+async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &Path) -> Res<PathBuf> {
+    let folder = dir.join("updates");
+    gathered(&updates::Ask { socket: &data.join("control.sock"), inside, into: &folder }).await?;
+    for old in std::fs::read_dir(audits)?.flatten().map(|audit| audit.path().join("updates")) {
+        let age = std::fs::metadata(&old).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > KEPT) {
+            std::fs::remove_dir_all(old)?;
+        }
     }
-    std::fs::rename(&next, &folder)?;
     Ok(folder)
 }
 
@@ -825,21 +835,20 @@ async fn audit(raw: &[String]) -> Res<()> {
     let data = a.data(machine);
     let mut ask = asking(&a)?;
     let audits = data.join("audits");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&audits)?;
+    let dir = audits.join(format!("{:.0}", gate::now()));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let updates = match a.flag("updates") {
-        Some(folder) => audit::updates(Path::new(folder))?,
-        None => audit::updates(&newest_updates(&data, a.flag("in"), &audits).await?)?,
+        Some(folder) => audit::updates(Path::new(folder), gate::now())?,
+        None => audit::updates(&newest_updates(&data, a.flag("in"), &audits, &dir).await?, gate::now())?,
     };
     let mut line = control::Line::open(&data.join("control.sock")).await?;
     if a.flag("from").is_none() {
         let points = line.ask("points", |_| ()).await?;
         ask["from"] = json!(audit::start(&points, gate::now())?);
     }
-    let dir = audits.join(format!("{:.0}", gate::now()));
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let script = std::fs::canonicalize(&dir)?.join(audit::SCRIPT_NAME);
     std::fs::write(&script, audit::SCRIPT)?;
-    let mut patch = format!("uchron patch {machine}");
+    let mut patch = format!("uchron patch {}", named(machine));
     for flag in ["data", "in", "at-once"] {
         if let Some(v) = a.flag(flag) {
             patch.push_str(&format!(" --{flag} {}", quoted(v)));
@@ -907,14 +916,14 @@ mod tests {
                 ..Default::default()
             },
             script: "/a/uchron-update.sh".into(),
-            patch: format!("uchron patch shop --data {}", quoted("/tmp/a b")),
+            patch: format!("uchron patch {} --data {}", named("a shop"), quoted("/tmp/a b")),
         };
         let r = json!({"run": 1, "fine": true, "point": "pnt_1", "patch": {"exit": 0, "said": ""}, "candidate": {"replayed": 9}});
         let line = audit::audit(&plan, async |_| Ok(r.clone())).await.unwrap()["put_in"].as_str().unwrap().to_string();
         let shell = format!("set -- {line}\nfor word; do printf '%s\\0' \"$word\"; done");
         let words = std::process::Command::new("sh").args(["-c", &shell]).output().unwrap().stdout;
         let words: Vec<String> = String::from_utf8(words).unwrap().split_terminator('\0').map(String::from).collect();
-        assert_eq!(words[..3], ["uchron", "patch", "shop"]);
+        assert_eq!(words[..3], ["uchron", "patch", "a shop"]);
         let a = Args::parse(&words[2..], &PATCHING, 1, true).map_err(|e| e.to_string()).unwrap();
         let again = format!("UCHRON_RESTART={} sh uchron-update.sh again", quoted(restart));
         assert_eq!((a.flag("baseline"), a.flag("data")), (Some(again.as_str()), Some("/tmp/a b")), "{line}");

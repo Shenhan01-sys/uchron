@@ -26,7 +26,7 @@ use tokio::{
 /// What asks the apt of the twin.
 const SCRIPT: (&str, &str) = ("missing.sh", include_str!("missing.sh"));
 /// An archive whose list of security updates is older than this no longer gets any, or somebody serves an old one.
-const STALE: i64 = 14 * 86400;
+pub const STALE: i64 = 14 * 86400;
 /// How far ahead of this computer's clock an archive's may be.
 const AHEAD: i64 = 86400;
 /// How large a list may be, and a signed list of lists.
@@ -163,14 +163,31 @@ fn stem(s: &Source) -> Option<&str> {
     stem.strip_suffix("-security").or_else(|| (host == "security.debian.org" && rest == "updates").then_some(stem))
 }
 
+/// The host in an address, when there is no doubt about it: in `http://a:80@b/` it is not the first.
 fn host(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
-    let authority = rest.split('/').next()?;
+    let authority = rest.split('/').next().filter(|a| !a.contains('@'))?;
     let host = match authority.strip_prefix('[') {
         Some(v6) => v6.split(']').next()?,
         None => authority.split(':').next()?,
     };
     (!host.is_empty()).then_some(host)
+}
+
+/// What tells curl where a host is, so that it does not ask again.
+fn pinned(host: &str, port: u16, there: &[IpAddr]) -> String {
+    let all = there.iter().map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() });
+    format!("{host}:{port}:{}", all.collect::<Vec<_>>().join(","))
+}
+
+fn port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let behind = authority.rsplit_once(']').map_or(authority, |(_, behind)| behind);
+    match behind.rsplit_once(':') {
+        Some((_, port)) => port.parse().ok(),
+        None => Some(if scheme == "https" { 443 } else { 80 }),
+    }
 }
 
 /// Why something was not fetched.
@@ -211,33 +228,54 @@ impl Web {
         }
     }
 
-    /// Whether nothing may be fetched from there. The address is the machine's word, and somebody who broke into that
-    /// could have this computer ask itself, or whoever hands it the keys to its cloud.
-    async fn is_here(&self, host: &str) -> bool {
-        let near = |ip: IpAddr| match ip.to_canonical() {
+    /// Whether somebody else than curl finds the names, and fetches.
+    fn by_proxy(&self) -> bool {
+        const NAMES: [&str; 5] = ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"];
+        self.proxy.is_some() || NAMES.iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// Where a host is, for curl to go there and nowhere else. The address is the machine's word, and somebody who broke
+    /// into that could have this computer ask itself, or whoever hands it the keys to its cloud. Such a name may also be
+    /// somewhere else when it was looked at than a moment later.
+    async fn whereabouts(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, Not> {
+        let near = |ip: &IpAddr| match ip.to_canonical() {
             IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
             IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified(),
         };
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return near(ip);
+        let all: Vec<IpAddr> = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => tokio::net::lookup_host((host, port))
+                .await
+                .map(|all| all.map(|at| at.ip()).collect())
+                .unwrap_or_default(),
+        };
+        if host == "localhost" || host.ends_with(".localhost") || all.iter().any(near) {
+            return Err(Not::Because(format!("{host} is this computer, or next to it")));
         }
-        // Where a proxy finds the name and this computer does not, curl has the last word.
-        host == "localhost"
-            || host.ends_with(".localhost")
-            || tokio::net::lookup_host((host, 80)).await.is_ok_and(|mut all| all.any(|at| near(at.ip())))
+        match all.is_empty() && !self.by_proxy() {
+            true => Err(Not::Because(format!("this computer does not know where {host} is"))),
+            false => Ok(all),
+        }
     }
 
     async fn fetch(&self, url: &str, to: &Path, most: u64) -> Result<(), Not> {
         let mut url = url.to_string();
         for _ in 0..3 {
-            let host = host(&url).ok_or(Not::Because("its address has no host".into()))?.to_string();
-            if self.is_here(&host).await {
-                return Err(Not::Because(format!("{host} is this computer, or next to it")));
-            }
+            let (host, port) = host(&url).zip(port(&url)).ok_or(Not::Because("its address has no host".into()))?;
+            let (host, there) = (host.to_string(), self.whereabouts(host, port).await?);
             let mut curl = Command::new("curl");
             curl.args(["-q", "--silent", "--show-error", "--globoff", "--proto", "=http,https", "--retry", "2"]);
             curl.args(["--connect-timeout", "20", "--max-time", &PATIENCE.as_secs().to_string()]);
-            curl.args(["--max-filesize", &most.to_string(), "--write-out", "%{http_code} %{redirect_url}"]);
+            curl.args([
+                "--max-filesize",
+                &most.to_string(),
+                "--write-out",
+                "%{http_code} %{remote_ip} %{redirect_url}",
+            ]);
+            curl.args(
+                there.first().map(|_| ["--resolve".to_string(), pinned(&host, port, &there)]).into_iter().flatten(),
+            );
+
             curl.arg("--output").arg(to).args(["--url", &url]).stdin(Stdio::null()).kill_on_drop(true);
             if let Some(proxy) = &self.proxy {
                 curl.args(["--noproxy", "", "--proxy", proxy]);
@@ -247,7 +285,11 @@ impl Web {
                 return Err(Not::Because(readable(String::from_utf8_lossy(&ran.stderr).trim())));
             }
             let told = String::from_utf8_lossy(&ran.stdout).into_owned();
-            let (code, on) = told.trim().split_once(' ').unwrap_or((told.trim(), ""));
+            let mut told = told.trim().splitn(3, ' ');
+            let [code, from, on] = [told.next(), told.next(), told.next()].map(Option::unwrap_or_default);
+            if !self.by_proxy() && !from.parse().is_ok_and(|ip: IpAddr| there.contains(&ip)) {
+                return Err(Not::Because(format!("{host} answered from {}, which it is not at", readable(from))));
+            }
             match code {
                 "200" => {
                     // An old curl looks at the size only when it is told beforehand.
@@ -573,11 +615,14 @@ struct Update {
     used: bool,
 }
 
+/// What is not among the updates: why, and whether the machine is or may be open for the want of it.
+type Skipped = BTreeMap<String, (String, bool)>;
+
 /// The updates by their source, those that were left out and why, and what is not on the machine yet but needed.
 #[derive(Debug, Default)]
 struct Sorted {
     updates: BTreeMap<String, Update>,
-    skipped: BTreeMap<String, String>,
+    skipped: Skipped,
     new: BTreeMap<String, (String, File)>,
 }
 
@@ -597,15 +642,16 @@ fn file_of(m: &Missing, g: &Goes) -> Res<(String, String, File)> {
     Ok((source, version, File { name, sha256: sum, size: field("Size")?.parse()?, place }))
 }
 
+/// Left out, and nothing on the machine is open for the want of it.
+const KERNEL: &str = "virtax brings the kernel";
 const HELD: &str = "somebody holds it back on the machine: apt-mark showhold";
 
 fn sorted(m: &Missing) -> Res<Sorted> {
     let mut s = Sorted::default();
-    let kernel = "virtax brings the kernel";
     for g in &m.now {
         let source = m.entry(g).map(source_of).ok_or_else(|| format!("the list has no entry for {}", g.name))?.0;
         if is_kernel(&source) {
-            s.skipped.insert(source, kernel.into());
+            s.skipped.insert(source, (KERNEL.into(), false));
             continue;
         }
         let (source, version, file) = file_of(m, g)?;
@@ -633,13 +679,13 @@ fn sorted(m: &Missing) -> Res<Sorted> {
     for g in m.all.iter().filter(|g| !goes.contains(g.name.as_str())) {
         let source = m.entry(g).map_or_else(|| g.name.clone(), |e| source_of(e).0);
         let why = match m.held.contains(&g.name) {
-            _ if is_kernel(&source) => kernel,
+            _ if is_kernel(&source) => KERNEL,
             true => HELD,
             false => "a pin of the machine keeps it back, or it goes with something that is held back",
         };
         // A hold says more than what follows from it.
         if m.held.contains(&g.name) || !s.skipped.contains_key(&source) {
-            s.skipped.insert(source, why.into());
+            s.skipped.insert(source, (why.into(), why != KERNEL));
         }
     }
     for name in &m.back {
@@ -648,7 +694,8 @@ fn sorted(m: &Missing) -> Res<Sorted> {
             true => HELD,
             false => "apt keeps it back: what it needs is not to be had, or something would have to go",
         };
-        s.skipped.entry(source.clone()).or_insert_with(|| if is_kernel(&source) { kernel } else { why }.into());
+        let (why, open) = if is_kernel(&source) { (KERNEL, false) } else { (why, true) };
+        s.skipped.entry(source).or_insert_with(|| (why.into(), open));
     }
     Ok(s)
 }
@@ -892,7 +939,7 @@ async fn gather_from(web: &Web, ask: &Ask<'_>, now: i64, tell: Tell<'_>) -> Res<
         "listed": Timestamp::from_second(lists.date)?.to_string(),
         "asked": asked,
         "updates": found.updates.iter().map(|(source, u)| written(source, u)).collect::<Vec<_>>(),
-        "skipped": skipped.iter().map(|(source, why)| json!({"source": source, "why": why})).collect::<Vec<_>>(),
+        "skipped": skipped.iter().map(|(source, (why, open))| json!({"source": source, "why": why, "open": open})).collect::<Vec<_>>(),
         "others": others,
     });
     std::fs::remove_dir_all(&dir)?;
@@ -924,7 +971,7 @@ struct Lists {
     /// The ordinary updates.
     ordinary: Vec<Fetched>,
     /// Archives that were not looked into.
-    skipped: BTreeMap<String, String>,
+    skipped: Skipped,
     /// The oldest of the security lists.
     date: i64,
 }
@@ -937,12 +984,15 @@ impl Lists {
 }
 
 async fn fetch_lists(web: &Web, machine: &Machine, dir: &Path, now: i64, tell: Tell<'_>) -> Res<Lists> {
-    let mut skipped = BTreeMap::new();
+    let mut skipped = Skipped::new();
+    let closes_holes = |suite: &str| suite.contains("security");
     for suite in &machine.private {
-        skipped.insert(format!("a private archive ({suite})"), "its address holds a password".to_string());
+        let why = ("its address holds a password".to_string(), closes_holes(suite));
+        skipped.insert(format!("a private archive ({suite})"), why);
     }
     for suite in &machine.odd {
-        skipped.insert(format!("an archive ({suite})"), "its address is none of the web".to_string());
+        let why = ("its address is none of the web".to_string(), closes_holes(suite));
+        skipped.insert(format!("an archive ({suite})"), why);
     }
     let ours: Vec<&Source> = machine.sources.iter().filter(|s| stem(s).is_some()).collect();
     let nobody = "so nobody can tell what is missing";
@@ -983,7 +1033,8 @@ async fn fetch_lists(web: &Web, machine: &Machine, dir: &Path, now: i64, tell: T
                 lists.security.push(f);
             }
             Err(Not::Ours) => {
-                lists.skipped.insert(format!("a private archive ({})", s.suite), "it asks for a password".to_string());
+                let why = ("it asks for a password".to_string(), true);
+                lists.skipped.insert(format!("a private archive ({})", s.suite), why);
             }
             Err(not) => return Err(format!("{}, {nobody}", not.told(&what(s))).into()),
         }
@@ -1017,7 +1068,8 @@ async fn fetch_lists(web: &Web, machine: &Machine, dir: &Path, now: i64, tell: T
             1 => "an archive of somebody else's".to_string(),
             n => format!("{n} archives of others"),
         };
-        lists.skipped.insert(source, "it is not known which updates there close a hole".to_string());
+        // That is so every night, and on many a machine. It is told, and is no news.
+        lists.skipped.insert(source, ("it is not known which updates there close a hole".to_string(), false));
     }
     lists.date = date.ok_or_else(|| format!("every archive with security updates asks for a password, {nobody}"))?;
     Ok(lists)
@@ -1375,10 +1427,11 @@ mod tests {
             ["nginx_2.0-1_amd64.deb", "nginx-common_2.0-1_amd64.deb"]
         );
         assert_eq!(s.new.keys().collect::<Vec<_>>(), ["libnew"], "what is not there yet has no version to come from");
-        let why = |source: &str| s.skipped.get(source).map(String::as_str).unwrap_or_default();
+        let why = |source: &str| s.skipped.get(source).map(|(why, _)| why.as_str()).unwrap_or_default();
         assert!(why("curl").contains("holds it back") && why("tar").contains("pin"), "{:?}", s.skipped);
         assert!(why("linux").contains("virtax") && why("greedy-source").contains("keeps it back"), "{:?}", s.skipped);
-        assert_eq!(s.skipped.len(), 4);
+        let open: Vec<&String> = s.skipped.iter().filter(|(_, (_, open))| *open).map(|(source, _)| source).collect();
+        assert_eq!((s.skipped.len(), open), (4, ["curl", "greedy-source", "tar"].map(String::from).iter().collect()));
     }
 
     #[test]
@@ -1417,6 +1470,24 @@ mod tests {
             let got = web.fetch(url, Path::new("/nowhere/x"), 1).await;
             assert!(matches!(&got, Err(Not::Because(why)) if why.contains("is this computer")), "{url}: {got:?}");
         }
+        // Nor from a host that stands behind the one it seems to be.
+        for url in ["http://archive.test:80@169.254.169.254/", "http://[2001:db8::1]@169.254.169.254/x", "http://a@b/"]
+        {
+            let got = web.fetch(url, Path::new("/nowhere/x"), 1).await;
+            assert!(matches!(&got, Err(Not::Because(why)) if why.contains("no host")), "{url}: {got:?}");
+        }
+        // A name that means nothing now may mean this computer a moment later, so curl never looks for itself.
+        let got = web.fetch("http://nowhere.invalid/x", Path::new("/nowhere/x"), 1).await;
+        assert!(matches!(&got, Err(Not::Because(why)) if why.contains("does not know where")), "{got:?}");
+        let all = ["192.0.2.7", "2001:db8::1"].map(|ip| ip.parse().unwrap());
+        assert_eq!(
+            pinned("archive.test", port("https://archive.test/x").unwrap(), &all),
+            "archive.test:443:192.0.2.7,[2001:db8::1]"
+        );
+        assert_eq!(
+            (port("http://a:8080/x"), port("http://[::1]:81/"), port("http://a:/x")),
+            (Some(8080), Some(81), None)
+        );
     }
 
     /// An answer of the script, with how long it is.

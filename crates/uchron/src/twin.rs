@@ -166,6 +166,8 @@ pub fn marks(req: &Request) -> Vec<String> {
     req.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
 }
 
+/// How many requests that never got an answer are named one by one.
+const UNANSWERED: usize = 10_000;
 /// How many questions the last look asks at most: more differences than that are not a matter of moments.
 pub const QUESTIONS: usize = 20;
 /// How many bytes of changed answers a twin keeps, to hold them against another twin's.
@@ -2069,7 +2071,7 @@ impl Twin {
         }
         if rec.fate == Fate::Unknown {
             self.unknown += 1;
-            if self.unanswered.len() < QUESTIONS {
+            if self.unanswered.len() < UNANSWERED {
                 self.unanswered.push(rec.no);
             }
             return Ok(());

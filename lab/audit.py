@@ -179,6 +179,8 @@ def play(seed):
         close_gate(gate)
         clear()
     verdict = {k: r.get("verdict") for k, r in told.items()}
+    # Where the machine that came back told somebody something else, undo keeps the other one and says so.
+    kept_by_undo = {serving} if undone.get("undone") and undone.get("otherwise") else set()
     slowest = max((t[0] for t in ledger.took), default=None)
     parts = {", ".join(p["updates"]): p["verdict"] for p in told["three"].get("parts") or []}
     line_of_three = told["three"].get("put_in") or ""
@@ -203,7 +205,7 @@ def play(seed):
         "N10 no visitor's request failed": not ledger.failed and not clerk.ledger.failed and requests.keys() == answered.keys(),
         "N10 nobody waited for more than four seconds": slowest is not None and slowest < 4,
         "N10 no twin had a way out, and none is left": len(seen) >= 10 and all(out and not any(out) for _, out in seen.values())
-            and left == [last] and len(disks_left) == len(nets_left) == 1,
+            and set(left) == {last} | kept_by_undo and len(disks_left) == len(nets_left) == len(left),
         "N11 the line in the report puts it in": put_in.returncode == 0 and serving != SHOP and again == 403
             and first == {"old": RENAMED, "new": FIRST},
         "N11 so does the line of the update that changes nothing": quiet.returncode == 0 and last not in (SHOP, serving),
@@ -219,7 +221,7 @@ def play(seed):
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
         "slowest_request_s": slowest, "missing": told["by itself"].get("updates"), "left_out": told["by itself"].get("left_out"), "parts": told["three"].get("parts"), "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
-        "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left}
+        "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left, "kept_by_undo": sorted(kept_by_undo)}
 
 
 def first_task(machine):

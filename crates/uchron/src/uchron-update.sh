@@ -34,9 +34,12 @@ old() {
   done
 }
 
-# What answers no visitor, and is better left alone: the first process, who is logged in, the bus the services meet on, and
-# uchron's own clock.
-others() { awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|sshd|sshd-session|su|sudo|uchron-clock)$/'; }
+# Who is better left alone, and named in the end: the first process, the bus the services meet on, uchron's own clock, and
+# whoever is logged in. Of sshd only the service itself is started again, which no session notices.
+others() {
+  awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|su|sudo|uchron-clock)$/ \
+    && !($2 ~ /^sshd/ && $3 !~ /^sshd?\.service$/)'
+}
 names() { awk '{ print $2 }' | sort -u | tr '\n' ' '; }
 
 # Every service that runs, with its first process: one that has another afterwards was started again.
@@ -102,7 +105,9 @@ done
 before=$(running)
 if [ -z "$put_in" ]; then
   if [ -z "$(old | others)" ]; then
-    echo "uchron-update: nothing to put in, and nobody runs old code"
+    echo "uchron-update: nothing to put in, and nothing that answers runs old code"
+    let_be=$(old | names)
+    [ -z "$let_be" ] || echo "uchron-update: until the machine starts again, the old code is still run by: $let_be"
     exit 0
   fi
   # Somebody put them in, and never started again what they are for.
@@ -110,8 +115,10 @@ if [ -z "$put_in" ]; then
   exec env UCHRON_PUT_IN="nothing new" UCHRON_BEFORE="$before" sh "$PWD/uchron-update.sh" settle
 fi
 by_hand=$(apt-mark showmanual)
-# It may read what the machine was told about where packages come from, and fetch nothing: a twin has no way out.
-apt-get -y -o DPkg::Lock::Timeout=60 -o Acquire::Retries=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+# Without the lists that the machine has of other places: where they know the same packages apt would fetch them there, and
+# a twin has no way out. What lies here is only for root to read.
+apt-get -y -o DPkg::Lock::Timeout=60 -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+  -o APT::Sandbox::User=root -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
   install ./*.deb </dev/null >>"$log" 2>&1 || fail "the packages did not go in"
 # Naming a package makes apt believe that somebody wanted it.
 for package in $(apt-mark showmanual); do

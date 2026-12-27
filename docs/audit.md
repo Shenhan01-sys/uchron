@@ -14,9 +14,11 @@ the end there is one of these:
 
 | It says | When | Exit code |
 |---|---|---|
-| **put them in** | no answer in the journal would have been otherwise | 0 |
+| **put them in** | no answer in the journal would have been otherwise, but for those that you accept: they are counted | 0 |
+| **nothing to do** | the machine has all of them | 0 |
 | **look first** | some would, and all of it follows from one request, or from two or three | 3 |
 | **they break something**, or **pages change** | what changed does not come down to so few | 3 |
+| any of these, and **what is left out** | somebody holds an update back, or an archive wants a password: a hole may be open, and nothing here tells | 3 |
 | **not known**, and why | the replay cannot be trusted, or the old code still runs, or nobody came | 1 |
 
 It never swaps. The first two end with the command that puts the updates in, and the second one puts them in from before that
@@ -29,14 +31,17 @@ only passes on what does not exit with 0 is quiet until there is something to re
 2. If some do, the first request that was answered otherwise is taken away from another twin's history. When everything else
    then is as it is with the update, all of it followed from that one.
 3. If not, and there are several updates, they are halved until it is known which one it is. The others are not blamed for it,
-   and go in with the command at the end. It gives up after some two dozen rehearsals and names those it did not look at.
+   and go in with the command at the end, once they were rehearsed together without it. It gives up after some two dozen
+   rehearsals and names those it did not look at. Files that `uchron updates` did not fetch belong together when they have the
+   same version.
 4. Of a single one, the first of what is left is taken away as well, up to three.
 
 There is no new judge in this. Every step is a rehearsal of [`uchron patch`](judging.md), and `uchron report --run N` shows
 each.
 
 **What a mere restart does is not the update's doing.** Services have to start again for an update to work, and then a page
-may say "open since 14:02" or have forgotten something. So a third twin gets no update and only has its services started
+may say "open since 14:02" or have forgotten something. So a third twin, from the start with `--restart` and elsewhere as soon
+as something changed, gets no update and only has its services started
 again, with its clock held at the same moment as that of the updated one. What changes there as well is not held against the
 update.
 
@@ -44,11 +49,12 @@ update.
 machine answers as if nothing had been done. We tried: 65 updates went into an Ubuntu without a word of complaint, and nginx,
 PHP and cron went on running the old ones. An audit that does not look would say that all is well. So
 [the script](../crates/uchron/src/uchron-update.sh) that puts them in reads from `/proc` who still runs a file that is not
-there any more. Where systemd runs the services it starts them again. Elsewhere `--restart` is the command for it. If somebody
-still runs the old code then, there is no verdict. The same script puts them in for good, so `--swap` is held to that too.
+there any more. Where systemd runs the services it starts them again. Elsewhere `--restart` is the command for it. If something
+still runs the old code then, there is no verdict. A few are let be, for they are only gone when the machine itself starts
+again: the first process, the bus that services meet on, and whoever is logged in. They are named right below the verdict. The same script puts them in for good, so `--swap` is held to that too.
 
 **Whoever wants something else of the gate goes first.** At three in the morning somebody finds out about a break-in and types
-`uchron undo`: the audit is over within a few seconds, with its twins, and says that it gave way.
+`uchron undo`: the audit breaks off at once, says that it gave way, and its twins are cleared away.
 
 ## Which updates are missing
 
@@ -65,6 +71,10 @@ This is the first step of an audit, and a command of its own. It is for Ubuntu a
 - **"Nothing is missing" is never said by mistake.** A list that cannot be fetched or believed, or that is older than two
   weeks, ends it with exit code 1. What somebody holds back on the machine, or what comes from an archive that wants a
   password, is named with the reason.
+- **The machine is believed when it says where its updates come from**, and somebody may have broken into it. This computer
+  looks the name up once, refuses itself and its neighbours by link, such as the address where a cloud hands out keys, goes to
+  just that address, and follows nobody elsewhere. But a server in your own network it would ask for a file called
+  `InRelease`. Where that is too much, or where a proxy does the asking, give a folder of your own with `--updates`.
 - **One address is not the machine's:** Canonical's list of its security notices, for the numbers in the report. It is fetched
   whole, so nobody learns which of them you lack. Without it the numbers are missing and nothing else.
 
@@ -79,8 +89,8 @@ What your server lacks tells how to get into it. So only you can read the folder
   like that.
 - **Anything about a program that reads its own source only when it starts**, such as a service in Python, and still runs the
   old one: no file of it is missing. Name it in `--restart`.
-- **More than the time allows.** A rehearsal that has not caught up after 15 minutes ends. In our lab that was enough for
-  44,000 to 154,000 requests. It starts a day back, or from `--from`.
+- **More than the time allows.** A rehearsal that has not caught up after 15 minutes ends. At the pace of our rounds, 49 to 171
+  requests a second, that is 44,000 to 154,000 requests: worked out, not tried. It starts a day back, or from `--from`.
 
 The idea is not ours. [Retroactive Auditing](https://apsys11.ucsd.edu/papers/apsys11-wang.pdf) (2011) and
 [Poirot](https://pdos.csail.mit.edu/papers/poirot%3Aosdi12.pdf) (2012) ran old requests with a patch and without it to find

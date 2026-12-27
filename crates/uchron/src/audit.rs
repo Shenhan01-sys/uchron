@@ -19,12 +19,16 @@ use std::{
 pub const SCRIPT: &str = include_str!("uchron-update.sh");
 pub const SCRIPT_NAME: &str = "uchron-update.sh";
 const STILL_OLD: i64 = 75;
+/// Behind this it names who runs old code that is only gone when the machine itself starts again.
+const UNTIL: &str = "until the machine starts again, the old code is still run by: ";
 /// How the script begins what it has to say.
 const SAYS: &str = "uchron-update: ";
 /// With how many requests taken away an audit is content. What has more beginnings than that is a page that changed.
 const BEGINNINGS: usize = 3;
 /// How many kinds of changed answers, and how many packages, are named.
 const NAMED: usize = 5;
+/// How many requests that never got an answer are named in the text.
+const UNANSWERED: usize = 20;
 /// After how many rehearsals no further one begins to tell apart which update it is.
 const ENOUGH: usize = 24;
 /// How far back an audit looks when nobody says.
@@ -43,8 +47,9 @@ pub struct Update {
 #[derive(Debug, Default)]
 pub struct Updates {
     pub all: Vec<Update>,
-    /// What was missing as well and is not in the folder, with why.
-    pub left_out: Vec<String>,
+    /// What was missing as well and is not in the folder, with why, and whether the machine is or may be open for the
+    /// want of it.
+    pub left_out: Vec<(String, bool)>,
     /// Of when the list is that they were counted by.
     pub listed: Option<String>,
 }
@@ -63,13 +68,17 @@ pub struct Plan {
 
 /// The updates in a folder. `uchron updates` leaves word in updates.json which files belong together, and what stays out.
 /// Otherwise those of the same version do, for packages made of one source share it.
-pub fn updates(folder: &Path) -> Res<Updates> {
+pub fn updates(folder: &Path, now: f64) -> Res<Updates> {
     let entries = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut files = Vec::new();
     for entry in entries {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "deb") {
-            files.push(std::fs::canonicalize(path)?);
+            let path = std::fs::canonicalize(path)?;
+            if path.to_str().is_none_or(|p| p.contains('\n')) {
+                return Err(format!("{path:?} has a name that no command can be told").into());
+            }
+            files.push(path);
         }
     }
     files.sort();
@@ -80,9 +89,18 @@ pub fn updates(folder: &Path) -> Res<Updates> {
     };
     let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let listed = told["listed"].as_str().and_then(|at| at.parse::<jiff::Timestamp>().ok());
+    if !told.is_null() && (listed.is_none() || !told["updates"].is_array()) {
+        return Err("updates.json is not whole: it has to say what is missing, and of when the list is".into());
+    }
     let mut found = Updates { listed: told["listed"].as_str().map(String::from), ..Default::default() };
-    found.left_out =
-        list(&told["skipped"]).iter().map(|s| format!("{}: {}", word(&s["source"]), word(&s["why"]))).collect();
+    if let Some(at) = listed.map(|at| at.as_second()).filter(|at| (now as i64) - at > crate::updates::STALE) {
+        let why = "it is not known what came out since";
+        found.left_out.push((format!("the list is of {}: {why}", shown(at as f64)), true));
+    }
+    for s in list(&told["skipped"]) {
+        found.left_out.push((format!("{}: {}", word(&s["source"]), word(&s["why"])), s["open"] != false));
+    }
     let mut taken = BTreeSet::new();
     for u in list(&told["updates"]) {
         let source = word(&u["source"]);
@@ -200,7 +218,7 @@ fn mute(r: &Value) -> Option<(Mute, String)> {
     }
     let exit = &r["patch"]["exit"];
     if *exit == STILL_OLD {
-        let whose = said(r, "STILL OLD: ").unwrap_or("nobody knows whose");
+        let whose = said(r, "STILL OLD: ").unwrap_or("it does not say whose");
         return Some((
             Mute::Unclear,
             format!(
@@ -226,9 +244,10 @@ fn mute(r: &Value) -> Option<(Mute, String)> {
     })
 }
 
-/// The groups of answers that nobody expects.
-fn odd(r: &Value) -> Vec<&Value> {
-    r["candidate"]["groups"].as_array().into_iter().flatten().filter(|g| g["expected"] != true).collect()
+/// The groups of answers that came out otherwise: those that somebody expects, by --accept, or the others.
+fn groups(r: &Value, expected: bool) -> Vec<&Value> {
+    let all = r["candidate"]["groups"].as_array().into_iter().flatten();
+    all.filter(|g| (g["expected"] == true) == expected).collect()
 }
 
 fn requests(groups: &[&Value]) -> BTreeSet<u64> {
@@ -261,6 +280,13 @@ fn begun(updates: &[Update]) -> Value {
     json!({"updates": names, "verdict": null, "roots": [], "put_in": null, "why": null})
 }
 
+/// Why updates that are fine by themselves are not when they go in together.
+fn not_together(r: &Value) -> String {
+    let against = r["against"].as_array().into_iter().flatten().chain([&r["why"]]).find_map(Value::as_str);
+    let answers = r["changed"].as_u64().map(|n| format!("{} would have been otherwise", count(n, "answer")));
+    against.map(String::from).or(answers).unwrap_or_else(|| "it is not known why".into())
+}
+
 /// The texts, or the numbers, that several parts of an audit have under this name, each once and in order.
 fn joined<'a, T: Ord>(parts: &[&'a Value], name: &str, read: impl Fn(&'a Value) -> Option<T>) -> BTreeSet<T> {
     parts.iter().flat_map(|p| p[name].as_array().into_iter().flatten().filter_map(&read)).collect()
@@ -288,13 +314,15 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         Ok(r)
     }
 
-    /// What came of these updates, put in together. Of what changed, up to so many beginnings are looked for.
-    async fn of(&mut self, updates: &[Update], beginnings: usize) -> Res<Part> {
+    /// What came of these updates, put in together, where the requests of `known` never came. Of what still changed, up to
+    /// so many beginnings are looked for.
+    async fn of(&mut self, updates: &[Update], known: &[u64], beginnings: usize) -> Res<Part> {
         let plan = self.plan;
         let mut out = begun(updates);
         let mut baseline = plan.restart.as_ref().map_or(Value::Null, |_| json!(plan.command(Some(""))));
         out["baseline"] = baseline.clone();
-        let mut r = self.tried(updates, &[], &baseline).await?;
+        let mut r = self.tried(updates, known, &baseline).await?;
+        out["until_reboot"] = json!(said(&r, UNTIL));
         if said(&r, "nothing to put in").is_some() {
             out["verdict"] = json!("nothing");
             return Ok(Part { out, mute: None });
@@ -303,7 +331,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         let again = said(&r, "started again: ").filter(|units| *units != "by command").unwrap_or("").to_string();
         if dumb.is_none() && r["fine"] != true && baseline.is_null() && !again.is_empty() {
             baseline = json!(plan.command(Some(&again)));
-            r = self.tried(updates, &[], &baseline).await?;
+            r = self.tried(updates, known, &baseline).await?;
             dumb = mute(&r);
         }
         if let Some((mute, why)) = dumb {
@@ -317,18 +345,13 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["unanswered"] = candidate["unanswered"].clone();
         out["unknown"] = candidate["unknown"].clone();
         out["restart_alone"] = json!(r["baseline"]["as_well"].as_array().map_or(0, Vec::len));
-        out["until_reboot"] = json!(said(&r, "until the machine starts again, the old code is still run by: "));
+        out["accepted"] = json!(requests(&groups(&r, true)).len());
         out["baseline"] = baseline;
-        if r["fine"] == true {
-            out["verdict"] = json!("put in");
-            out["put_in"] = json!(plan.put_in(updates, "now", &[], &out["baseline"]));
-            return Ok(Part { out, mute: None });
-        }
-        let changed = odd(&r);
+        let changed = groups(&r, false);
         let all = requests(&changed);
         if all.is_empty() {
-            not_known(&mut out, r["why"].as_str().unwrap_or("the updates were refused"));
-            return Ok(Part { out, mute: Some(Mute::Unclear) });
+            self.settle(&mut out, updates, known, &r);
+            return Ok(Part { mute: (out["verdict"] == "not known").then_some(Mute::Unclear), out });
         }
         out["changed"] = json!(all.len());
         let error = |g: &&&Value| g["status"][0].as_u64() < Some(400) && g["status"][1].as_u64() >= Some(400);
@@ -338,40 +361,38 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["more_groups"] = json!(changed.len().saturating_sub(NAMED));
         out["verdict"] = json!(if failed > 0 { "breaks" } else { "changes" });
 
-        let (mut roots, mut next, mut mute) = (Vec::new(), all.first().copied(), None);
-        while let Some(root) = next.filter(|_| roots.len() < beginnings) {
+        // The first request is taken away, and then the first of what is still answered otherwise, until everything else is
+        // as it was: then all of it began with them.
+        let (mut roots, mut next, before) = (known.to_vec(), all.first().copied(), known.len());
+        while let Some(root) = next.filter(|_| roots.len() < before + beginnings) {
             roots.push(root);
-            (next, mute) = self.without(updates, &roots, &mut out).await?;
+            let r = self.tried(updates, &roots, &out["baseline"]).await?;
+            if let Some((mute, why)) = mute(&r) {
+                not_known(&mut out, &why);
+                return Ok(Part { out, mute: Some(mute) });
+            }
+            next = requests(&groups(&r, false)).first().copied();
+            if next.is_none() {
+                self.settle(&mut out, updates, &roots, &r);
+            }
         }
-        Ok(Part { out, mute })
+        Ok(Part { out, mute: None })
     }
 
-    /// Takes these requests away. When everything else is then as it was, all of it began with them, and `out` says so.
-    /// Otherwise it gives the first of what is still answered otherwise.
-    async fn without(
-        &mut self,
-        updates: &[Update],
-        roots: &[u64],
-        out: &mut Value,
-    ) -> Res<(Option<u64>, Option<Mute>)> {
-        let r = self.tried(updates, roots, &out["baseline"]).await?;
-        if let Some((mute, why)) = mute(&r) {
-            not_known(out, &why);
-            return Ok((None, Some(mute)));
-        }
-        if let Some(next) = requests(&odd(&r)).first() {
-            return Ok((Some(*next), None));
-        }
-        out["verdict"] = json!("look");
-        out["roots"] = json!(roots);
-        out["became"] = r["attack"]["became"].clone();
+    /// A rehearsal in which nothing changed that somebody would have to expect: without any request taken away the updates
+    /// can go in, and otherwise all that they change began with those.
+    fn settle(&self, out: &mut Value, updates: &[Update], roots: &[u64], r: &Value) {
+        let from = if roots.is_empty() { "now" } else { self.point.as_deref().unwrap_or("now") };
         if r["fine"] == true {
-            let from = self.point.as_deref().unwrap_or("now");
             out["put_in"] = json!(self.plan.put_in(updates, from, roots, &out["baseline"]));
+        } else if roots.is_empty() {
+            return not_known(out, r["why"].as_str().unwrap_or("the updates were refused"));
         } else {
             out["against"] = r["against"].clone();
         }
-        Ok((None, None))
+        out["verdict"] = json!(if roots.is_empty() { "put in" } else { "look" });
+        out["roots"] = json!(roots);
+        out["became"] = r["attack"]["became"].clone();
     }
 
     /// Which of them it is: halves that change nothing are done with, and the others are halved again.
@@ -385,7 +406,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                 parts.push(Part { out, mute: Some(Mute::Unclear) });
                 continue;
             }
-            let part = self.of(some, if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
+            let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
             let halve =
                 matches!(part.out["verdict"].as_str(), Some("breaks" | "changes")) || part.mute == Some(Mute::Refused);
             if halve && some.len() > 1 {
@@ -412,28 +433,37 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         }
         let parts: Vec<Value> = parts.into_iter().map(|p| p.out).collect();
         let worst = ["breaks", "changes", "not known"].into_iter().find(|w| parts.iter().any(|p| p["verdict"] == *w));
+        if let (Some(word), None) = (worst, whole.mute) {
+            out["verdict"] = json!(word);
+            let mute = parts.iter().find(|p| p["verdict"] == "not known");
+            out["why"] = mute.map_or(Value::Null, |p| p["why"].clone());
+        }
         let fine: Vec<&Value> = parts.iter().filter(|p| p["put_in"].is_string()).collect();
         let roots: Vec<u64> = joined(&fine, "roots", Value::as_u64).into_iter().collect();
-        match worst {
-            // Each of them comes down to a few requests. Whether all of them together do is not known by that.
-            None if whole.mute.is_none() && !roots.is_empty() => {
-                self.without(&plan.updates.all, &roots, &mut out).await?;
-            }
-            _ => {
-                if let (Some(word), None) = (worst, whole.mute) {
-                    out["verdict"] = json!(word);
-                    let mute = parts.iter().find(|p| p["verdict"] == "not known");
-                    out["why"] = mute.map_or(Value::Null, |p| p["why"].clone());
+        let names = joined(&fine, "updates", Value::as_str);
+        let these = plan.updates.all.iter().filter(|u| names.contains(u.name.as_str()));
+        let these: Vec<Update> = these.cloned().collect();
+        let all_of_them = these.len() == plan.updates.all.len();
+        out["roots"] = json!(roots);
+        match fine.as_slice() {
+            // This one was rehearsed as it stands there.
+            [one] => (out["put_in"], out["became"]) = (one["put_in"].clone(), one["became"].clone()),
+            // All of them together were tried first, and with every request in.
+            [_, ..] if !all_of_them || (whole.mute.is_none() && !roots.is_empty()) => {
+                // Several were never tried together without the rest, and may not go well with each other.
+                let together = self.of(&these, &roots, 0).await?;
+                if together.mute == Some(Mute::Over) {
+                    not_known(&mut out, together.out["why"].as_str().unwrap_or("?"));
+                    return Ok(out);
                 }
-                let names = joined(&fine, "updates", Value::as_str);
-                let these = plan.updates.all.iter().filter(|u| names.contains(u.name.as_str()));
-                let these: Vec<Update> = these.cloned().collect();
-                if !these.is_empty() && these.len() < plan.updates.all.len() {
-                    let from = if roots.is_empty() { "now" } else { self.point.as_deref().unwrap_or("now") };
-                    out["put_in"] = json!(plan.put_in(&these, from, &roots, &out["baseline"]));
+                (out["put_in"], out["became"]) = (together.out["put_in"].clone(), together.out["became"].clone());
+                match together.out["put_in"].is_string() {
+                    true if all_of_them => out["verdict"] = json!("look"),
+                    true => {}
+                    false => out["together"] = json!(not_together(&together.out)),
                 }
-                out["roots"] = json!(roots);
             }
+            _ => {}
         }
         out["parts"] = json!(parts);
         Ok(out)
@@ -447,9 +477,9 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
     let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None };
     let mut out = match updates.len() {
         0 => json!({"updates": [], "verdict": "nothing", "roots": [], "put_in": null}),
-        1 => a.of(updates, BEGINNINGS).await?.out,
+        1 => a.of(updates, &[], BEGINNINGS).await?.out,
         _ => {
-            let whole = a.of(updates, 1).await?;
+            let whole = a.of(updates, &[], 1).await?;
             let long = matches!(whole.out["verdict"].as_str(), Some("breaks" | "changes"));
             match long || whole.mute == Some(Mute::Refused) {
                 true => a.each(whole).await?,
@@ -458,7 +488,13 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
         }
     };
     out["runs"] = json!(a.runs);
-    out["left_out"] = json!(plan.updates.left_out);
+    let left_out = |are: bool| -> Vec<&String> {
+        plan.updates.left_out.iter().filter(|(_, open)| *open == are).map(|(what, _)| what).collect()
+    };
+    (out["open"], out["left_out"]) = (json!(left_out(true)), json!(left_out(false)));
+    if out["verdict"] == "nothing" && !left_out(true).is_empty() {
+        out["verdict"] = json!("left out");
+    }
     out["listed"] = json!(plan.updates.listed);
     let little = updates.iter().filter_map(|u| Some(json!({"update": u.name, "why": u.note.as_ref()?})));
     out["little"] = little.collect();
@@ -466,11 +502,12 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
 }
 
 /// What a script that started the audit needs to know: 0 when nothing is to be looked at, 3 when something is, and 1 when
-/// the audit could not tell.
+/// the audit could not tell. What is missing and not among the updates has to be looked at, whatever came of those.
 pub fn exit(r: &Value) -> i32 {
+    let open = r["open"].as_array().is_some_and(|all| !all.is_empty());
     match r["verdict"].as_str() {
-        Some("put in" | "nothing") => 0,
-        Some("look" | "changes" | "breaks") => 3,
+        Some("put in" | "nothing") if !open => 0,
+        Some("put in" | "look" | "changes" | "breaks" | "left out") => 3,
         _ => 1,
     }
 }
@@ -507,12 +544,20 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         "nothing" => {
             let listed = r["listed"].as_str().and_then(|at| at.parse::<jiff::Timestamp>().ok());
             let by = listed.map(|at| format!(", by the list of {}", shown(at.as_second() as f64))).unwrap_or_default();
-            out.push(match r["left_out"].as_array().is_none_or(Vec::is_empty) {
-                true => format!("NOTHING TO DO. The machine has all of them already{by}."),
-                false => format!("NOTHING TO PUT IN{by}, but look at what is left out."),
-            });
+            out.push(format!("NOTHING TO DO. The machine has all of them already{by}."));
         }
-        "put in" => out.push("PUT THEM IN. No answer in the journal would have been otherwise.".into()),
+        "left out" => out.push("LOOK AT WHAT IS LEFT OUT. There is nothing else to put in.".into()),
+        "put in" => {
+            out.push(match number("accepted") {
+                0 => "PUT THEM IN. No answer in the journal would have been otherwise.".into(),
+                n => format!("PUT THEM IN. {} would have been otherwise, as you accept.", count(n, "answer")),
+            });
+            if let Some(left) = r["until_reboot"].as_str() {
+                out.push(format!(
+                    "Then start the machine itself again: until that, the old code is still run by {left}"
+                ));
+            }
+        }
         "look" => {
             let roots = r["roots"].as_array().map_or(0, Vec::len);
             let these = if roots == 1 { "this request" } else { "these requests" };
@@ -521,10 +566,22 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             out.extend(began(r, asked));
             let them = if roots == 1 { "it" } else { "them" };
             out.push(String::new());
-            out.push(format!(
-                "Leave {them} out, and everything else is as it was. Is that somebody who should not have been let in?"
-            ));
-            out.push("Or the only one who uses that page? Uchron cannot tell.".into());
+            let against: Vec<&str> = r["against"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            match against.is_empty() {
+                true => out.push(format!("Leave {them} out, and everything else is as it was.")),
+                false => {
+                    out.push(format!("But to leave {them} out is not enough:"));
+                    out.extend(against.iter().map(|why| format!("  {why}")));
+                }
+            }
+            out.push("Is that somebody who should not have been let in? Or the only one who uses that page?".into());
+            out.push("Uchron cannot tell.".into());
+            if number("accepted") > 0 {
+                out.push(format!(
+                    "{} more would have been otherwise, as you accept.",
+                    count(number("accepted"), "answer")
+                ));
+            }
         }
         "breaks" | "changes" => {
             let what = if verdict == "breaks" {
@@ -550,8 +607,10 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         }
         _ => out.push(format!("NOT KNOWN: {}", r["why"].as_str().unwrap_or("?"))),
     }
-    for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        out.push(format!("  but {against}"));
+    let open: Vec<&str> = r["open"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !open.is_empty() {
+        out.push("\nMissing or not to be seen, and not in this audit:".into());
+        out.extend(open.iter().map(|what| format!("  {what}")));
     }
     let parts = r["parts"].as_array().cloned().unwrap_or_default();
     if !parts.is_empty() {
@@ -560,6 +619,9 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         if parts.iter().all(|p| matches!(p["verdict"].as_str(), Some("put in" | "nothing"))) {
             out.push("By itself none of them does anything. It takes them together.".into());
         }
+        if let Some(why) = r["together"].as_str() {
+            out.push(format!("Those that are fine by themselves are not when they go in together: {why}"));
+        }
     }
     if !r["agent"].is_null() {
         out.push(format!("\n{}", crate::explain::text(&r["agent"])));
@@ -567,10 +629,13 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     let mut notes = Vec::new();
     if number("unknown") > 0 {
         let numbers: Vec<String> = r["unanswered"].as_array().into_iter().flatten().map(Value::to_string).collect();
+        let more = number("unknown").saturating_sub(numbers.len().min(UNANSWERED) as u64);
+        let numbers = numbers[..numbers.len().min(UNANSWERED)].join(", ");
         notes.push(format!(
-            "{} never got an answer, so there is nothing to compare: {}. A hole that brings a server down looks like that",
+            "{} never got an answer, so there is nothing to compare: {numbers}{}. A hole that brings a server down looks \
+             like that",
             count(number("unknown"), "request"),
-            some(&numbers)
+            if more > 0 { format!(", and {more} more, which --json names") } else { String::new() },
         ));
     }
     if number("restart_alone") > 0 {
@@ -583,7 +648,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             }
         ));
     }
-    if let Some(left) = r["until_reboot"].as_str() {
+    if let Some(left) = r["until_reboot"].as_str().filter(|_| verdict != "put in") {
         notes.push(format!("until the machine itself starts again, the old code is still run by {left}"));
     }
     let mut little: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -608,7 +673,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         let they = if matches!(verdict, "put in" | "look") { "They go" } else { "The others go" };
         out.push(format!("\n{they} in with:\n\n  {line}"));
     } else if !runs.is_empty() && verdict != "nothing" {
-        out.push(format!("\nAll that was seen: uchron report {machine} --run {}", runs[0]));
+        out.push(format!("\nAll that was seen: uchron report {} --run {}", crate::named(machine), runs[0]));
     }
     out.join("\n")
 }
@@ -799,6 +864,12 @@ mod tests {
         many.insert(33, "breaks".into());
         let (r, asked) = against(&of(None, &many.iter().map(String::as_str).collect::<Vec<_>>()), gate).await;
         assert!(asked.len() < 20, "{} rehearsals", asked.len());
+        let last = asked.last().unwrap();
+        assert_eq!(
+            (puts(last).len(), puts(last).contains(&"breaks")),
+            (61, false),
+            "just these were rehearsed together"
+        );
         assert_eq!(puts_in(&r), 61);
     }
 
@@ -826,6 +897,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn those_that_are_fine_by_themselves_are_only_recommended_when_they_are_so_together() {
+        // `a` and `b` do nothing alone, and spoil a page together: that shows once `breaks` is out of the way.
+        let spoils = |ask: &Value| {
+            let mut r = gate(ask);
+            if puts(ask).contains(&"a") && puts(ask).contains(&"b") {
+                r["fine"] = json!(false);
+                r["candidate"]["groups"].as_array_mut().unwrap().push(group(&[70], (200, 500)));
+                r["why"] = json!("the patch changed an answer that nobody expects: request 70");
+            }
+            r
+        };
+        let (r, asked) = against(&of(None, &["a", "breaks", "c", "b"]), spoils).await;
+        assert_eq!((&r["verdict"], &r["put_in"]), (&json!("breaks"), &Value::Null));
+        assert_eq!(puts(asked.last().unwrap()), ["a", "b", "c"]);
+        let told = text("shop", &r, &Value::Null);
+        assert!(told.contains("are not when they go in together: 1 answer would have been otherwise"), "{told}");
+        assert!(!told.contains("go in with:"), "{told}");
+    }
+
+    #[tokio::test]
     async fn one_that_would_not_go_in_does_not_keep_the_others_out() {
         let (r, _) = against(&of(None, &["a", "refuses", "b"]), gate).await;
         assert_eq!((r["verdict"].as_str(), exit(&r)), (Some("not known"), 1));
@@ -838,7 +929,7 @@ mod tests {
 
     #[tokio::test]
     async fn whoever_wants_the_gate_ends_it_in_the_middle_of_telling_them_apart_too() {
-        for after in 1..6 {
+        for after in 1..10 {
             let mut no = 0;
             let (r, asked) = against(&of(None, &["a", "breaks", "b", "c"]), |ask| {
                 no += 1;
@@ -940,23 +1031,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_was_left_out_and_what_nothing_uses_is_in_the_report() {
+    async fn an_answer_that_changed_and_was_expected_is_told_all_the_same() {
+        let expected = |requests: &[u64]| {
+            let mut g = group(requests, (200, 200));
+            g["expected"] = json!(true);
+            g
+        };
+        let mut fine = report(vec![expected(&[7, 8])]);
+        fine["fine"] = json!(true);
+        let (r, _) = run(&plan(None), vec![fine.clone()]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert_eq!((&r["verdict"], &r["accepted"], exit(&r)), (&json!("put in"), &json!(2), 0));
+        assert!(told.contains("PUT THEM IN. 2 answers would have been otherwise, as you accept."), "{told}");
+        assert!(!told.contains("No answer"), "{told}");
+        let first = report(vec![expected(&[7, 8]), group(&[40], (200, 403))]);
+        let (r, _) = run(&plan(None), vec![first, fine]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert!(
+            told.contains("LOOK FIRST. 1 answer would") && told.contains("2 answers more would have been"),
+            "{told}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_just_be_left_out_comes_with_the_reason() {
+        let mut last = report(vec![]);
+        last["fine"] = json!(false);
+        last["against"] = json!(["without the attack, request 60 of honest visitors would have failed"]);
+        let (r, _) = run(&plan(None), vec![report(vec![group(&[40], (200, 403))]), last]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert_eq!((&r["verdict"], &r["put_in"], exit(&r)), (&json!("look"), &Value::Null, 3));
+        assert!(told.contains("But to leave it out is not enough:\n  without the attack, request 60"), "{told}");
+        assert!(!told.contains("everything else is as it was") && !told.contains("go in with"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn every_request_that_never_got_an_answer_is_named_or_counted() {
+        for many in [6, 21] {
+            let mut r = report(vec![]);
+            let numbers: Vec<u64> = (100..100 + many).collect();
+            (r["candidate"]["unknown"], r["candidate"]["unanswered"]) = (json!(many), json!(numbers));
+            let (r, _) = run(&plan(None), vec![r]).await;
+            assert_eq!(r["unanswered"], json!(numbers), "a program gets all of them");
+            let told = text("shop", &r, &Value::Null);
+            assert!(
+                told.contains("100, 101, 102, 103, 104, 105") && told.contains(&format!("{many} requests")),
+                "{told}"
+            );
+            assert_eq!(told.contains("119, and 1 more, which --json names"), many == 21, "{told}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_missing_and_left_out_is_no_quiet_night() {
         let mut plan = plan(None);
-        plan.updates.all[0].note = Some("no program that runs has it open".into());
-        plan.updates.left_out = vec!["openssl: somebody holds it back".into()];
+        plan.updates.listed = Some("2026-12-27T07:44:42Z".into());
+        let held = || ("openssl: somebody holds it back".to_string(), true);
+        let known = || ("an archive of somebody else's: it is not known".to_string(), false);
+        // Whatever came of the others.
+        plan.updates.left_out = vec![held(), known()];
         let (r, _) = run(&plan, vec![report(vec![])]).await;
         let told = text("shop", &r, &Value::Null);
-        assert!(told.contains("note  nginx 7.18: no program that runs has it open"), "{told}");
-        assert!(told.contains("note  left out: openssl: somebody holds it back"), "{told}");
-        // With nothing to put in the gate is not asked, and what is held back is no reason to say that all is done.
-        (plan.updates.all, plan.updates.listed) = (vec![], Some("2026-12-27T07:44:42Z".into()));
-        let (r, asked) = run(&plan, vec![]).await;
-        let told = text("shop", &r, &Value::Null);
-        assert_eq!((&r["verdict"], exit(&r), asked.len()), (&json!("nothing"), 0, 0));
-        assert!(told.contains("NOTHING TO PUT IN, by the list of ") && told.contains("left out: openssl"), "{told}");
-        plan.updates.left_out.clear();
+        assert_eq!((&r["verdict"], exit(&r)), (&json!("put in"), 3));
+        assert!(told.contains("Missing or not to be seen, and not in this audit:\n  openssl: somebody"), "{told}");
+        assert!(told.contains("note  left out: an archive of somebody else's"), "{told}");
+        // With nothing to put in the gate is not asked, and what is held back is not nothing.
+        plan.updates.all.clear();
         let (r, _) = run(&plan, vec![]).await;
-        assert!(text("shop", &r, &Value::Null).contains("NOTHING TO DO. The machine has all of them already, by"));
+        let told = text("shop", &r, &Value::Null);
+        assert_eq!((&r["verdict"], exit(&r)), (&json!("left out"), 3));
+        assert!(told.contains("LOOK AT WHAT IS LEFT OUT") && !told.contains("NOTHING"), "{told}");
+        // What is so every night, and tells of no hole, is.
+        plan.updates.left_out = vec![known()];
+        let (r, _) = run(&plan, vec![]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert_eq!((&r["verdict"], exit(&r)), (&json!("nothing"), 0));
+        assert!(told.contains("NOTHING TO DO. The machine has all of them already, by the list of "), "{told}");
+        assert!(told.contains("note  left out: an archive of somebody else's"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn what_nothing_uses_and_what_goes_on_until_a_reboot_is_in_the_report() {
+        let mut plan = plan(None);
+        plan.updates.all[0].note = Some("no program that runs has it open".into());
+        let mut r = report(vec![]);
+        let until = "until the machine starts again, the old code is still run by: systemd dbus-daemon";
+        r["patch"]["said"] = json!(format!("uchron-update: put in: libc6\nuchron-update: {until}"));
+        let (r, _) = run(&plan, vec![r]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert!(told.contains("note  nginx 7.18: no program that runs has it open"), "{told}");
+        let beside =
+            "otherwise.\nThen start the machine itself again: until that, the old code is still run by systemd";
+        assert!(told.contains(beside), "it is part of the verdict, and no note: {told}");
     }
 
     #[test]
@@ -980,31 +1146,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("uchron-updates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(updates(&dir).unwrap_err().to_string().contains("no .deb"));
+        assert!(updates(&dir, 1_798_400_000.0).unwrap_err().to_string().contains("no .deb"));
         for name in ["nginx_1.24-7_arm64.deb", "nginx-common_1.24-7_all.deb", "git_1%3a2.43.0-1_arm64.deb"] {
             std::fs::write(dir.join(name), "").unwrap();
         }
         let told = |u: Updates| u.all.iter().map(|u| (u.name.clone(), u.files.len())).collect::<Vec<_>>();
         let by_version = [("git 1:2.43.0-1".to_string(), 1), ("nginx-common, nginx 1.24-7".to_string(), 2)];
-        assert_eq!(told(updates(&dir).unwrap()), by_version);
+        assert_eq!(told(updates(&dir, 1_798_400_000.0).unwrap()), by_version);
         // Whoever fetched them knows better, and may need one file for two of them. The rest stays as it is.
         let list = |files: &str| {
             format!(
-                r#"{{"listed": "2026-12-27T07:44:42Z", "skipped": [{{"source": "linux", "why": "virtax brings it"}}],
+                r#"{{"listed": "2026-12-27T07:44:42Z", "skipped": [{{"source": "linux", "why": "virtax brings it", "open": false}}, {{"source": "curl", "why": "held"}}],
                     "updates": [{{"source": "nginx", "from": "6", "to": "7", "advisories": ["USN-1-1"], "files": [{files}]}},
                                 {{"source": "php", "from": "8", "to": "9", "files": [{files}], "note": "unused"}}]}}"#
             )
         };
         std::fs::write(dir.join("updates.json"), list(r#"{"name": "nginx_1.24-7_arm64.deb"}"#)).unwrap();
-        let u = updates(&dir).unwrap();
+        let u = updates(&dir, 1_798_400_000.0).unwrap();
         assert_eq!(
             (u.left_out.clone(), u.all[1].note.as_deref()),
-            (vec!["linux: virtax brings it".into()], Some("unused"))
+            (vec![("linux: virtax brings it".into(), false), ("curl: held".into(), true)], Some("unused"))
         );
         let names = ["nginx 6 -> 7 (USN-1-1)", "php 8 -> 9", "git 1:2.43.0-1", "nginx-common 1.24-7"];
         assert_eq!(told(u), names.map(|n| (n.to_string(), 1)));
+        // A list that says too little is none, and what came out since it was made is not known.
+        for bad in ["{}", r#"{"listed": "2026-12-27T07:44:42Z"}"#, r#"{"listed": "today", "updates": []}"#, "[]"] {
+            std::fs::write(dir.join("updates.json"), bad).unwrap();
+            assert!(updates(&dir, 1_798_400_000.0).unwrap_err().to_string().contains("not whole"), "{bad}");
+        }
+        std::fs::write(dir.join("updates.json"), r#"{"listed": "2026-12-01T07:44:42Z", "updates": []}"#).unwrap();
+        let old = updates(&dir, 1_798_400_000.0).unwrap().left_out;
+        assert!(matches!(&old[..], [(why, true)] if why.contains("not known what came out since")), "{old:?}");
+        std::fs::write(dir.join("two\nlines_1_all.deb"), "").unwrap();
+        assert!(updates(&dir, 1_798_400_000.0).unwrap_err().to_string().contains("no command can be told"));
+        std::fs::remove_file(dir.join("two\nlines_1_all.deb")).unwrap();
         std::fs::write(dir.join("updates.json"), list(r#"{"name": "gone.deb"}"#)).unwrap();
-        assert!(updates(&dir).unwrap_err().to_string().contains("names gone.deb of nginx, and it is not there"));
+        assert!(
+            updates(&dir, 1_798_400_000.0)
+                .unwrap_err()
+                .to_string()
+                .contains("names gone.deb of nginx, and it is not there")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

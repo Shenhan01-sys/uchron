@@ -150,6 +150,7 @@ def play(seed):
         }
         offline = by_way_of("http://127.0.0.1:9", fresh("offline"))
         born, outlived = killed(fresh("killed"))
+        time.sleep(15)  # after a client that broke off the gate looks for a twin that was only being born, for a while
         aside = pushed_aside(fresh("aside"))
         after = inside(shop, "sh", "-c", FINGERPRINT).decode()
         stop.set()
