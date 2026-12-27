@@ -17,7 +17,7 @@ journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a 
 let in. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
 answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
-A point costs virtax's pool what the machine wrote since the last one. In our lab, with virtax 0.1.21, about 132 MiB of
+A point costs virtax's pool what the machine wrote since the last one. In our lab, with virtax 0.1.23, about 137 MiB of
 that stayed taken for as long as the machine's disk lives, even after the point is let go of, for the layers of a disk that
 hold data were not merged yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody
 comes every hour. Hours in which nobody came cost nothing.
@@ -26,8 +26,15 @@ After a point the machine's memory is mapped anew as it is read, and copied as i
 shoppers, pages took up to 5 seconds for a short while after one. Most of that comes from virtual machines inside virtual
 machines: with one layer less, touching a page of memory cost a sixth or less of the time.
 
-**A point can keep visitors waiting.** Most are ready in a quarter of a second. But about every seventh time virtax merges
-the layers of memory that the points before it left, and writes out all the memory in use. In one test we took points of
-two machines, of 640 MiB and 1 GiB, a few seconds apart. Six of the 43 kept the gate shut for 7 to 36 seconds. With
-machines of 384 and 512 MiB it was never more than 3. We do not know yet why it holds up some points and not others. If
-your machines are large, let points be taken when few people are there.
+**A point can keep visitors waiting, but not for long.** Most are ready in a fifth of a second. Two things take longer, and
+we found out what by measuring:
+
+- With the first point of a machine virtax writes out all the memory it uses: 6.5 seconds for 1 GiB on GitHub's servers,
+  and 20.6 for 4. So before the first one uchron takes another with the gate open, and lets go of it. At 2 GiB the first
+  point that visitors waited for then took 0.09 seconds.
+- Every thirty-odd points virtax merges the layers of memory that they left, and writes the result out. A point that is
+  asked for in the meantime waits until that is done: 9.9 seconds at 2 GiB. So a point that is not ready after 4 seconds
+  gives way. Visitors go on, virtax finishes its work, and the point is taken once more. Only when that happens twice in a
+  row, or once to a point you asked for by hand, does everybody wait longer, up to half a minute. We took seventy points
+  of a machine with 2 GiB in use, two seconds apart, and kept them all: two gave way, and the others took less than a
+  second.

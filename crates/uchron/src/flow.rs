@@ -71,9 +71,10 @@ const SOON: Duration = Duration::from_secs(5);
 const SHY: u32 = 5;
 /// How long visitors wait for a point before it gives way to them: a busy store's took three seconds. virtax may be
 /// writing out an earlier one, or the machine wrote a lot since. That is done with the gate open then, and the next point
-/// is a small one. When that did not help, everybody waits longer, for without points there is no way back.
+/// is a small one. When that did not help twice, everybody waits longer, for without points there is no way back.
 const HASTY: Duration = Duration::from_secs(4);
 const PATIENT: Duration = Duration::from_secs(30);
+const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What the twins of an exam can be.
@@ -172,11 +173,20 @@ impl PatchAsk {
     }
 }
 
-/// A point that was not taken: what it would be called, why, and whether it was only given too little time.
+/// A point that was not taken: why, and whether it was only given too little time.
 struct Untaken {
-    name: String,
     why: Box<dyn std::error::Error + Send + Sync>,
     hurried: bool,
+}
+
+/// How often in a row the keeper of points did not get one: because the gate would not close, and because the point gave
+/// way to visitors.
+#[derive(Default)]
+struct Tries {
+    noisy: u32,
+    gave_way: u32,
+    /// What is left of the last one.
+    unfinished: Option<String>,
 }
 
 /// The machine a swap replaced, kept running for undo.
@@ -497,16 +507,8 @@ fn hurried(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Vec<u64> 
     }
 }
 
-/// The first requests whose answers told a code that both unpatched twins made alike, and nobody else: the machine told
-/// another, and the patched twin a third. Without those that somebody accepts.
-fn odd(ask: &PatchAsk, candidate: &Twin) -> BTreeSet<u64> {
-    let mut odd = candidate.odd();
-    odd.retain(|no| !ask.accept.iter().any(|r| r.names(*no, "", &[])));
-    odd
-}
-
 fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
-    let (mut judged, odd) = (held_against(ask, unpatched, candidate), odd(ask, candidate));
+    let (mut judged, odd) = (held_against(ask, unpatched, candidate), candidate.odd(&ask.accept));
     if !odd.is_empty() {
         judged.against.push(format!(
             "the patched twin made another code than both unpatched ones in the answer to {}. The machine told a third, for a \
@@ -684,6 +686,11 @@ fn broken(patch: Value) -> Res<Verdict> {
     refused(patch, why)
 }
 
+fn gave_way(held: &Held) -> String {
+    let waited = held.whole().as_secs_f64();
+    format!("a point gave way to visitors after {waited:.1} s: they go on while virtax writes out memory")
+}
+
 fn ms(held: &Option<Held>) -> Value {
     held.as_ref().map_or(Value::Null, |h| json!(h.whole().as_secs_f64() * 1e3))
 }
@@ -706,7 +713,7 @@ pub struct Flow {
     one: Arc<Mutex<()>>,
     /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
     points: Mutex<()>,
-    /// The machine whose next point is a small one, for all of its memory was written out before.
+    /// The machine whose memory was written out before its first point, or of which that was tried.
     warm: Mutex<Option<String>>,
     kept: Mutex<Option<Kept>>,
     /// The point an exam is held from, which must not be let go of.
@@ -714,6 +721,8 @@ pub struct Flow {
     /// Writes nobody knew the fate of, and that a witness showed never to have reached the machine.
     left_out: std::sync::Mutex<BTreeSet<u64>>,
     runs: AtomicU64,
+    /// The last number that was given to a point.
+    stamp: std::sync::Mutex<u64>,
     /// What keeps points from being taken or let go of without being asked for, when something does.
     trouble: std::sync::Mutex<Option<String>>,
 }
@@ -749,6 +758,7 @@ impl Flow {
             left_out: std::sync::Mutex::default(),
             kept: Mutex::new(kept),
             runs: AtomicU64::new(report::last_run(&reports)),
+            stamp: std::sync::Mutex::new(0),
             reports,
         }
     }
@@ -768,7 +778,7 @@ impl Flow {
     }
 
     /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is
-    /// done with them in a moment, so a flow waits for it.
+    /// done with them as soon as the gate is open again, so a flow waits for it.
     async fn turn(&self) -> Res<(MutexGuard<'_, ()>, MutexGuard<'_, ()>)> {
         let one = self.one.try_lock().map_err(|_| BUSY)?;
         self.count_on().await?;
@@ -806,7 +816,15 @@ impl Flow {
                     Some(why) => eprintln!("uchron: {name}, which an earlier flow left behind, is still there: {why}"),
                 }
             }
-            flow.virt.clear_points(&names).await;
+            // One that was written down in the journal when the gate broke off is somebody's way back.
+            let known = {
+                let mut t = flow.tail.lock().await;
+                match t.poll() {
+                    Ok(_) => t.points.iter().flat_map(|p| virt::each(&p.id)).map(str::to_string).collect(),
+                    Err(_) => return,
+                }
+            };
+            flow.virt.clear_points(&names, &known).await;
             flow.virt.clear_networks(names.iter().filter(|name| !there.iter().any(|(_, n)| n == *name))).await;
         }
     }
@@ -830,33 +848,46 @@ impl Flow {
     /// holds exactly the requests numbered below the one it names. `own` tells that nobody asked to keep it.
     pub async fn point(&self, own: bool, to: &Say) -> Res<Value> {
         self.warm_up().await;
-        let (mut taken, mut held) = self.gate.hold(|| self.take(own, HASTY)).await;
-        if self.gave_way(&taken, &held).await {
-            let (again, for_it) = self.gate.hold(|| self.take(own, PATIENT)).await;
-            self.gave_way(&again, &for_it).await;
-            (taken, held) = (again, if for_it.whole() > held.whole() { for_it } else { held });
+        let name = self.name_for("point")?;
+        let (mut taken, mut held) = self.gate.hold(|| self.take(&name, own, HASTY)).await;
+        if self.settled(&name, &taken).await {
+            say(to, gave_way(&held));
+            if self.write_out(&self.gate.upstream()).await.is_ok() {
+                let name = self.name_for("point")?;
+                let (again, for_it) = self.gate.hold(|| self.take(&name, own, PATIENT)).await;
+                self.settled(&name, &again).await;
+                (taken, held) = (again, if for_it.whole() > held.whole() { for_it } else { held });
+            }
         }
         let (p, held_ms) = (taken.map_err(|t| t.why)?, held.whole().as_secs_f64() * 1e3);
         say(to, format!("point {} holds every request below {}; visitors waited {held_ms:.0} ms for it", p.id, p.next));
         Ok(json!({"point": p.id, "next": p.next, "at": p.at, "held_ms": held_ms}))
     }
 
-    /// Clears away what is left of a point that was not taken, now that the gate is open again. When that was only for
-    /// want of time, has virtax write out what it has to, and gives whether the next one will be quick.
-    async fn gave_way(&self, taken: &Result<Point, Untaken>, held: &Held) -> bool {
-        let Err(untaken) = taken else { return false };
-        self.virt.discard(&untaken.name).await;
-        if !untaken.hurried {
-            return false;
+    /// A name that nothing in virtax ever had, written down until it is known what becomes of it.
+    fn name_for(&self, what: &str) -> Res<String> {
+        let name = {
+            let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
+            *last = (*last + 1).max((gate::now() * 1e3) as u64);
+            format!("{}-{what}-{last}", self.name)
+        };
+        self.virt.passes(&name)?;
+        Ok(name)
+    }
+
+    /// Called when the gate is open again: a point that is in the journal stays, and what is left of one that was not
+    /// taken goes. Gives whether that one was only given too little time.
+    async fn settled(&self, name: &str, taken: &Result<Point, Untaken>) -> bool {
+        match taken {
+            Ok(_) => _ = self.virt.keep(name),
+            Err(_) => self.virt.discard(name).await,
         }
-        let waited = held.whole().as_secs_f64();
-        eprintln!("uchron: a point gave way to visitors after {waited:.1} s: virtax writes out memory, and they go on");
-        self.write_out(&self.gate.upstream()).await.is_ok()
+        taken.as_ref().is_err_and(|untaken| untaken.hurried)
     }
 
     /// Has virtax write out all that is not in its pool yet of a machine's memory. Nobody waits for it.
     async fn write_out(&self, up: &Upstream) -> Res<()> {
-        self.virt.warm_up(&up.id, &format!("{}-warming-{}", self.name, self.gate.next_number())).await
+        self.virt.warm_up(&up.id, &self.name_for("warming")?).await
     }
 
     /// Before the first point of a machine: has virtax write out all of its memory while the gate is open. Then nobody waits
@@ -870,6 +901,9 @@ impl Flow {
             Ok(points) => points.iter().any(|p| p.of == Some(up.is())),
             Err(_) => return, // whoever takes the point will say why
         };
+        if !matches!(self.full().await, Ok(None)) {
+            return;
+        }
         if !known && self.run_of(&up.name).is_none() {
             let began = Instant::now();
             match self.write_out(&up).await {
@@ -885,7 +919,7 @@ impl Flow {
     }
 
     /// Called only while the gate is held, for no longer than `limit`.
-    async fn take(&self, own: bool, limit: Duration) -> Result<Point, Untaken> {
+    async fn take(&self, name: &str, own: bool, limit: Duration) -> Result<Point, Untaken> {
         // Asked only now: a swap may have put another machine there while the gate was still open.
         let (up, next, began) = (self.gate.upstream(), self.gate.next_number(), Instant::now());
         let told = up.clock.read_at_once().await;
@@ -893,23 +927,18 @@ impl Flow {
         if told.is_some() {
             up.clock.point_at_once(true).await;
         }
-        let name = format!("{}-point-{next}", self.name);
-        let id = self.virt.capture(limit, &up.id, &name).await;
+        let id = self.virt.capture(limit, &up.id, name).await;
         if told.is_some() {
             up.clock.point_at_once(false).await;
         }
         let hurried = limit < PATIENT && began.elapsed() >= limit;
         let id = match id {
             Ok(id) => id,
-            Err(why) => return Err(Untaken { name, why, hurried }),
+            Err(why) => return Err(Untaken { why, hurried }),
         };
         if let Err(e) = self.gate.journal().point(&id, next, at, own) {
             // Nobody could ever tell what it holds.
-            return Err(Untaken {
-                name,
-                why: format!("the point could not be written down: {e}").into(),
-                hurried: false,
-            });
+            return Err(Untaken { why: format!("the point could not be written down: {e}").into(), hurried: false });
         }
         let tokens = Arc::new(up.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone());
         Ok(Point { id, next, at, own, of: Some(up.is()), tokens, ..Default::default() })
@@ -1023,22 +1052,34 @@ impl Flow {
 
     /// For as long as the gate runs: takes a point when one is due, and lets go of those that have had their time.
     /// Visitors wait while a point is taken, up to half a minute when it fails, so a failed one is not tried again
-    /// before the next is due.
+    /// before the next is due. One that gave way to them is, as soon as virtax has written out what it had to. No flow has
+    /// to wait for that either.
     pub async fn keep_points(&self, plan: Plan) {
         let every = plan.every.unwrap_or(AGAIN);
         let mut tick = tokio::time::interval(every.min(LOOK));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last: Option<(String, Instant)> = None;
-        let (mut missed, mut not_before) = (0, Instant::now());
+        let (mut tries, mut not_before) = (Tries::default(), Instant::now());
         loop {
             tick.tick().await;
-            let Ok(_still) = self.points.try_lock() else { continue }; // a flow needs them as they are
             if Instant::now() < not_before {
                 continue;
             }
-            let before = missed;
-            let (why, pause) = match self.tend(&plan, &mut last, &mut missed).await {
-                Ok(None) if missed > before => (None, every.min(SOON)),
+            if plan.every.is_some() {
+                self.warm_up().await;
+            }
+            let Ok(still) = self.points.try_lock() else { continue }; // a flow needs them as they are
+            let (noisy, gave) = (tries.noisy, tries.gave_way);
+            let looked = self.tend(&plan, &mut last, &mut tries).await;
+            drop(still);
+            if let Some(name) = tries.unfinished.take() {
+                self.virt.discard(&name).await;
+                if tries.gave_way > gave {
+                    let _ = self.write_out(&self.gate.upstream()).await;
+                }
+            }
+            let (why, pause) = match looked {
+                Ok(None) if tries.noisy > noisy => (None, every.min(SOON)),
                 Ok(None) => (None, Duration::ZERO),
                 Ok(why) => (why, every.min(AGAIN)),
                 Err(e) => (Some(format!("no point is taken: {e}")), every),
@@ -1049,7 +1090,7 @@ impl Flow {
     }
 
     /// One look at the points. What it gives is what is wrong with them.
-    async fn tend(&self, plan: &Plan, last: &mut Option<(String, Instant)>, missed: &mut u32) -> Res<Option<String>> {
+    async fn tend(&self, plan: &Plan, last: &mut Option<(String, Instant)>, tries: &mut Tries) -> Res<Option<String>> {
         let (points, asked) = {
             let mut t = self.tail.lock().await;
             t.poll()?;
@@ -1091,19 +1132,32 @@ impl Flow {
         if let Some(full) = self.full().await? {
             return Ok(Some(format!("no point is taken: {full}")));
         }
-        self.warm_up().await;
-        let (patience, limit) = if *missed < SHY { (QUIET[0], HASTY) } else { (QUIET[1], PATIENT) };
-        let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(true, limit)).await else {
-            *missed += 1;
+        let patience = QUIET[usize::from(tries.noisy >= SHY)];
+        let limit = if tries.gave_way < YIELDS { HASTY } else { PATIENT };
+        let name = self.name_for("point")?;
+        let Some((taken, held)) = self.gate.hold_if_quiet(patience, || self.take(&name, true, limit)).await else {
+            let _ = self.virt.keep(&name); // there is no such point
+            tries.noisy += 1;
             let long = "no point is taken: a request that takes long keeps the gate from closing for it";
-            return Ok(stays.or_else(|| (*missed > SHY).then(|| long.into())));
+            return Ok(stays.or_else(|| (tries.noisy > SHY).then(|| long.into())));
         };
-        if self.gave_way(&taken, &held).await {
-            *missed += 1;
-            return Ok(stays);
-        }
-        *missed = 0;
-        let (p, held_ms) = (taken.map_err(|t| t.why)?, held.whole().as_secs_f64() * 1e3);
+        tries.noisy = 0;
+        let p = match taken {
+            Ok(p) => p,
+            Err(untaken) => {
+                tries.unfinished = Some(name);
+                if untaken.hurried {
+                    tries.gave_way += 1;
+                    eprintln!("uchron: {}", gave_way(&held));
+                    return Ok(stays);
+                }
+                tries.gave_way = 0;
+                return Err(untaken.why);
+            }
+        };
+        tries.gave_way = 0;
+        let _ = self.virt.keep(&name);
+        let held_ms = held.whole().as_secs_f64() * 1e3;
         eprintln!("uchron: point {} of {}; visitors waited {held_ms:.0} ms", p.id, points::shown(p.at));
         Ok(stays)
     }
@@ -1161,7 +1215,10 @@ impl Flow {
                 false => None,
             };
             let turned = match &ran {
-                Ok(v) if !untrusted && !v.swapped => self.other_second(&mut seconds, &ask, &birth, &candidate).await,
+                Ok(v) if !untrusted && !v.swapped && held_against(&ask, &unpatched, &candidate).against.is_empty() => {
+                    let odd = candidate.odd(&ask.accept).first().copied();
+                    self.other_second(&mut seconds, &birth, odd).await
+                }
                 _ => None,
             };
             let mut again = without.or(turned).or_else(|| (in_step == 0 && early).then(|| AGAIN_SLOWLY.to_string()));
@@ -1226,22 +1283,15 @@ impl Flow {
         ))
     }
 
-    /// Why it may be worth to replay once more, when only the unpatched twins agree on a code: a second turned while the
-    /// machine was at a write, and they did it in the wrong one.
-    async fn other_second(
-        &self,
-        seconds: &mut Seconds,
-        ask: &PatchAsk,
-        birth: &Birth,
-        patched: &Twin,
-    ) -> Option<String> {
-        let odd = *odd(ask, patched).first()?;
-        let turned = self.tail.lock().await.turned(birth.next, odd);
-        let no = seconds.next(odd, &turned)?;
+    /// Why it may be worth to replay once more, when the unpatched twins agree on a code at request `odd`, and it is not
+    /// the machine's: a second turned while that was at a write, and they did it in the wrong one.
+    async fn other_second(&self, seconds: &mut Seconds, birth: &Birth, odd: Option<u64>) -> Option<String> {
+        let turned = self.tail.lock().await.turned(birth.next, odd?);
+        let no = seconds.next(odd?, &turned)?;
         Some(format!(
-            "a second turned while {} was at request {no}, and a code in the answer to request {odd} shows that the twins did \
-             it in the wrong one: once more, in the other",
-            birth.up.name
+            "a second turned while {} was at request {no}, and a code in the answer to request {} shows that the twins did it \
+             in the wrong one: once more, in the other",
+            birth.up.name, odd?
         ))
     }
 

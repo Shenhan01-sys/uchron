@@ -404,6 +404,14 @@ pub fn text(r: &Value) -> String {
             numbers(&left)
         ));
     }
+    let moved: Vec<u64> = r["other_second"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if !moved.is_empty() {
+        out.push(format!(
+            "  second   one turned while the machine was at {}. This is the replay on the other side of it, for on the \
+             first the unpatched twins made a code that was not the machine's",
+            numbers(&moved)
+        ));
+    }
     let hasty: Vec<u64> = r["in_haste"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     if !hasty.is_empty() {
         out.push(format!(

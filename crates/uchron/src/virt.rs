@@ -125,7 +125,7 @@ pub fn open_as(shut: WaysOut, theirs: &WaysOut) -> WaysOut {
 }
 
 /// The machines, or the points, that this id is of.
-fn each(id: &str) -> impl Iterator<Item = &str> {
+pub fn each(id: &str) -> impl Iterator<Item = &str> {
     id.split(AND)
 }
 
@@ -376,9 +376,11 @@ impl Virt {
     }
 
     /// Lets go of what there is of a point that was not taken. virtax may still be at it, and then this takes a while:
-    /// nobody should have to wait for it.
+    /// nobody should have to wait for it. Its name stays written down when that fails, for the next gate to try.
     pub async fn discard(&self, name: &str) {
-        self.clear_points(&self.called(name).into_iter().collect()).await;
+        if self.clear_points(&self.called(name).into_iter().collect(), &HashSet::new()).await {
+            let _ = self.keep(name);
+        }
     }
 
     /// Takes a point only to let go of it again. With the first point of a machine all the memory it uses is written out, a
@@ -389,7 +391,6 @@ impl Virt {
             Ok(point) => self.forget_halfway(&point, name).await,
             Err(e) => {
                 self.discard(name).await;
-                self.keep(name)?;
                 Err(e)
             }
         }
@@ -401,7 +402,6 @@ impl Virt {
         let point = self.capture(CLEAR, twin, name).await;
         if point.is_err() {
             self.discard(name).await;
-            self.keep(name)?;
         }
         point
     }
@@ -412,8 +412,8 @@ impl Virt {
         self.keep(name)
     }
 
-    /// Writes down that what is called this is only there for a flow.
-    fn passes(&self, name: &str) -> io::Result<()> {
+    /// Writes down that what is called this is only there for a flow, or not known to anybody yet.
+    pub fn passes(&self, name: &str) -> io::Result<()> {
         let ours = self.called(name);
         self.passing.change(|names| {
             names.extend(ours);
@@ -421,13 +421,14 @@ impl Virt {
         })
     }
 
-    /// Lets go of points of twins that nobody needs any more.
-    pub async fn clear_points(&self, names: &BTreeSet<String>) {
-        for p in self.client.points().list().await.unwrap_or_default() {
-            if names.contains(&p.name) {
-                let _ = self.forget(p.id.as_ref()).await;
-            }
+    /// Lets go of points that nobody needs any more, but for those that are known. Gives whether all of them are gone.
+    pub async fn clear_points(&self, names: &BTreeSet<String>, known: &HashSet<String>) -> bool {
+        let Ok(there) = within(CLEAR, "the list of points", self.client.points().list()).await else { return false };
+        let mut gone = true;
+        for p in there.iter().filter(|p| names.contains(&p.name) && !known.contains(p.id.as_ref())) {
+            gone &= self.forget(p.id.as_ref()).await.is_ok();
         }
+        gone
     }
 
     /// Every point virtax has that a machine can be born from.

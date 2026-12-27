@@ -36,7 +36,8 @@ the patch's doing.**
 - A code may be made of the second in which something was written, as a commit's hash is. The twins' clocks are held in
   that second. When a second turned while the machine was at a write, nobody saw on which side it did its work. If both
   unpatched twins then make the same code, and it is not the machine's, they took the wrong side. Where the patched one
-  makes a third, everything is replayed once more on the other side before anything is said about the patch.
+  makes a third, the patch does not go in. When nothing else speaks against it, everything is replayed once more on the
+  other side, and that decides.
 
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.

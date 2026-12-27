@@ -12,9 +12,11 @@
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
   or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
-- **Check every code without `--attack`.** A second may turn while the machine writes a code that is made of the time.
-  Two unpatched twins find that out together, and without `--attack` there is only one. It then takes that code, and
-  those made of it later, for drawn ones, and a patch that spoils nothing but these is not noticed.
+- **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take
+  the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
+  made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
+  Uchron then takes such a code, and those made of it later, for drawn ones. It does not notice a patch that spoils
+  nothing else.
 - **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
   honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
   who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody

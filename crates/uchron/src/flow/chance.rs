@@ -656,6 +656,8 @@ struct Outcome {
     slowly: bool,
     /// How often it was all done once more with a write in another second.
     moved: usize,
+    /// Whether it was refused for something else, and some codes were not looked into.
+    untold: bool,
     /// How many pages were read while somebody wrote, how many came after a write and saw nothing of it, and how many
     /// came before one and saw it.
     beside: [usize; 3],
@@ -813,10 +815,12 @@ async fn history(seed: u64) -> Outcome {
             }
             slowly = true;
         };
-        // A flow moves one of the writes that a second turned in, and does it all once more.
-        let odd = odd(&ask, &candidate).first().copied();
+        // When nothing else speaks against the patch, a flow moves one of the writes that a second turned in, and does it
+        // all once more.
+        let odd = candidate.odd(&ask.accept).first().copied();
         let turned = tail.lock().await.turned(0, odd.unwrap_or(0));
-        if odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
+        let refused = !held_against(&ask, &unpatched, &candidate).against.is_empty();
+        if refused || odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
             break (unpatched, candidate, judged);
         }
         moved += 1;
@@ -824,7 +828,7 @@ async fn history(seed: u64) -> Outcome {
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, heard, slowly, moved, beside, wrong: Vec::new() };
+    let mut out = Outcome { patch, fine, heard, slowly, moved, untold: false, beside, wrong: Vec::new() };
     if !early.is_empty() {
         out.wrong
             .push(format!("every visitor gave the shop its time, and the witness differed for a moment: {early:?}"));
@@ -862,7 +866,11 @@ async fn history(seed: u64) -> Outcome {
     // News that came too early are looked into only when they alone speak against the patch.
     let moot = |no: &&u64| !fine && matches!(acts[**no as usize].1, Act::News);
     let extra: Vec<String> = blamed.difference(&maybe).filter(|no| !moot(no)).map(told).collect();
-    let missed: Vec<String> = wrong.difference(&blamed).map(told).collect();
+    // From there on uchron says itself that it cannot tell which codes are right.
+    let untold = candidate.odd(&ask.accept).first().copied();
+    out.untold = untold.is_some();
+    let missed = wrong.difference(&blamed).filter(|no| untold.is_none_or(|odd| **no < odd));
+    let missed: Vec<String> = missed.map(told).collect();
     let by_luck = by_chance || matches!(patch, Patch::Wavers | Patch::Shuffles | Patch::Stale);
     if !extra.is_empty() && !by_luck || !missed.is_empty() && !lucky {
         out.wrong.push(format!("blamed for nothing: {extra:?}; missed: {missed:?}"));
@@ -891,21 +899,22 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         })
     });
     let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
-    let (mut beside, mut moved) = ([0; 3], [0; 2]);
+    let (mut beside, mut moved, mut untold) = ([0; 3], [0; 2], 0);
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
         heard[0] += usize::from(o.heard);
         heard[1] += usize::from(o.slowly);
         moved[usize::from(o.fine)] += o.moved;
+        untold += usize::from(o.untold);
         beside.iter_mut().zip(o.beside).for_each(|(all, one)| *all += one);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
     let took = began.elapsed().as_secs_f64();
     println!(
         "{} histories in {took:.0} s, {heard:?} with a second witness and a second try, {moved:?} times once more in another \
-         second for bad patches and for good ones, {beside:?} pages read beside a \
-         write, before it although they came later, and behind it although they came earlier; [refused, fine]: {kinds:?}",
+         second for bad patches and for good ones, {untold} refused with codes that nobody looked into, {beside:?} pages \
+         read beside a write, before it although they came later, and behind it although they came earlier; [refused, fine]: {kinds:?}",
         seeds.len()
     );
     assert!(beside[1].min(beside[2]) >= seeds.len() / 4, "too few pages were read beside a write: {beside:?}");

@@ -112,11 +112,11 @@ impl Flow {
     /// It clears nothing away when it fails: that is for [`Flow::clear`].
     pub async fn sit(self: &Arc<Self>, mut ask: PatchAsk, turn: Turn, to: &Say) -> Res<(Exam, Value)> {
         let Turn { mut one, run: first } = turn;
-        let (mut run, mut in_step, mut doubts) = (first, 0, self.doubts());
+        let (mut run, mut in_step, mut doubts, mut seconds) = (first, 0, self.doubts(), Seconds::default());
         loop {
             let (birth, mut twins) = {
                 let _points = self.points.lock().await;
-                let birth = self.prepare(&ask, in_step, &doubts, &Seconds::default(), to).await?;
+                let birth = self.prepare(&ask, in_step, &doubts, &seconds, to).await?;
                 *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
                 say(to, format!("three twins are born from {}, each shut in by itself", birth.point));
                 let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;
@@ -131,10 +131,17 @@ impl Flow {
             let secrets = Default::default();
             let mut exam =
                 Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
-            match exam.begin(to).await {
+            let why = match exam.begin(to).await {
                 Ok(brief) => {
-                    self.settle(&doubts);
-                    return Ok((exam, brief));
+                    // Every patch is held against these twins, so they had better write in the right second.
+                    let odd = exam.unpatched.control.made_otherwise();
+                    match self.other_second(&mut seconds, &exam.birth, odd).await {
+                        Some(why) => why,
+                        None => {
+                            self.settle(&doubts);
+                            return Ok((exam, brief));
+                        }
+                    }
                 }
                 Err(e) if e.to_string().starts_with(UNTRUSTED) => {
                     let without = self.doubt_arrival(&mut doubts, &exam.birth, &exam.unpatched.control).await;
@@ -145,15 +152,16 @@ impl Flow {
                     if why == AGAIN_SLOWLY {
                         in_step = exam.until;
                     }
-                    say(to, why);
-                    let without = exam.unpatched.without.as_ref().map(|w| &w.id);
-                    let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
-                    join_all(gone.map(|id| self.remove(id))).await;
-                    ask = PatchAsk { from: Start::Id(exam.birth.point), ..exam.ask };
-                    (one, run) = (exam._one, self.next_run());
+                    why
                 }
                 Err(e) => return Err(e),
-            }
+            };
+            say(to, why);
+            let without = exam.unpatched.without.as_ref().map(|w| &w.id);
+            let gone = [&exam.unpatched.control.id, &exam.workbench.id].into_iter().chain(without);
+            join_all(gone.map(|id| self.remove(id))).await;
+            ask = PatchAsk { from: Start::Id(exam.birth.point), ..exam.ask };
+            (one, run) = (exam._one, self.next_run());
         }
     }
 }

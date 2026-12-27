@@ -250,9 +250,9 @@ pub struct Shown {
     paired: AtomicBool,
     /// The original's codes for which the witness told others, since a second turned in the middle of a write.
     made: Slot<HashMap<Vec<u8>, Made>>,
-    /// The labels of codes that are drawn anew for certain: no second had turned yet, or no attack was spared, and still
-    /// they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
-    drawn: Slot<HashSet<Vec<u8>>>,
+    /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
+    /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
+    drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
 }
 
 /// What the witness told in place of a code, and first at which request. When the other unpatched twin tells the same, the
@@ -261,6 +261,8 @@ struct Made {
     now: Vec<u8>,
     label: Vec<u8>,
     no: u64,
+    target: String,
+    marks: Vec<String>,
     by_both: bool,
 }
 
@@ -372,6 +374,16 @@ impl Shown {
 
     fn made(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<u8>, Made>> {
         self.made.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn: on this
+    /// kind of page, or on so many that it is so on all of them.
+    fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
+        let (made, drawn) = (self.made(), self.drawn.lock().unwrap_or_else(|e| e.into_inner()));
+        let is_drawn = |m: &Made| {
+            drawn.get(&m.label).is_some_and(|on| on.len() >= EVERYWHERE || on.contains(&report::kind(&m.target)))
+        };
+        made.iter().filter(|(_, m)| m.by_both && !is_drawn(m)).filter_map(|(was, m)| wanted(was, m)).collect()
     }
 
     fn has(all: &Slot<HashSet<Vec<u8>>>, one: &[u8]) -> bool {
@@ -557,7 +569,7 @@ pub struct Twin {
     left_out: Arc<BTreeSet<u64>>,
     /// Where the clock is held for writes in the middle of which a second turned, when that was found out.
     seconds: Arc<BTreeMap<u64, f64>>,
-    /// Whether it came past such a write.
+    /// Whether it came past a write in which one may have turned.
     turned: bool,
     /// Reads that nobody needs of this twin. It is never asked them.
     idle: Arc<BTreeSet<u64>>,
@@ -1055,7 +1067,7 @@ impl Twin {
                     Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
                     Ok(()) => {
                         if new {
-                            self.made(&code, rec.no);
+                            self.made(&code, rec);
                         }
                         if self.strict {
                             self.show(code.was, code.label);
@@ -1101,14 +1113,19 @@ impl Twin {
     }
 
     /// Remembers a name of the witness for as long as the other unpatched twin may have the same one.
-    fn made(&self, code: &Code, no: u64) {
+    fn made(&self, code: &Code, rec: &Record) {
         let Some(shown) = self.shown.as_ref().filter(|s| s.paired.load(SeqCst)) else { return };
         let (Code { was, now, .. }, label) = (code, code.label.clone().unwrap_or_default());
-        let drawn = |label| _ = shown.drawn.lock().unwrap_or_else(|e| e.into_inner()).insert(label);
+        let target = &rec.request.target;
+        let drawn = |label| {
+            let mut drawn = shown.drawn.lock().unwrap_or_else(|e| e.into_inner());
+            drawn.entry(label).or_default().insert(report::kind(target));
+        };
         if self.strict && !self.turned {
             drawn(label);
         } else if self.strict {
-            shown.made().insert(was.clone(), Made { now: now.clone(), label, no, by_both: false });
+            let (now, target, marks) = (now.clone(), target.clone(), marks(&rec.request));
+            shown.made().insert(was.clone(), Made { now, label, no: rec.no, target, marks, by_both: false });
         } else if self.role == SPARED {
             let mut made = shown.made();
             match made.get_mut(was) {
@@ -1124,14 +1141,22 @@ impl Twin {
         }
     }
 
-    /// The first requests at which both unpatched twins told a code that is not the original's, and this one a third.
-    pub fn odd(&self) -> BTreeSet<u64> {
+    /// The first requests at which both unpatched twins told a code that is not the original's, and this one a third. Not
+    /// those that one of the rules names.
+    pub fn odd(&self, accept: &[Rule]) -> BTreeSet<u64> {
         let Some(shown) = &self.shown else { return BTreeSet::new() };
-        let (names, made) = (self.own_names(), shown.made());
-        let other = |(was, m): &(&Vec<u8>, &Made)| {
-            m.by_both && names.mine().get(*was).is_some_and(|now| *now != m.now) && !Shown::has(&shown.drawn, &m.label)
+        let names = self.own_names();
+        let other = |was: &Vec<u8>, m: &Made| {
+            let named = accept.iter().any(|r| r.names(m.no, &m.target, &m.marks));
+            (names.mine().get(was).is_some_and(|now| *now != m.now) && !named).then_some(m.no)
         };
-        made.iter().filter(other).map(|(_, m)| m.no).collect()
+        shown.made_by_both(other).into_iter().collect()
+    }
+
+    /// The first request at which both unpatched twins told a code that is not the original's, whatever the patched one
+    /// told.
+    pub fn made_otherwise(&self) -> Option<u64> {
+        self.shown.as_ref()?.made_by_both(|_, m| Some(m.no)).into_iter().min()
     }
 
     /// Takes out what is no difference for this twin: what is made anew, and what only stands in another order. `page` is
@@ -1738,7 +1763,7 @@ impl Twin {
                 continue;
             }
             if names.learn(was.clone(), now.clone(), rec.no).is_ok() {
-                self.made(&code, rec.no);
+                self.made(&code, rec);
                 if self.strict {
                     self.show(code.was, code.label);
                 }
@@ -1984,7 +2009,8 @@ impl Twin {
     async fn alone(&mut self, rec: &Record, window: &Window, before: Option<Told>) -> io::Result<()> {
         self.set_clock(self.held(rec)).await?;
         self.at_write = (self.passes_on.is_some() && rec.writes).then_some(rec.no);
-        self.turned |= rec.writes && rec.turned() > 0.0;
+        // Of one that was never answered nobody knows how long it took.
+        self.turned |= rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown);
         let told = self.ask(rec, window).await;
         self.at_write = None;
         self.count(rec.no, &told);

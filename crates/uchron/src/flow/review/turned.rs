@@ -68,7 +68,7 @@ async fn examined_of(name: &str, [machine, copy, patched]: [Rules; 3], tries: us
         assert!(unpatched.control.changed.is_empty(), "the witness is not believed: {:?}", told(&unpatched.control));
         unpatched.know(&ask, &mut candidate).await;
         let judged = verdict(&ask, &unpatched, &candidate);
-        let odd = odd(&ask, &candidate).first().copied();
+        let odd = candidate.odd(&ask.accept).first().copied();
         let turned = day.tail.lock().await.turned(0, odd.unwrap_or(0));
         if replays == tries || odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
             return (judged.against, judged.unexpected.into_keys().collect(), replays);
@@ -113,4 +113,27 @@ async fn codes_that_two_copies_of_a_program_draw_alike_are_not_held_against_a_go
     let closes: Rules = |shop, req| draws(shop, req, true, 500);
     let (against, _, replays) = examined_of("drawn", [machine, copy, closes], 9).await;
     assert_eq!((against.len(), replays), (0, 1), "{against:?}");
+}
+
+/// Whoever says that receipts may change means all that is told of them, by whatever rule it is said.
+#[tokio::test]
+async fn a_code_on_a_page_that_somebody_accepts_does_not_stop_a_patch() {
+    let day = Day::new("accepted-code");
+    let shown = Shown::from(0);
+    let mut machine = Shop { now: TURN as i64 - 1, ..Shop::default() };
+    day.asks_at(0, TURN - 0.02, "/order", "x", false);
+    let answer = sold(&mut machine, &request("POST", "/order"));
+    day.journal.answer(0, Some(TURN + 0.03), 0.0, &answer, None);
+    let spoils: Rules = |shop, req| sells(shop, req, false, "spoilt");
+    let (until, shops) = (day.whole().await, [open(sold).await, open(sold).await, open(spoils).await]);
+    let twin =
+        |role, shop: &Open| Twin::new(role, role.into(), String::new(), shop.addr, shop.clock, 0).going_by(&shown);
+    let spared = twin("without", &shops[1]).sparing(ask("none").spared());
+    let mut twins = [twin("control", &shops[0]).strict(), spared, twin("candidate", &shops[2])];
+    for twin in &mut twins {
+        twin.catch_up(&day.tail, until).await.unwrap();
+    }
+    let odd = |accept: &str| twins[2].odd(&Rule::parse(accept).unwrap()).into_iter().collect::<Vec<u64>>();
+    assert_eq!((odd("none"), odd("0"), odd("path:/order"), odd("path:/other")), (vec![0], vec![], vec![], vec![0]));
+    assert_eq!(twins[0].made_otherwise(), Some(0), "an exam sees it before there is any patch");
 }
