@@ -383,7 +383,7 @@ fn ask(accept: &str) -> PatchAsk {
         inside: None,
         at_once: 4,
         anew: false,
-        beside: None,
+        baseline: None,
     }
 }
 

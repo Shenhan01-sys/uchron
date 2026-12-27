@@ -53,7 +53,7 @@ usage:
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
-                         [--beside COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
+                         [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
   uchron audit <machine> --updates FOLDER [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
@@ -115,8 +115,8 @@ otherwise than it was, so leave out those that did no harm. If one is answered a
 in --accept as well: then only what it left behind is looked at. What follows from the attack never having
 happened then needs no --accept.
 
---beside names what has to be done along with the patch and is none of it, such as starting a service again. It runs in a
-twin nobody patched, before the replay, and what comes of it there needs no --accept. The files of --with are there as well.
+--baseline names what has to be done along with the patch and is none of it, such as starting a service again. It runs in
+a twin nobody patched, before the replay, and what comes of it there needs no --accept. The files of --with are there as well.
 
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
 attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
@@ -173,6 +173,7 @@ const WATCHING: [&str; 13] = [
     "keep-all",
     "keep-daily",
 ];
+const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
 const MENDING: [&str; 10] = ["attack", "agent", "from", "accept", "with", "in", "tries", "looks", "json", "at-once"];
 
 struct Args {
@@ -707,13 +708,12 @@ fn asking(a: &Args) -> Res<Value> {
     Ok(json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
         "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with, "in": a.flag("in"),
-        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?, "beside": a.flag("beside"),
+        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?, "baseline": a.flag("baseline"),
     }))
 }
 
 async fn patch(raw: &[String]) -> Res<()> {
-    let known = ["from", "attack", "accept", "swap", "with", "beside", "in", "at-once", "anew", "json"];
-    let a = Args::parse(raw, &known, 1, true)?;
+    let a = Args::parse(raw, &PATCHING, 1, true)?;
     let machine = a.word(0, "machine")?;
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
@@ -794,7 +794,7 @@ async fn audit(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
     let folder = a.flag("updates").ok_or("audit needs --updates FOLDER, with the .deb files of the updates in it")?;
-    let (mut files, updates) = audit::packages(Path::new(folder))?;
+    let updates = audit::updates(Path::new(folder))?;
     let data = a.data(machine);
     let mut line = control::Line::open(&data.join("control.sock")).await?;
     let mut ask = asking(&a)?;
@@ -806,8 +806,6 @@ async fn audit(raw: &[String]) -> Res<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let script = std::fs::canonicalize(&dir)?.join(audit::SCRIPT_NAME);
     std::fs::write(&script, audit::SCRIPT)?;
-    files.push(script);
-    ask["with"] = json!(files);
     let mut patch = format!("uchron patch {machine}");
     for flag in ["data", "in", "at-once"] {
         if let Some(v) = a.flag(flag) {
@@ -815,7 +813,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         }
     }
     let looks = a.flag("looks").unwrap_or("10").parse::<usize>()?;
-    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, patch };
+    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
     let rehearse =
         async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
     let mut r = audit::audit(&plan, rehearse).await?;
@@ -832,7 +830,8 @@ async fn audit(raw: &[String]) -> Res<()> {
         ask["attack"] = json!(roots.join(","));
         ask["command"] = json!("true");
         ask["with"] = json!([]);
-        let (updates, dir) = (plan.updates.clone(), std::fs::canonicalize(&dir)?);
+        let updates = plan.updates.all.iter().map(|u| u.name.clone()).collect();
+        let dir = std::fs::canonicalize(&dir)?;
         let asked = explain::Plan { ask, updates, agent: agent.to_string(), looks, dir };
         r["agent"] = explain::explain(&mut line, &asked).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
@@ -850,6 +849,34 @@ mod tests {
 
     fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
         Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)
+    }
+
+    /// The command that an audit ends with is for somebody to copy: a shell and `uchron patch` have to take it as meant.
+    #[tokio::test]
+    async fn the_line_that_an_audit_ends_with_is_one_that_uchron_takes() {
+        let restart = "svc 'nginx' && svc php";
+        let plan = audit::Plan {
+            ask: json!({"from": "pnt_1", "accept": "change:it's=>its,path:/x", "attack": "none"}),
+            restart: Some(restart.into()),
+            updates: audit::Updates {
+                all: vec![audit::Update { name: "a".into(), files: vec!["/u/it's a.deb".into()], note: None }],
+                ..Default::default()
+            },
+            script: "/a/uchron-update.sh".into(),
+            patch: format!("uchron patch shop --data {}", quoted("/tmp/a b")),
+        };
+        let r = json!({"run": 1, "fine": true, "point": "pnt_1", "patch": {"exit": 0, "said": ""}, "candidate": {"replayed": 9}});
+        let line = audit::audit(&plan, async |_| Ok(r.clone())).await.unwrap()["put_in"].as_str().unwrap().to_string();
+        let shell = format!("set -- {line}\nfor word; do printf '%s\\0' \"$word\"; done");
+        let words = std::process::Command::new("sh").args(["-c", &shell]).output().unwrap().stdout;
+        let words: Vec<String> = String::from_utf8(words).unwrap().split_terminator('\0').map(String::from).collect();
+        assert_eq!(words[..3], ["uchron", "patch", "shop"]);
+        let a = Args::parse(&words[2..], &PATCHING, 1, true).map_err(|e| e.to_string()).unwrap();
+        let again = format!("UCHRON_RESTART={} sh uchron-update.sh again", quoted(restart));
+        assert_eq!((a.flag("baseline"), a.flag("data")), (Some(again.as_str()), Some("/tmp/a b")), "{line}");
+        assert_eq!(a.flag("with"), Some("/u/it's a.deb\n/a/uchron-update.sh"));
+        assert_eq!((a.flag("accept"), a.flag("swap")), (Some("change:it's=>its,path:/x"), Some("")));
+        assert_eq!(a.rest, [format!("UCHRON_RESTART={} sh uchron-update.sh", quoted(restart))]);
     }
 
     #[test]

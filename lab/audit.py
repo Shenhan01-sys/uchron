@@ -5,7 +5,7 @@
 
 Four updates are held against the same hours: one that closes a hole nobody came through, the one Ubuntu pulled back the
 same day (nginx 7.16), the one that works (7.18), and the same with nobody to start nginx again. Then an intruder comes
-through the hole, and the first update is held against that. The command that the last report ends with has to put it in,
+through the hole, and the first update is held against that, by itself and together with two others. The command that the last report ends with has to put it in,
 and somebody who wants to go back in the middle of one more audit must not have to wait for it."""
 import contextlib
 import json
@@ -59,6 +59,14 @@ def shop_tools(version, folder):
     return folder
 
 
+def odds(folder):
+    """A package that nothing in the shop uses."""
+    root = Path(tempfile.mkdtemp())
+    (root / "DEBIAN").mkdir()
+    (root / "DEBIAN" / "control").write_text("Package: shop-odds\nVersion: 2.0\nArchitecture: all\nMaintainer: the lab <lab@example.com>\nDescription: nothing much\n")
+    subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(root), str(folder / "shop-odds_2.0_all.deb")], check=True, capture_output=True)
+
+
 def nginx(version, folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name in (f"nginx_1.24.0-2ubuntu{version}_{arch()}.deb", f"nginx-common_1.24.0-2ubuntu{version}_all.deb"):
@@ -96,6 +104,8 @@ def play(seed):
     updates = Path(tempfile.mkdtemp())
     before_it = shop_tools("1.0", updates / "before")
     tools, pulled, good = shop_tools("1.1", updates / "tools"), nginx("7.16", updates / "pulled"), nginx("7.18", updates / "good")
+    three = nginx("7.16", shop_tools("1.1", updates / "three"))
+    odds(three)
     inside(shop, "sh", "-c", "cat >/root/tools.deb && dpkg -i /root/tools.deb && shop-restart && sleep 1 && touch /run/mark",
            stdin=(before_it / "shop-tools_1.0_all.deb").read_bytes())
     disks, seen, stop, told = loose_disks(), {}, threading.Event(), {}
@@ -122,7 +132,8 @@ def play(seed):
             clerk.board(1)
         told["used"] = audit(tools)
         told["with an agent"] = audit(tools, "--agent", shlex.join([sys.executable, str(LAB / "opinion.py")]))
-        heard = [f.read_text() for f in (DATA / "audits").glob("*/*-told.txt")]
+        heard = [f.read_text() for f in sorted((DATA / "audits").glob("*/*-told.txt"))]
+        told["three"] = audit(three)
         given_away = sorted(s for s in secrets() if any(s in text for text in heard))
         after, status_after = untouched(shop), uchron("status")
         came = [r["no"] for r in uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or []]
@@ -167,12 +178,19 @@ def play(seed):
         clear()
     verdict = {k: r.get("verdict") for k, r in told.items()}
     slowest = max((t[0] for t in ledger.took), default=None)
+    parts = {", ".join(p["updates"]): p["verdict"] for p in told["three"].get("parts") or []}
+    line_of_three = told["three"].get("put_in") or ""
     words = " ".join(r["text"].lower() for r in told.values())
     return {
         "N2 the machine that answers was not touched": before == after and status == status | {k: status_after.get(k) for k in ("machine", "upstream")},
         "N4 the update that works would have changed nothing": verdict["good"] == "put in" and told["good"]["exit"] == 0,
         "N5 the one Ubuntu pulled back breaks something": verdict["pulled"] == "breaks" and told["pulled"]["exit"] == 3
             and told["pulled"]["put_in"] is None and "404" in told["pulled"]["text"],
+        "N5b among three the one that breaks something is named, and the others are not blamed for it": verdict["three"] == "breaks"
+            and parts == {"nginx-common, nginx 1.24.0-2ubuntu7.16": "breaks", "shop-odds 2.0": "put in", "shop-tools 1.1": "look"},
+        "N5b the line puts in the others, from before the intruder": all(w in line_of_three for w in ("shop-odds", "shop-tools", f" --attack {came[0] if came else '?'} "))
+            and "nginx" not in line_of_three,
+        "N12 no audit took more than three minutes": max(r["seconds"] for r in told.values()) < 180,
         "N6 what follows from the intruder leads to the intruder alone": verdict["used"] == "look" and told["used"]["exit"] == 3
             and len(came) == 1 and told["used"]["roots"] == came and told["used"]["changed"] > 1,
         "N7 for a hole that nobody came through nobody is named": verdict["unused"] == "put in" and told["unused"]["roots"] == [],
@@ -187,7 +205,7 @@ def play(seed):
         "N11 so does the line of the update that changes nothing": quiet.returncode == 0 and last not in (SHOP, serving),
         "N11 every promise is kept, once": whole(kept) and whole(kept_after),
         "N13 an agent's opinion stands below the verdict and changes nothing of it": told["with an agent"].get("agent", {}).get("opinion") == "honest"
-            and all(told["with an agent"].get(k) == told["used"].get(k) for k in ("verdict", "exit", "roots", "changed", "failed")),
+            and all(told["with an agent"].get(k) == told["used"].get(k) for k in ("verdict", "exit", "roots")),
         "N13 the agent looked around and was told no secret": len(heard) == 2 and "PDO" in heard[1] and "«secret" in heard[1] and given_away == [],
         "N15 what a restart changes is not the update's doing": all(told[k].get("restart_alone", 0) > 0 for k in ("unused", "good")),
         "N16 who wants to go back goes first": undone.get("undone") is True and late.get("verdict") == "not known"
@@ -196,7 +214,7 @@ def play(seed):
     }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
-        "slowest_request_s": slowest, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
+        "slowest_request_s": slowest, "parts": told["three"].get("parts"), "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
         "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left}
 
 

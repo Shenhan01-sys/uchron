@@ -172,7 +172,7 @@ pub struct PatchAsk {
     pub anew: bool,
     /// What the twin runs that is spared the attack, or, without an attack, one more unpatched twin: starting services
     /// again, say. What comes of that alone is not the patch's doing.
-    pub beside: Option<String>,
+    pub baseline: Option<String>,
 }
 
 impl PatchAsk {
@@ -1248,7 +1248,7 @@ impl Flow {
             let birth = self.prepare(&ask, in_step, &doubts, &seconds, to).await?;
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
-            if !ask.attack.is_empty() || ask.beside.is_some() {
+            if !ask.attack.is_empty() || ask.baseline.is_some() {
                 roles.push("without");
             }
             say(to, format!("{} twins are born from {}, each shut in by itself", roles.len(), birth.point));
@@ -1444,8 +1444,8 @@ impl Flow {
             "other_second": birth.seconds.keys().collect::<Vec<_>>(),
         });
         report["candidate"]["groups"] = json!(report::judged(&judged));
-        if ask.beside.is_some() {
-            report["beside"] = json!({"command": ask.beside, "as_well": judged.undone});
+        if ask.baseline.is_some() {
+            report["baseline"] = json!({"command": ask.baseline, "as_well": judged.undone});
         }
         if !ask.attack.is_empty() {
             let became = |(no, c): (&u64, &Change)| {
@@ -1585,8 +1585,8 @@ impl Flow {
     }
 
     /// Runs in the third twin what is not the patch, but comes with it.
-    async fn beside(&self, ask: &PatchAsk, unpatched: &Unpatched) -> Res<()> {
-        let (Some(command), Some(twin)) = (&ask.beside, &unpatched.without) else { return Ok(()) };
+    async fn run_baseline(&self, ask: &PatchAsk, unpatched: &Unpatched) -> Res<()> {
+        let (Some(command), Some(twin)) = (&ask.baseline, &unpatched.without) else { return Ok(()) };
         let done = self.carry_in(ask, command, &ask.with, twin).await?;
         if done["exit"] != 0 {
             let said = last_chars(done["said"].as_str().unwrap_or(""), SAID);
@@ -1609,6 +1609,9 @@ impl Flow {
         // the patch was in. Only a swap must overtake visitors.
         let ahead = self.complete().await?;
         let race = Race::of(ask.swap, ahead, &[unpatched.next(), unpatched.next(), candidate.next]);
+        if let (Some(_), Some(twin)) = (&ask.baseline, &unpatched.without) {
+            candidate.stand_still(twin).await?;
+        }
         let patched = async {
             let patch = self.put_in(ask, candidate).await.map_err(Stop::Failed)?;
             if patch["exit"] != 0 {
@@ -1622,7 +1625,7 @@ impl Flow {
             Ok(patch)
         };
         let others = async {
-            self.beside(ask, unpatched).await.map_err(Stop::Failed)?;
+            self.run_baseline(ask, unpatched).await.map_err(Stop::Failed)?;
             self.both_keep_up(unpatched, &race).await.map_err(Stop::Failed)
         };
         let patch = match tokio::try_join!(patched, others) {

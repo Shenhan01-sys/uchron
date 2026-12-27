@@ -122,7 +122,7 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         accepting,
         inside: v["in"].as_str().map(str::to_string),
         anew: v["anew"] == true,
-        beside: v["beside"].as_str().map(str::to_string),
+        baseline: v["baseline"].as_str().map(str::to_string),
         at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })

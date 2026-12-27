@@ -952,6 +952,15 @@ impl Twin {
         }
     }
 
+    /// Holds the clocks of both at one moment, while their services are started again: what tells since when it runs then
+    /// tells the same in both. A newborn twin's clock is held too, but wherever the point was taken. Right before the end of
+    /// a second a busy machine runs over it, and after a minute it is today.
+    pub async fn stand_still(&self, other: &Twin) -> io::Result<()> {
+        let now = self.clock.read().await?;
+        let at = now.min(now.floor() + 0.5);
+        tokio::try_join!(self.clock.set(at, true), other.clock.set(at, true)).map(drop)
+    }
+
     /// Sends one request, in this twin's names.
     async fn send(&self, request: &Request) -> Response {
         self.try_to_send(request).await.0
@@ -3034,6 +3043,35 @@ mod tests {
                 assert_eq!(diffs, told);
             }
             assert_eq!(twin.summary()["made_anew"], json!(["every number of KiB"]), "whose number it is was a guess");
+        }
+    }
+
+    #[tokio::test]
+    async fn services_that_are_started_again_in_two_twins_are_so_at_one_moment() {
+        // Each helper tells its own time until it is told one, and what it was told is written down.
+        let helper = |now: f64, told: Arc<std::sync::Mutex<Vec<String>>>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = listener.accept().await.unwrap().0.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let answer = if line == "B 0" { format!("{now}\n") } else { "ok\n".into() };
+                    told.lock().unwrap().extend((line != "B 0").then_some(line));
+                    wr.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+            addr
+        };
+        for (now, at) in [(100.93, "T 100.500000"), (100.2, "T 100.200000")] {
+            let told = [Arc::default(), Arc::default()];
+            let twins = [
+                helper(now, Arc::clone(&told[0])).await,
+                helper(now + 0.09, Arc::clone(&told[1])).await, // it was looked at a moment later, and a second further
+            ]
+            .map(|clock| Twin::new("candidate", "c".into(), String::new(), clock, clock.port(), 0));
+            twins[0].stand_still(&twins[1]).await.unwrap();
+            assert_eq!(told.map(|t| t.lock().unwrap().clone()), [[at], [at]]);
         }
     }
 
