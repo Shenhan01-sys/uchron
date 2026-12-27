@@ -17,13 +17,14 @@
 //! and goes round until none is due by that look. When the clock goes back to last week in the middle of its round, all
 //! that it starts anew stays due for ever: it never comes out, and every INSERT that needs a timer waits for it. So the
 //! clock goes back before anybody else has had their turn, as well as this can, and when somebody runs in circles all the
-//! same, it shows today once more until they are out.
+//! same, it shows today once more, and has them go first, until they are out.
 
 #[cfg(target_os = "linux")]
 mod away;
 mod still;
 
 use std::{
+    collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
@@ -52,12 +53,15 @@ const LEAP: f64 = 1.0;
 const JUST_NOW: Duration = Duration::from_secs(20);
 /// How long everybody in the machine has to come to rest before the gate sets the clock back.
 const REST: Duration = Duration::from_millis(3);
-/// How long somebody may be at work after it did, before they are taken to run in circles: in a machine that was just
-/// born there is much to do for a moment, and in one that waits for the next request there is not.
-const BORN_BUSY: Duration = Duration::from_millis(300);
+/// How long somebody has to have been at work, without ever waiting for anything, to be taken to run in circles. In a
+/// machine that was just born there is much to do for a moment, and in one that waits for the next request there is not.
+const BORN_BUSY: Duration = Duration::from_millis(1000);
 const BUSY: Duration = Duration::from_millis(20);
-/// How often, and how long at most, the clock shows the later time once more to let them out. A machine with other work to
-/// do may be slow to give them their turn. Who is at work even so has work.
+/// Those who still are after they were let out once, or began only then, are found sooner.
+const AGAIN: Duration = Duration::from_millis(250);
+/// How often it is looked who is at work, at most, for a look takes a moment too.
+const LOOK: Duration = Duration::from_millis(4);
+/// How often, and how long at most, the clock shows the later time once more to let them out.
 const OUT: usize = 5;
 const TURN: Duration = Duration::from_millis(30);
 /// The least step back, in seconds, that is worth all this. Holding the clock makes smaller ones all the time.
@@ -138,13 +142,24 @@ pub struct Clock {
     strangers: Arc<AtomicUsize>,
     now: fn() -> f64,
     set: Set,
-    /// How many others are at work in the machine right now, where that can be told.
+    others: Others,
+}
+
+/// What can be told of the others in the machine.
+#[derive(Clone, Copy)]
+struct Others {
+    /// How many are at work right now, where that can be told.
     busy: fn() -> Option<usize>,
+    /// Who they are.
+    who: fn() -> Vec<i32>,
+    /// Whether this one is.
+    runs: fn(i32) -> bool,
 }
 
 impl Default for Clock {
     fn default() -> Self {
-        Clock { held: Arc::default(), strangers: Arc::default(), now, set, busy: still::others_at_work }
+        let others = Others { busy: still::others_at_work, who: still::who_is_at_work, runs: still::runs };
+        Clock { held: Arc::default(), strangers: Arc::default(), now, set, others }
     }
 }
 
@@ -187,31 +202,60 @@ impl Clock {
     /// Puts the clock back to where it was before it leapt, with nobody left behind who saw the later time.
     fn put_back(&self, leap: Leap, busy: Duration) -> io::Result<()> {
         (self.set)(leap.before)?;
-        for _ in 0..OUT {
-            if self.rest(busy) {
+        let mut work = Vec::new();
+        for turn in 0..OUT {
+            let mut lost = self.in_circles(leap.before, if turn == 0 { busy } else { busy.min(AGAIN) });
+            lost.retain(|tid| !work.contains(tid));
+            if lost.is_empty() {
                 break;
             }
-            (self.set)(leap.after + leap.at.elapsed().as_secs_f64())?;
-            self.rest(TURN);
-            (self.set)(leap.before)?;
+            // They see the later time, and next to nobody else does: they run first, and it is over once they wait.
+            still::before_others();
+            still::go_first(&lost, true);
+            let shown = (self.set)(leap.after + leap.at.elapsed().as_secs_f64());
+            let began = Instant::now();
+            while began.elapsed() < TURN && lost.iter().any(|tid| (self.others.runs)(*tid)) {
+                thread::sleep(Duration::from_micros(50));
+            }
+            let back = (self.set)(leap.before);
+            still::go_first(&lost, false);
+            shown.and(back)?;
+            // Whoever goes on whatever the clock shows has work to do, and is let do it.
+            work.extend(lost.into_iter().filter(|tid| (self.others.runs)(*tid)));
         }
         Ok(())
     }
 
-    /// Waits until nobody else is at work, so long at most, and tells whether that came. Who hands work to another is
-    /// at rest for a moment too, so it is looked at twice.
-    fn rest(&self, most: Duration) -> bool {
+    /// Who runs in circles: whoever was at work nearly every time it was looked, for so long. Work that comes to an end,
+    /// or that waits for anything, a disk or an answer, does not look like that. Nobody does when all come to rest. The
+    /// clock is held at `at` meanwhile.
+    fn in_circles(&self, at: f64, long: Duration) -> Vec<i32> {
+        let (began, every) = (Instant::now(), (long / 20).max(LOOK));
+        let mut held = began;
+        let (mut seen, mut looks, mut calm) = (HashMap::<i32, u32>::new(), 0, false);
+        while began.elapsed() < long {
+            match (self.others.busy)() {
+                None => return Vec::new(), // nobody can tell
+                Some(0) if calm => return Vec::new(),
+                others => calm = others == Some(0),
+            }
+            if held.elapsed() >= KEEP_EVERY {
+                let _ = (self.set)(at);
+                held = Instant::now();
+            }
+            if began.elapsed() >= every * looks {
+                looks += 1;
+                (self.others.who)().into_iter().for_each(|tid| *seen.entry(tid).or_default() += 1);
+            }
+            thread::sleep(Duration::from_micros(if calm { 100 } else { 500 }));
+        }
+        seen.into_iter().filter(|(_, often)| often * 10 >= looks * 9).map(|(tid, _)| tid).collect()
+    }
+
+    /// Gives everybody a moment to come to rest.
+    fn rest(&self, most: Duration) {
         let began = Instant::now();
-        let mut twice = false;
-        loop {
-            match (self.busy)() {
-                None => return true, // nobody can tell
-                Some(0) if twice => return true,
-                others => twice = others == Some(0),
-            }
-            if began.elapsed() > most {
-                return false;
-            }
+        while (self.others.busy)().is_some_and(|others| others > 0) && began.elapsed() < most {
             thread::sleep(Duration::from_micros(100));
         }
     }
@@ -416,8 +460,10 @@ mod tests {
         said
     }
 
+    const NOBODY: Others = Others { busy: || None, who: Vec::new, runs: |_| false };
+
     fn still(key: Option<&str>) -> Clock {
-        let clock = Clock { now: || 1000.5, set: |_| Ok(()), busy: || None, ..Clock::default() };
+        let clock = Clock { now: || 1000.5, set: |_| Ok(()), others: NOBODY, ..Clock::default() };
         clock.change_key(key.map(str::to_string));
         clock
     }
@@ -457,7 +503,7 @@ mod tests {
 
     #[test]
     fn one_that_waits_for_its_key_answers_nobody() {
-        let clock = Clock { now: || 1000.5, set: |_| Ok(()), busy: || None, ..Clock::locked() };
+        let clock = Clock { now: || 1000.5, set: |_| Ok(()), others: NOBODY, ..Clock::locked() };
         assert_eq!(says(&clock, "B 0\n", false), "");
         clock.change_key(Some("a".into()));
         assert_eq!(says(&clock, "K a\nB 0\n", false), "1000.500000\n");
@@ -476,7 +522,7 @@ mod tests {
             });
             Ok(())
         };
-        Clock { now: || WALL.with_borrow(|wall| wall.0), set, busy: || None, ..Clock::default() }
+        Clock { now: || WALL.with_borrow(|wall| wall.0), set, others: NOBODY, ..Clock::default() }
     }
 
     fn wall(secs: f64) {
@@ -516,53 +562,80 @@ mod tests {
         static WORKS: std::cell::Cell<(Option<Instant>, f64)> = const { std::cell::Cell::new((None, 0.0)) };
     }
 
-    /// As MariaDB's thread for timers: it looks at the clock, works for a while, and is done when the clock is not before
-    /// that look.
-    fn timers() -> Option<usize> {
+    /// Somebody as MariaDB's thread for timers: it looks at the clock, works for a while, and is done when the clock is not
+    /// before that look.
+    const TIMERS: Others = Others {
+        busy: || Some(usize::from(at_work())),
+        who: || at_work().then_some(7).into_iter().collect(),
+        runs: |tid| tid == 7 && at_work(),
+    };
+
+    fn at_work() -> bool {
         let (until, looked) = WORKS.get();
         let done = until.is_none_or(|until| Instant::now() > until && WALL.with_borrow(|wall| wall.0) >= looked);
         if done {
             WORKS.set((None, 0.0));
         }
-        Some(usize::from(!done))
+        !done
     }
 
     #[test]
     fn nobody_who_looked_at_todays_clock_is_left_running_in_circles() {
-        // At rest when the clock leaps, at work for a moment, for longer, and in a twin of a twin.
-        for (works, held, late) in [(0, false, false), (1, false, true), (20, false, true), (20, true, true)] {
+        // At rest when the clock leaps; with work that ends by itself, however long ago it looked; and in circles, in a
+        // twin and in a twin of a twin.
+        let today = 900_000.0;
+        for (works, looked, held) in
+            [(0, today, false), (300, 500.0, false), (1, today, false), (20, today, false), (20, today, true)]
+        {
             WALL.take();
-            let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
+            let (clock, start) = (Clock { others: TIMERS, ..walled() }, Instant::now());
             wall(500.0);
             clock.tick(start);
             assert_eq!(says_here(&clock, if held { "T 500\n" } else { "P 1\n" }), "ok\n");
-            wall(900_000.0);
+            wall(today);
             let until = (works > 0).then(|| Instant::now() + Duration::from_millis(works));
-            WORKS.set((until, 900_000.0));
+            WORKS.set((until, looked));
             clock.tick(start + WATCH_EVERY);
             let (now, set) = WALL.with_borrow(|wall| (wall.0, wall.1.clone()));
             assert_eq!(now, 500.0, "{works}: it is held where the point was: {set:?}");
-            assert_eq!(timers(), Some(0), "{works}: and nobody waits for a time that does not come: {set:?}");
-            let shown_again = set.iter().any(|secs| *secs >= 900_000.0);
-            assert_eq!(shown_again, late, "{works}: today is shown again only when it has to be: {set:?}");
+            assert!(!at_work(), "{works}: and nobody waits for a time that does not come: {set:?}");
+            let shown_again = set.iter().filter(|secs| **secs >= today).count();
+            let in_circles = works > 0 && looked == today;
+            assert_eq!(shown_again, usize::from(in_circles), "{works}: today is shown only when it has to be: {set:?}");
         }
         // The gate asks something again as of a second ago, right when a timer was due.
         WALL.take();
-        let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
+        let (clock, start) = (Clock { others: TIMERS, ..walled() }, Instant::now());
         assert_eq!(says_here(&clock, "T 502\n"), "ok\n");
         WORKS.set((Some(start + Duration::from_millis(10)), 502.0));
         assert_eq!(says_here(&clock, "T 501\n"), "ok\n");
-        assert_eq!((WALL.with_borrow(|wall| wall.0), timers()), (501.0, Some(0)));
-        // Somebody who has work to do is let do it.
-        WALL.take();
-        let (clock, start) = (Clock { busy: || Some(1), ..walled() }, Instant::now());
-        wall(500.0);
-        clock.tick(start);
-        assert_eq!(says_here(&clock, "P 1\n"), "ok\n");
-        wall(900_000.0);
-        clock.tick(start + WATCH_EVERY);
-        assert_eq!(WALL.with_borrow(|wall| wall.0), 500.0);
-        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        assert_eq!((WALL.with_borrow(|wall| wall.0), at_work()), (501.0, false));
+    }
+
+    #[test]
+    fn a_machine_with_work_to_do_is_let_do_it_and_shown_nothing() {
+        thread_local! { static LOOKS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
+        let by_turns = Others {
+            busy: || Some(2),
+            who: || {
+                LOOKS.set(LOOKS.get() + 1);
+                vec![LOOKS.get() / 5 % 2]
+            },
+            runs: |_| true,
+        };
+        for (others, once) in [(by_turns, false), (Others { who: || vec![7], ..by_turns }, true)] {
+            WALL.take();
+            let (clock, start) = (Clock { others, ..walled() }, Instant::now());
+            wall(500.0);
+            clock.tick(start);
+            assert_eq!(says_here(&clock, "P 1\n"), "ok\n");
+            wall(900_000.0);
+            clock.tick(start + WATCH_EVERY);
+            let (now, shown) = WALL.with_borrow(|wall| (wall.0, wall.1.iter().filter(|secs| **secs > 500.0).count()));
+            // One that never rests looks like one in circles, until it goes on whatever the clock shows.
+            assert_eq!((now, shown), (500.0, usize::from(once)));
+            assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        }
     }
 
     #[test]
