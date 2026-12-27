@@ -7,7 +7,7 @@
 use futures_util::future::{join_all, try_join_all};
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -85,6 +85,24 @@ impl Clock {
         match said.iter().find(|answer| answer.trim() != "ok") {
             None => Ok(()),
             Some(answer) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}"))),
+        }
+    }
+
+    /// Ends every connection that is open in these machines to one of these addresses, where nobody is any more. Without
+    /// any, only asks whether they answer.
+    pub async fn hang_up(&self, gone: &[Ipv4Addr]) -> io::Result<()> {
+        if gone.is_empty() {
+            return self.all_answer().await.map(drop);
+        }
+        let line = gone.iter().fold("H".to_string(), |line, ip| format!("{line} {ip}"));
+        let said = try_join_all(self.all().map(|clock| clock.ask(&line))).await?;
+        match said.iter().find(|answer| answer.trim() != "ok") {
+            None => Ok(()),
+            Some(answer) => Err(io::Error::other(format!(
+                "connections from before the point cannot be ended: the helper on port {}, which may be an older one, said \
+                 {answer:?}",
+                self.addr.port()
+            ))),
         }
     }
 
@@ -179,5 +197,25 @@ mod tests {
         both.point(true).await;
         assert_eq!(*by_db.lock().unwrap(), ["K secret", "B 0", "L 9.500000", "P 1"]);
         assert!(by_shop.lock().unwrap().ends_with(&["L 9.500000".into(), "P 1".into()]));
+    }
+
+    #[tokio::test]
+    async fn every_helper_ends_the_connections_to_who_is_gone_and_one_that_cannot_is_heard() {
+        let (shop, shop_told) = helper("127.0.0.1", 0, "5.0").await;
+        let clock = Clock::new(shop, 1);
+        clock.hang_up(&[]).await.unwrap();
+        clock.hang_up(&["10.64.0.3".parse().unwrap(), "10.64.0.2".parse().unwrap()]).await.unwrap();
+        assert_eq!(*shop_told.lock().unwrap(), ["B 0", "H 10.64.0.3 10.64.0.2"]);
+
+        let at = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = Clock::new(at.local_addr().unwrap(), 1);
+        tokio::spawn(async move {
+            let mut s = BufStream::new(at.accept().await.unwrap().0);
+            s.read_line(&mut String::new()).await.unwrap();
+            s.write_all(b"error unknown command\n").await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let e = old.hang_up(&["10.64.0.3".parse().unwrap()]).await.unwrap_err();
+        assert!(e.to_string().contains("unknown command"), "{e}");
     }
 }

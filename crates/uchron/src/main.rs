@@ -317,6 +317,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     if names.len() > 1 {
         virt.as_mut().map_err(|e| format!("--with needs the virtax API: {e}"))?.belong_together(names.clone());
     }
+    same_machines(&dir, &names)?;
     let serving = serving::Serving::at(&dir);
     let mut last = if given { None } else { serving.last()? };
     let running = async |v: &virt::Virt| -> Res<Vec<virtax::Machine>> {
@@ -389,6 +390,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     let of_old = clock.again(4);
     let up = gate::Upstream::new(name.clone(), id, addr, clock);
     let (journal, tail) = journal::Journal::open(&dir, &name, &up.is(), &addr.to_string())?;
+    std::fs::write(dir.join(MACHINES), names.join("\n"))?;
     if let Ok(v) = &mut virt {
         v.remember_in(&dir)?;
     }
@@ -410,7 +412,12 @@ async fn watch(raw: &[String]) -> Res<()> {
             let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
             *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
             // The machine that took its place got its way out, and it got none itself. Any other net it has stays shut.
-            let ways = virt::open_as(v.ways_out(&old.id).await?, &v.ways_out(&up.id).await?);
+            let has = v.ways_out(&old.id).await?;
+            let ways = virt::open_as(has.clone(), &v.ways_out(&up.id).await?);
+            // A gate that went away right after a swap may not have come to this, and whoever broke in may still be there.
+            if let Err(e) = v.let_out(&old.id, virt::shut(&has)).await {
+                eprintln!("uchron: {} MAY STILL HAVE A WAY OUT: {e}", old.name);
+            }
             kept = Some(flow::Kept { old, from, ways, owed: l.owed });
         }
     }
@@ -458,6 +465,34 @@ async fn watch(raw: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The file beside the journal that names the machines it is of.
+const MACHINES: &str = "machines";
+
+/// A journal is of certain machines, and so are its points. A gate that starts again without one of them, or with one
+/// more, would find none of its points of use, and begin anew without a word.
+fn same_machines(dir: &Path, names: &[String]) -> Res<()> {
+    let file = dir.join(MACHINES);
+    let was = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.map_err(|e| format!("{}: {e}", file.display()))?,
+    };
+    if was.lines().eq(names) {
+        return Ok(());
+    }
+    let with = |names: &mut dyn Iterator<Item = &str>| {
+        let first = names.next().unwrap_or_default().to_string();
+        names.fold(first, |all, name| format!("{all} --with {name}"))
+    };
+    Err(format!(
+        "the journal in {} and its points are of: uchron watch {}. This one is: uchron watch {}. Go on with the same \
+         machines, or give this one a folder of its own with --data",
+        dir.display(),
+        with(&mut was.lines()),
+        with(&mut names.iter().map(String::as_str))
+    )
+    .into())
 }
 
 /// The key of the clock helper in this file, when there is one.
@@ -729,6 +764,24 @@ mod tests {
 
     fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
         Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)
+    }
+
+    #[test]
+    fn a_gate_that_leaves_a_machine_out_does_not_begin_anew_without_a_word() {
+        let dir = std::env::temp_dir().join(format!("uchron-machines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let same = |names: &str| {
+            let names: Vec<String> = names.split(' ').map(String::from).collect();
+            same_machines(&dir, &names).map_err(|e| e.to_string())
+        };
+        assert!(same("shop").is_ok(), "nothing was watched here before");
+        std::fs::write(dir.join(MACHINES), "shop\ndb\nmail").unwrap();
+        assert!(same("shop db mail").is_ok());
+        for other in ["shop", "shop db", "shop mail db", "shop db mail queue"] {
+            let e = same(other).unwrap_err();
+            assert!(e.contains("uchron watch shop --with db --with mail."), "{e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

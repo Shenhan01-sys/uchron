@@ -6,9 +6,14 @@
 //! - `L s` sets the clock to `s` and lets it run again.
 //! - `P 1` tells that a point of the machine is about to be taken, and `P 0` that it was. Whoever wakes up between the two
 //!   was born from it.
+//! - `H ip ip …` ends every connection this machine still has to these addresses, which nobody has any more, and gives them
+//!   to the machine itself, so that nobody in it waits for an answer from there. Only on a twin, right after its birth.
 //!
 //! Holding sets the clock back every 40 ms, so a request replayed under it sees at most that much drift. It needs the
 //! right to set the clock (CAP_SYS_TIME), which root inside a virtax machine has.
+
+#[cfg(target_os = "linux")]
+mod away;
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -46,7 +51,7 @@ pub fn now() -> f64 {
 
 fn set(secs: f64) -> io::Result<()> {
     let whole = secs.floor();
-    let at = libc::timespec { tv_sec: whole as libc::time_t, tv_nsec: ((secs - whole) * 1e9) as libc::c_long };
+    let at = libc::timespec { tv_sec: whole as _, tv_nsec: ((secs - whole) * 1e9) as libc::c_long };
     // SAFETY: clock_settime only reads the timespec, which lives for the whole call.
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &at) } == 0 {
         Ok(())
@@ -257,6 +262,10 @@ impl Clock {
         }
         while let Some(line) = line(&mut lines)? {
             let mut words = line.split_whitespace();
+            if let Some(gone) = line.strip_prefix("H ") {
+                out.write_all(hang_up(gone).as_bytes())?;
+                continue;
+            }
             let reply = match (words.next(), words.next().map(str::parse::<f64>)) {
                 (Some("B"), _) => format!("{:.6}\n", (self.now)()),
                 (Some(how @ ("T" | "L")), Some(Ok(secs))) => {
@@ -280,6 +289,21 @@ impl Clock {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn hang_up(gone: &str) -> String {
+    let gone: Result<Vec<std::net::Ipv4Addr>, _> = gone.split_whitespace().map(str::parse).collect();
+    match gone.map_err(io::Error::other).and_then(|gone| away::hang_up(&gone)) {
+        Ok(0) => "ok\n".to_string(),
+        Ok(left) => format!("error {left} connections did not end\n"),
+        Err(e) => format!("error {e}\n"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hang_up(_: &str) -> String {
+    "error only on Linux\n".to_string()
 }
 
 /// The next line, when it is not longer than any that makes sense.

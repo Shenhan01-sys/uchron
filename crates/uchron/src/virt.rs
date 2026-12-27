@@ -9,10 +9,10 @@ use crate::Res;
 use futures_util::future::join_all;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     future::IntoFuture,
     io,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -26,6 +26,9 @@ use virtax::{
 const POINT: Duration = Duration::from_secs(30);
 const TWIN: Duration = Duration::from_secs(120);
 const CLEAR: Duration = Duration::from_secs(60);
+
+/// How often a twin is given another address when it cannot have the one that was chosen for it.
+const TRIES: usize = 5;
 
 /// The one net a twin has.
 const TWIN_NET: &str = "eth0";
@@ -49,6 +52,8 @@ pub struct Virt {
     /// What the machines are called that belong together, the one that visitors reach first; or nothing when there is only
     /// that one.
     together: Vec<String>,
+    /// The addresses that were given to twins, and are given to nobody again.
+    given: Mutex<HashSet<Ipv4Addr>>,
 }
 
 /// The names of the twins that are only there for a flow, kept in a file next to the journal. A name is written down
@@ -134,10 +139,17 @@ pub fn there(points: &HashSet<String>, id: &str) -> bool {
     each(id).all(|point| points.contains(point))
 }
 
-/// The addresses the machines had at the point and that none of the twins has now. An address goes to somebody else once
-/// its machine is gone, and that may be one of the twins: it must stay the way to that one.
-fn given_up(old: &[String], now: &[IpAddr]) -> impl Iterator<Item = IpAddr> {
-    old.iter().filter_map(|a| a.split('/').next()?.parse().ok()).filter(|ip| !now.contains(ip))
+fn ipv4(net: &Net) -> Option<Ipv4Addr> {
+    net.address.as_deref()?.split('/').next()?.parse().ok()
+}
+
+/// The next address after the old ones that nobody has and that was not given before, unless all the old ones are taken.
+fn next_besides(old: &[Ipv4Addr], taken: &HashSet<Ipv4Addr>, given: &mut HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
+    let first = old.iter().min().filter(|_| old.iter().any(|ip| !taken.contains(ip)))?;
+    let free = |ip: &Ipv4Addr| !old.contains(ip) && !taken.contains(ip) && !given.contains(ip);
+    let next = (u32::from(*first)..u32::MAX).map(Ipv4Addr::from).find(free)?;
+    given.insert(next);
+    Some(next)
 }
 
 /// A twin as virtax made it.
@@ -146,6 +158,8 @@ pub struct Born {
     pub ip: IpAddr,
     /// Where the machines are that were born with it.
     pub others: Vec<IpAddr>,
+    /// Where all of them were at the point, and nobody is now. Connections to there are open in their memory still.
+    pub gone: Vec<Ipv4Addr>,
     /// Whether every net of it may send nothing to the outside, as the API reads it back.
     pub shut_in: bool,
 }
@@ -176,7 +190,7 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
         let (nets, client) = (format!("{nets}-"), Client::from_env().await?);
-        Ok(Virt { nets, client, passing: Passing::default(), together: Vec::new() })
+        Ok(Virt { nets, client, passing: Passing::default(), together: Vec::new(), given: Mutex::default() })
     }
 
     /// One that nobody answers, for tests of what needs none.
@@ -184,7 +198,13 @@ impl Virt {
     pub async fn nowhere() -> Self {
         let key: virtax::ApiKey = "none".parse().unwrap();
         let client = Client::connect(&"127.0.0.1".parse().unwrap(), key).await.unwrap();
-        Virt { nets: "none-".into(), client, passing: Passing::default(), together: Vec::new() }
+        Virt {
+            nets: "none-".into(),
+            client,
+            passing: Passing::default(),
+            together: Vec::new(),
+            given: Mutex::default(),
+        }
     }
 
     /// Writes down in this folder, from now on, which twins are only passing, and reads what an earlier gate wrote there.
@@ -206,15 +226,27 @@ impl Virt {
         [name.to_string()].into_iter().chain(others.iter().map(|other| format!("{other}{rest}"))).collect()
     }
 
+    /// What the first of the machines is called when one of them is called this, and which of them that one is.
+    fn belongs_to(&self, name: &str) -> (usize, String) {
+        let is = |(at, one): (usize, &String)| {
+            let rest = name.strip_prefix(one.as_str())?;
+            // `db` is not where `db-backup` belongs to, but `db-control-3` is a twin of it.
+            (rest.is_empty() || rest.starts_with('-')).then(|| (at, one.len(), format!("{}{rest}", self.together[0])))
+        };
+        let nearest = self.together.iter().enumerate().filter_map(is).max_by_key(|(_, len, _)| *len);
+        nearest.map_or_else(|| (0, name.to_string()), |(at, _, first)| (at, first))
+    }
+
     /// The machine called this, of these that belong together; without a name, the one that visitors reach.
     pub fn one_of<'a>(&self, machines: &'a str, name: Option<&str>) -> Res<&'a str> {
         let at = match name {
             None => 0,
             Some(name) => self.together.iter().position(|known| known == name).ok_or_else(|| {
-                let known = self.together.join(", ");
-                format!(
-                    "{name} is no machine that this gate takes along, only {known}; uchron watch --with {name} would"
-                )
+                let known = match self.together.is_empty() {
+                    true => "any but the one that visitors reach".to_string(),
+                    false => self.together.join(" and "),
+                };
+                format!("this gate does not take {name} along, only {known}: uchron watch --with {name} would")
             })?,
         };
         each(machines).nth(at).ok_or_else(|| format!("{machines} is one machine").into())
@@ -288,10 +320,26 @@ impl Virt {
         }
     }
 
-    /// The ids and names of all machines whose name is one of these.
+    /// The ids and names of all machines whose name is one of these. Machines that belong together are one, by the name of
+    /// the first, also when that one is gone already.
     pub async fn named(&self, wanted: impl Fn(&str) -> bool) -> Res<Vec<(String, String)>> {
         let all = within(CLEAR, "the list of machines", self.client.machines().list()).await?;
-        Ok(all.into_iter().filter(|m| wanted(&m.name)).map(|m| (m.id.to_string(), m.name)).collect())
+        Ok(self.as_one(all.into_iter().map(|m| (m.name, m.id.to_string())), wanted))
+    }
+
+    fn as_one(
+        &self,
+        all: impl Iterator<Item = (String, String)>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<(String, String)> {
+        let mut found: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
+        for (name, id) in all {
+            let (at, first) = self.belongs_to(&name);
+            if wanted(&first) {
+                found.entry(first).or_default().insert(at, id);
+            }
+        }
+        found.into_iter().map(|(name, ids)| (ids.into_values().collect::<Vec<_>>().join(AND), name)).collect()
     }
 
     /// The machines with this id, when all of them run.
@@ -416,27 +464,51 @@ impl Virt {
         if points.len() != names.len() {
             return Err(format!("{point} is not of {}: another watch took it", names.join(" and ")).into());
         }
-        if let Some((_, name)) = self.named(|n| names.iter().any(|name| name == n)).await?.first() {
+        if let Some((_, name)) = self.named(|n| n == name).await?.first() {
             return Err(format!("there is a machine named {name} already").into());
         }
         self.passes(name).map_err(|e| format!("{name} is not born: {e}"))?;
         let network = within(CLEAR, "a network", self.client.networks().create().name(format!("{}{name}", self.nets)));
         let network = network.await?.id;
-        let born = join_all(points.iter().zip(&names).map(|(point, name)| self.born(point, name, &network))).await;
+        let mut of = Vec::new();
+        for point in points {
+            of.push(
+                within(CLEAR, "a look at the point", self.client.point(point.parse::<virtax::PointId>()?).get())
+                    .await?,
+            );
+        }
+        let old: Vec<Ipv4Addr> = of.iter().flat_map(|p| p.shape.nets()).filter_map(ipv4).collect();
+        let mut tries = 0;
+        let born = loop {
+            let addresses = self.besides(&old, names.len()).await?;
+            let chosen = addresses.iter().any(Option::is_some);
+            let each = of.iter().zip(&names).zip(addresses);
+            let born = join_all(each.map(|((of, name), address)| self.born(of, name, &network, address))).await;
+            tries += 1;
+            // Somebody else may have been faster with an address, or keeps it for another network.
+            if !chosen || tries == TRIES || born.iter().all(Result::is_ok) {
+                break born;
+            }
+            for twin in born.into_iter().flatten() {
+                self.remove_one(&twin.id).await;
+            }
+        };
         let (alive, dead): (Vec<_>, Vec<_>) = born.into_iter().partition(Result::is_ok);
         let alive: Vec<Born> = alive.into_iter().flatten().collect();
         let id = alive.iter().map(|b| b.id.as_str()).collect::<Vec<_>>().join(AND);
         let why = match dead.into_iter().find_map(Result::err) {
             Some(why) => why,
-            None => match self.hang_up(&id, &points, &alive).await {
-                Ok(()) => {
-                    let shut_in = alive.iter().all(|b| b.shut_in);
-                    let mut all = alive.into_iter().map(|b| b.ip);
-                    let ip = all.next().ok_or("a twin was not born")?;
-                    return Ok(Born { id, ip, others: all.collect(), shut_in });
-                }
-                Err(why) => why,
-            },
+            None => {
+                let shut_in = alive.iter().all(|b| b.shut_in);
+                let mut all = alive.into_iter().map(|b| b.ip);
+                let ip = all.next().ok_or("a twin was not born")?;
+                let others: Vec<IpAddr> = all.collect();
+                let gone = match others.is_empty() {
+                    true => Vec::new(), // it had nobody to lose
+                    false => old.into_iter().filter(|old| ip != *old && others.iter().all(|ip| ip != old)).collect(),
+                };
+                return Ok(Born { id, ip, others, gone, shut_in });
+            }
         };
         if !id.is_empty() {
             self.remove(&id).await;
@@ -445,53 +517,37 @@ impl Virt {
         Err(why)
     }
 
-    /// A connection that was open between the machines when the point was taken is still open in the memory of each, to an
-    /// address that nobody has on the new network. Whoever waits for an answer there waits for minutes. So each of them
-    /// gets the old addresses itself: there nobody knows of these connections, which ends them at once, and the
-    /// application connects anew, to a name.
-    async fn hang_up(&self, machines: &str, points: &[&str], born: &[Born]) -> Res<()> {
-        if points.len() < 2 {
-            return Ok(());
+    /// Addresses for as many new twins that none of these machines had. Virtax gives a new machine the first address that
+    /// is free, and once a machine is gone its address is: a twin of the shop would get the one that its own memory knows
+    /// as the database's. Nothing where that cannot happen, because all the old ones are somebody's still.
+    async fn besides(&self, old: &[Ipv4Addr], many: usize) -> Res<Vec<Option<Ipv4Addr>>> {
+        if self.together.is_empty() {
+            return Ok(vec![None; many]);
         }
-        let mut old = Vec::new();
-        for point in points {
-            let p = within(CLEAR, "a look at the point", self.client.point(point.parse::<virtax::PointId>()?).get())
-                .await?;
-            old.extend(p.shape.nets().filter_map(|n| n.address.clone()));
-        }
-        let now: Vec<IpAddr> = born.iter().map(|b| b.ip).collect();
-        let add: Vec<String> = given_up(&old, &now).map(|ip| format!("ip address add {ip} dev lo")).collect();
-        if add.is_empty() {
-            return Ok(());
-        }
-        let add = add.join("; ");
-        for (code, said) in
-            join_all(each(machines).map(|m| self.exec(m, &add, None))).await.into_iter().collect::<Res<Vec<_>>>()?
-        {
-            // That it has one of them already is no failure.
-            if code == Some(127) || code.is_none() {
-                return Err(
-                    format!("a twin's connections from before the point cannot be ended: {}", said.trim()).into()
-                );
-            }
-        }
-        Ok(())
+        let all = within(CLEAR, "the list of machines", self.client.machines().list()).await?;
+        let taken = all.iter().flat_map(|m| m.shape.nets()).filter_map(ipv4).collect();
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        Ok((0..many).map(|_| next_besides(old, &taken, &mut given)).collect())
     }
 
-    async fn born(&self, point: &str, name: &str, network: &virtax::NetworkId) -> Res<Born> {
-        let point: virtax::PointId = point.parse()?;
+    async fn born(&self, of: &Point, name: &str, network: &virtax::NetworkId, chosen: Option<Ipv4Addr>) -> Res<Born> {
+        let point = of.id.clone();
         let disk = within(TWIN, "a copy of the point's disk", self.client.point(point.clone()).boot_disk()).await?;
         let mut net = Net::new(TWIN_NET, network.clone()).egress(Egress::Nothing);
         if !self.together.is_empty() {
-            let of: Point = within(CLEAR, "a look at the point", self.client.point(point.clone()).get()).await?;
             let names = of.shape.nets().flat_map(|n| n.names.clone()).collect::<BTreeSet<String>>();
             net = names.into_iter().fold(net, Net::found_as);
+        }
+        if let Some(address) = chosen {
+            net = net.address(address.to_string());
         }
         let made = self.client.machines().create_from_point(point, disk.id.clone()).name(name).net(net).wait();
         let made = within(TWIN, &format!("the birth of {name}"), made).await;
         let born = match made {
             Ok(Arrival::Arrived(m)) => match (address(&m), self.shut_in(m.id.as_ref()).await) {
-                (Ok(ip), Ok(shut_in)) => return Ok(Born { id: m.id.to_string(), ip, others: Vec::new(), shut_in }),
+                (Ok(ip), Ok(shut_in)) => {
+                    return Ok(Born { id: m.id.to_string(), ip, others: Vec::new(), gone: Vec::new(), shut_in });
+                }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             },
             Ok(other) => Err(format!("{name} did not come up: {:?}", other.machine().phase).into()),
@@ -527,14 +583,22 @@ impl Virt {
         Ok(all)
     }
 
-    /// Changes what running machines may send to the outside.
+    /// Changes what running machines may send to the outside. One that cannot be changed keeps nobody from the others.
     pub async fn let_out(&self, machines: &str, ways: WaysOut) -> Res<()> {
         let ids: Vec<&str> = each(machines).collect();
-        for Way { machine, net, egress } in ways {
-            let id = ids.get(machine).ok_or("there is no such machine to let out")?.parse::<virtax::MachineId>()?;
-            within(CLEAR, "changing a machine's way out", self.client.machine(id).egress(&net, egress)).await?;
-        }
-        Ok(())
+        let change = async |Way { machine, net, egress }: Way| -> Res<()> {
+            let id = ids.get(machine).ok_or("there is no such machine to let out")?;
+            let handle = self.client.machine(id.parse::<virtax::MachineId>()?);
+            let done = within(CLEAR, "changing a machine's way out", handle.egress(&net, egress)).await;
+            done.map(drop).map_err(|e| format!("{id} by {net}: {e}").into())
+        };
+        let failed: Vec<String> = join_all(ways.into_iter().map(change))
+            .await
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|e| e.to_string())
+            .collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ").into()) }
     }
 
     /// Puts a file into a folder inside the machine, or the one that visitors reach.
@@ -617,8 +681,18 @@ mod tests {
         assert_eq!(v.called("shop-control-3"), ["shop-control-3", "db-control-3"]);
         let of = |name: Option<&str>| v.one_of("mch_a+mch_b", name).map_err(|e| e.to_string());
         assert_eq!((of(None), of(Some("shop")), of(Some("db"))), (Ok("mch_a"), Ok("mch_a"), Ok("mch_b")));
-        assert!(of(Some("mail")).unwrap_err().contains("only shop, db"));
+        assert!(of(Some("mail")).unwrap_err().contains("only shop and db"));
         assert!(v.one_of("mch_a", Some("db")).is_err(), "from before the two belonged together");
+        // Whoever looks for a twin finds both, and the second also when the first is gone.
+        let all = ["db", "db-backup-7", "db-control-7", "shop-control-7", "shop", "db-without-7", "shopping-control-7"];
+        let machines = all.map(|name| (name.to_string(), format!("mch_{name}"))).into_iter();
+        assert_eq!(
+            v.as_one(machines, |name| name.starts_with("shop-control-") || name.starts_with("shop-without-")),
+            [
+                ("mch_shop-control-7+mch_db-control-7".to_string(), "shop-control-7".to_string()),
+                ("mch_db-without-7".to_string(), "shop-without-7".to_string())
+            ]
+        );
         // What is written down of one is written down of both, and goes with both.
         v.passes("shop-control-3").unwrap();
         v.passes("shop-control-30").unwrap();
@@ -644,15 +718,14 @@ mod tests {
     }
 
     #[test]
-    fn an_address_that_one_of_the_twins_has_now_is_not_taken_from_it() {
-        let old = ["10.64.0.2/32".to_string(), "10.64.0.3".to_string(), "nowhere".to_string()];
-        let given_up = |now: [&str; 2]| {
-            let now = now.map(|ip| ip.parse().unwrap());
-            super::given_up(&old, &now).map(|ip| ip.to_string()).collect::<Vec<_>>()
-        };
-        assert_eq!(given_up(["10.64.0.6", "10.64.0.7"]), ["10.64.0.2", "10.64.0.3"]);
-        // The machines of the point are gone, and the twin of the shop got the address that the database had.
-        assert_eq!(given_up(["10.64.0.3", "10.64.0.7"]), ["10.64.0.2"]);
+    fn a_twin_never_gets_an_address_that_its_own_memory_knows_as_somebody_elses() {
+        let ip = |last: u8| Ipv4Addr::new(10, 64, 0, last);
+        let (old, mut given) = ([ip(3), ip(2)], HashSet::new());
+        let mut next = |taken: &[u8]| next_besides(&old, &taken.iter().map(|last| ip(*last)).collect(), &mut given);
+        assert_eq!(next(&[2, 3, 9]), None, "virtax cannot give what somebody has");
+        // The machines of the point are gone. Virtax would give 2 and 3 to the next ones that come.
+        assert_eq!([next(&[4]), next(&[4])], [Some(ip(5)), Some(ip(6))]);
+        assert_eq!(next(&[3, 4]), Some(ip(7)), "one that is free is enough, and none is given twice");
     }
 
     #[test]

@@ -446,6 +446,7 @@ impl Birth {
         let addr = SocketAddr::new(born.ip, self.up.addr.port());
         let twin = Twin::new(role, name, born.id, addr, 0, self.next)
             .timed_by(self.up.clock.like(born.ip, &born.others, 1))
+            .without_those_at(born.gone)
             .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
             .reading(self.largest)
@@ -1820,7 +1821,11 @@ impl Flow {
                 }
                 old.answers().await?;
                 old.clock.set(current.clock.read().await?, false).await?;
-                self.virt.let_out(&old.id, ways.clone()).await?;
+                if let Err(e) = self.virt.let_out(&old.id, ways.clone()).await {
+                    // It waits for the next try as it did before, and that is shut in, all of it.
+                    let _ = self.virt.let_out(&old.id, shut(ways)).await;
+                    return Err(e);
+                }
                 let back = old.upstream();
                 self.serving.write(&back, None)?;
                 self.gate.set_upstream(back);

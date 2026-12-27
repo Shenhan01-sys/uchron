@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex as Slot, Weak,
@@ -518,6 +518,8 @@ pub struct Twin {
     looks: bool,
     /// The requests before this one are replayed in step with the visitors, because an earlier replay was too fast.
     in_step: u64,
+    /// Where the machines were that belonged together at the point, and nobody is now.
+    gone: Vec<Ipv4Addr>,
     /// When this twin and the original answered the last write.
     wrote: Option<(Instant, f64)>,
     /// Writes that are taken never to have reached the machine, though nobody knows.
@@ -680,6 +682,7 @@ impl Twin {
             asked_behind: 0,
             looks: false,
             in_step: 0,
+            gone: Vec::new(),
             wrote: None,
             left_out: Arc::default(),
             idle: Arc::default(),
@@ -718,6 +721,12 @@ impl Twin {
             slowest: (Duration::ZERO, 0),
             spent: Spent::default(),
         }
+    }
+
+    /// One that was born with others, of machines that were at these addresses.
+    pub fn without_those_at(mut self, gone: Vec<Ipv4Addr>) -> Self {
+        self.gone = gone;
+        self
     }
 
     /// Told the time by these, which are its own machine's and those of the machines that belong to it.
@@ -862,12 +871,13 @@ impl Twin {
         asked.await.map_err(|_| gone("nothing within 5 s".into()))?.map(drop).map_err(|e| gone(e.to_string()))
     }
 
-    /// Waits until the clock helper and the server inside the machine both answer, a minute at most.
+    /// Waits until the clock helper and the server inside the machine both answer, a minute at most. Before anybody asks
+    /// the server, nobody in there waits for a machine any more that is not on this network.
     pub async fn ready(&self) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let tried = match self.clock.read().await {
-                Ok(_) => tokio::net::TcpStream::connect(self.addr).await.map(drop),
+            let tried = match self.clock.hang_up(&self.gone).await {
+                Ok(()) => tokio::net::TcpStream::connect(self.addr).await.map(drop),
                 Err(e) => Err(e),
             };
             match tried {
