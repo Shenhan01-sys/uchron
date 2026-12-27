@@ -28,6 +28,8 @@ the patch's doing.**
 - An answer that is wrong at first and right when asked for again still counts as wrong, unless a twin that nobody
   patched did the same.
 - A list in another order is no change when it holds the same words.
+- Two pages are held against each other word by word, for as long as the pages need and not as the server has time. So
+  the same two pages always differ in the same places, on a busy server as on an idle one.
 - When the server died in the middle of a write, nobody knows whether it was done. The witness is replayed with it and
   without it, and whichever fits is right.
 
