@@ -116,7 +116,8 @@ pub struct Change {
     /// The request's header names in lower case, so that `--accept header:NAME` can tell whose request it was.
     pub marks: Vec<String>,
     pub status: (u16, u16),
-    /// Whether the status is the same, and at least half of what the original told is told here too.
+    /// Whether the status is the same, and at least half of what the original told is told here too. A browser that had
+    /// the page already was told only that it is still the same: then a whole page may be that one.
     pub alike: bool,
     pub diffs: Vec<Diff>,
     /// The request, when it only reads and so can be asked again.
@@ -567,6 +568,8 @@ pub struct Twin {
     set_out: u64,
     /// What this machine makes anew for every answer, so that it tells nothing, and the kinds of page where it does.
     restless: HashMap<Habit, HashSet<String>>,
+    /// Whether the witness has looked at pages of later on, to know that.
+    looked_ahead: bool,
     /// Words that changed places between two of its answers to one question, by the kind of page.
     moves: HashMap<String, HashSet<Vec<u8>>>,
     /// What stayed different although it was given time.
@@ -754,6 +757,7 @@ impl Twin {
             written_before: Written::default(),
             set_out: next,
             restless: HashMap::new(),
+            looked_ahead: false,
             moves: HashMap::new(),
             stubborn: HashSet::new(),
             stubborn_on: HashSet::new(),
@@ -1909,6 +1913,31 @@ impl Twin {
         Ok(())
     }
 
+    /// Where people only sent something so far, nobody could be asked again, and nobody knows what this application tells
+    /// anew every time. Before the witness gives up it looks at pages that somebody comes to later.
+    async fn look_ahead(&mut self, tail: &Mutex<Tail>, window: &Window) -> io::Result<()> {
+        self.looked_ahead = true;
+        let (now, mut pages) = (self.next.saturating_sub(1), HashMap::<String, Record>::new());
+        {
+            let tail = tail.lock().await;
+            let Some(at) = tail.record(now)? else { return Ok(()) };
+            for no in (self.next..tail.clean.min(self.next + KNOCKS)).filter(|no| !tail.is_write(*no)) {
+                let Some(rec) = tail.record(no)? else { continue };
+                let page = report::kind(&rec.request.target);
+                if tells_things(&rec.response) && !pages.contains_key(&page) {
+                    pages.insert(page, Record { t0: at.t0, t1: at.t1, ..rec });
+                }
+                if pages.len() == EVERYWHERE {
+                    break;
+                }
+            }
+        }
+        for rec in pages.values() {
+            self.learn_anew(rec, window).await?;
+        }
+        Ok(())
+    }
+
     /// Asks the same in a row, once the application had time to finish its work, and remembers what changes every time.
     async fn learn_anew(&mut self, rec: &Record, window: &Window) -> io::Result<()> {
         if let Some((wrote, _)) = self.wrote {
@@ -2256,7 +2285,10 @@ impl Twin {
             target: rec.request.target.clone(),
             marks: marks(&rec.request),
             status: (rec.response.status, res.status),
-            alike: rec.response.status == res.status && mostly_told(&rec.response, &res),
+            alike: match (rec.response.status, res.status) {
+                (304, 200) => true,
+                (then, now) => then == now && mostly_told(&rec.response, &res),
+            },
             diffs,
             question: (!rec.writes).then(|| rec.request.clone()),
             response: (self.kept <= ROOM).then(|| Arc::new(res)),
@@ -2662,6 +2694,10 @@ impl Twin {
                 }
                 self.showed();
                 if self.lost() {
+                    self.settle();
+                }
+                if self.lost() && !self.looked_ahead {
+                    self.look_ahead(tail, &window).await?;
                     self.settle();
                 }
                 if self.lost() {

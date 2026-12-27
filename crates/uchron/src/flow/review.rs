@@ -359,6 +359,34 @@ async fn half_a_page_is_no_other_order_of_the_last_one_either() {
     assert!(witness.changed.is_empty(), "{:?}", told(&witness));
 }
 
+/// Everybody only sends something at first, and each answer tells how long it took. Nobody can be asked for that again,
+/// but the page that somebody comes to later tells it too.
+#[tokio::test]
+async fn what_every_answer_tells_anew_is_known_though_nobody_looked_at_a_page_yet() {
+    fn took(ms: i64, more: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"))
+    }
+    let shop: Rules = |shop, req| {
+        shop.kept_at += 1;
+        let more = if req.method == "GET" { "hello" } else { "saved" };
+        took(20 + shop.kept_at * 7 % 60, more)
+    };
+    for (name, reads) in [("sends-first", 3), ("sends-only", 0)] {
+        let day = Day::new(name);
+        for no in 0..25 {
+            day.asks(no, "/send", "x", false);
+            day.told(no, &took(400 + no as i64, "saved"), None);
+        }
+        for no in 25..25 + reads {
+            day.asks(no, "/", "", false);
+            day.told(no, &took(400 + no as i64, "hello"), None);
+        }
+        let (until, shop) = (day.whole().await, open(shop).await);
+        let mut witness = day.twin("control", &shop).strict();
+        assert_eq!(witness.catch_up(&day.tail, until).await.is_ok(), reads > 0, "{name}");
+    }
+}
+
 /// The answer to a write tells the same list as a page does, now in one order and rarely in another. It cannot be asked for
 /// again, but the page can. Where the list is told otherwise, that counts all the same.
 #[tokio::test]
@@ -664,13 +692,31 @@ async fn a_hole_is_not_closed_when_most_of_what_it_tells_is_told_still() {
         patched.shop.lock().unwrap().kept_at = at;
         let (said, twin) = against_in(shop, &day, &ask("none"), &patched).await;
         assert!(twin.changed.contains_key(&0), "{name}: it is answered otherwise");
-        assert!(said.iter().any(|s| s.contains("request 0. Look whether that is a no")), "{name}: {said:?}");
+        assert!(
+            said.iter().any(|s| s.contains("request 0. Look whether that is a no, and if it is, add --accept 0")),
+            "{name}: {said:?}"
+        );
         // Somebody looked, and says it is one.
         let patched = open(shop).await;
         patched.shop.lock().unwrap().kept_at = at;
         let (said, _) = against_in(shop, &day, &ask("0"), &patched).await;
         assert_eq!(said, [] as [&str; 0], "{name}");
     }
+    // A browser that had the page was told only that it is still the same, and now it gets all of it.
+    fn same() -> Response {
+        Response { status: 304, reason: "Not Modified".into(), headers: vec![], body: vec![] }
+    }
+    let day = Day::new("unchanged");
+    day.asks(0, "/all", "", true);
+    day.told(0, &same(), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    let unchanged: Rules = |shop, req| match req.target.as_str() {
+        "/all" => same(),
+        _ => plain(shop, req),
+    };
+    let (said, _) = against_in(unchanged, &day, &ask("none"), &open(value).await).await;
+    assert!(said.iter().any(|s| s.contains("add --accept 0")), "{said:?}");
     // And a no that comes with a 200 is one.
     let closes: Rules = |shop, req| match req.target.as_str() {
         "/all" => Response::own(200, "OK", "<p>you may not see this</p>"),

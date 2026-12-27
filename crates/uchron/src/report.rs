@@ -467,7 +467,8 @@ pub fn text(r: &Value) -> String {
             became.entry(how).or_default().extend(f["no"].as_u64());
         }
         for (how, all) in &became {
-            let look = if how.starts_with("still") { ": look whether that is a no" } else { "" };
+            let look =
+                if how.starts_with("still") || how == "304 became 200" { ": look whether that is a no" } else { "" };
             out.push(format!("           {how}, for {}{look}", numbers(all)));
         }
         let silent: Vec<u64> = attack["silent"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();

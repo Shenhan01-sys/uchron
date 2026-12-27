@@ -100,7 +100,8 @@ What your server lacks tells how to get into it. So only you can read the folder
   with the update, is not found. A request that never got an answer is listed, also one that the replay had to go without,
   for a hole that brings a server down looks like that.
 - **Anything about a program that reads its own source only when it starts**, such as a service in Python, and still runs the
-  old one: no file of it is missing. Name it in `--restart`.
+  old one: no file of it is missing. Name it in `--restart`. The same goes for a first process that only listens on a Unix
+  socket for datagrams.
 - **More than the time allows.** A rehearsal that has not caught up after 15 minutes ends. At the pace of our rounds, 49 to
   171 requests a second, that is 44,000 to 154,000 requests: worked out, not tried. It starts a day back, or from `--from`.
 

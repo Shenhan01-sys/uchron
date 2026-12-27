@@ -58,8 +58,10 @@ const LAG: Duration = Duration::from_millis(120);
 /// In 8829 a rare order was taken for two halves, in 22142 two things had one code, and in 19438 and 23584 a bad patch
 /// may or may not be seen by the answers, as in 28341. News that a page told were held against it later than they came in
 /// 25305, and in 28214 a page that the intruder still read had another order, and passed for one they were refused.
-const ONCE_WRONG: [u64; 16] =
-    [615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341];
+/// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up.
+const ONCE_WRONG: [u64; 18] = [
+    615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
+];
 
 struct Dice(u64);
 
@@ -774,14 +776,16 @@ async fn history(seed: u64) -> Outcome {
     let once = |i: &usize| acts[*i].1.reads() && company(*i);
     let mut elsewhere_too = false;
     for i in others().filter(once) {
-        let writes: Vec<usize> = order.iter().copied().filter(|o| *o != i && !once(o)).collect();
+        // The other reads stay where they were: whoever got an error there has no slip for what they send next.
+        let rest: Vec<usize> = order.iter().copied().filter(|o| *o != i).collect();
         let (from, until) = crowd[i].map(|(from, until)| (from as usize, until as usize)).unwrap();
-        let may = |at: &usize| writes[..*at].iter().all(|w| *w < until) && writes[*at..].iter().all(|w| *w >= from);
+        let writes = |some: &[usize], all: &dyn Fn(usize) -> bool| some.iter().all(|o| acts[*o].1.reads() || all(*o));
+        let may = |at: &usize| writes(&rest[..*at], &|w| w < until) && writes(&rest[*at..], &|w| w >= from);
         let told = |at: usize, patch, attack| {
-            let there = [&writes[..at], &[i], &writes[at..]].concat();
+            let there = [&rest[..at], &[i], &rest[at..]].concat();
             played(&acts, &there, patch, attack, Some(&was)).0.swap_remove(i)
         };
-        let places: Vec<usize> = (0..=writes.len()).filter(may).collect();
+        let places: Vec<usize> = (0..=rest.len()).filter(may).collect();
         let (here, elsewhere): (Vec<usize>, Vec<usize>) =
             places.into_iter().partition(|at| told(*at, Patch::Nothing, true)[0] == shown(&was[i]));
         // Where the patched one tells the right thing in one of those places, nobody has to find fault with it.

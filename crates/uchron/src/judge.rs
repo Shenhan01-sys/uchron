@@ -125,10 +125,11 @@ pub fn judge(
             |(no, c): &(&u64, &Change)| c.alike && spared.get(*no).is_some_and(|b| b.landed() && !excused(no, b));
         j.unsure = j.fended.iter().filter(unsure).map(|(no, _)| *no).collect();
         if !j.unsure.is_empty() {
-            let (all, them) = (numbers(&j.unsure), if j.unsure.len() == 1 { "it" } else { "them" });
+            let all: Vec<String> = j.unsure.iter().map(u64::to_string).collect();
+            let (them, all) = (numbers(&j.unsure), all.join(","));
             j.against.push(format!(
-                "the attack still gets most of what it got then: {all}. Look whether that is a no, and if it is, --accept \
-                 {them} by number"
+                "the attack still gets most of what it got then: {them}. Look whether that is a no, and if it is, add \
+                 --accept {all}"
             ));
         }
         if open.is_empty() && !spared.is_empty() && j.fended.is_empty() && clean.is_empty() {

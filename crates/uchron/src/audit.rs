@@ -176,14 +176,15 @@ impl Plan {
     }
 
     /// The command for whoever puts them in: from the point when it is about something that happened since.
-    fn put_in(&self, updates: &[Update], from: &str, attack: &[u64], baseline: &Value) -> String {
+    fn put_in(&self, updates: &[Update], from: &str, attack: &[u64], noes: &[u64], baseline: &Value) -> String {
         let mut line = format!("{} --from {from}", self.patch);
         if !attack.is_empty() {
             line.push_str(&format!(" --attack {}", listed(attack)));
         }
-        let accept = self.ask["accept"].as_str().unwrap_or("none");
-        if accept != "none" {
-            line.push_str(&format!(" --accept {}", quoted(accept)));
+        let accept = self.ask["accept"].as_str().filter(|a| *a != "none").map(String::from);
+        let accept: Vec<String> = accept.into_iter().chain((!noes.is_empty()).then(|| listed(noes))).collect();
+        if !accept.is_empty() {
+            line.push_str(&format!(" --accept {}", quoted(&accept.join(","))));
         }
         // What the restart alone changes stood against nothing here, and must not when it is meant.
         if let Some(baseline) = baseline.as_str() {
@@ -405,11 +406,18 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
     fn settle(&self, out: &mut Value, updates: &[Update], roots: &[u64], r: &Value) {
         let from = if roots.is_empty() { "now" } else { self.point.as_deref().unwrap_or("now") };
         if r["fine"] == true {
-            out["put_in"] = json!(self.plan.put_in(updates, from, roots, &out["baseline"]));
+            out["put_in"] = json!(self.plan.put_in(updates, from, roots, &[], &out["baseline"]));
         } else if roots.is_empty() {
             return not_known(out, r["why"].as_str().unwrap_or("the updates were refused"));
         } else {
-            out["against"] = r["against"].clone();
+            let noes: Vec<u64> =
+                r["attack"]["unsure"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            // Only somebody who looks can tell whether what those got is a no. Then this is the line.
+            if !noes.is_empty() && r["against"].as_array().is_some_and(|all| all.len() == 1) {
+                out["if_no"] = json!(self.plan.put_in(updates, from, roots, &noes, &out["baseline"]));
+            } else {
+                out["against"] = r["against"].clone();
+            }
         }
         out["verdict"] = json!(if roots.is_empty() { "put in" } else { "look" });
         out["roots"] = json!(roots);
@@ -519,7 +527,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                         .filter_map(Value::as_str)
                         .collect::<Vec<_>>()
                         .join("; ");
-                    against.extend(whys(p).map(|why| format!("{name}: {why}")));
+                    against.extend(whys(p).chain(still(p)).map(|why| format!("{name}: {why}")));
                 }
                 (out["roots"], out["became"], out["against"]) = (json!(roots), json!(became), json!(against));
             }
@@ -585,6 +593,11 @@ fn over(mut out: Value, part: &Part) -> Value {
 
 fn whys(part: &Value) -> impl Iterator<Item = &str> {
     part["against"].as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Of updates that go in once somebody has looked.
+fn still(part: &Value) -> Option<&str> {
+    part["if_no"].as_str().map(|_| "what it began with still gets most of what it got then. Look whether that is a no")
 }
 
 fn roots_of(part: &Value) -> impl Iterator<Item = u64> {
@@ -703,6 +716,12 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
                     out.extend(against.iter().map(|why| format!("  {why}")));
                 }
             }
+            if r["if_no"].is_string() {
+                out.push(format!(
+                    "But with the updates {them} would still have got most of what {} got.",
+                    if roots == 1 { "it" } else { "they" }
+                ));
+            }
             out.push("Is that somebody who should not have been let in? Or the only one who uses that page?".into());
             out.push("Uchron cannot tell.".into());
             if number("accepted") > 0 {
@@ -815,6 +834,15 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         let all = without.is_empty() && matches!(verdict, "put in" | "look");
         let but = if without.is_empty() { String::new() } else { format!("\n\nThat leaves out {}.", some(&without)) };
         out.push(format!("\n{} in with:\n\n  {line}{but}", if all { "They go" } else { "The others go" }));
+    } else if let Some(line) = r["if_no"].as_str() {
+        let run = r["runs"]
+            .as_array()
+            .and_then(|all| all.last())
+            .map(|n| format!(": uchron report {} --run {n}", crate::named(machine)));
+        out.push(format!(
+            "\nLook at what is answered there now{}. If that is a no, they go in with:\n\n  {line}",
+            run.unwrap_or_default()
+        ));
     } else if !runs.is_empty() && verdict != "nothing" {
         out.push(format!("\nAll that was seen: uchron report {} --run {}", crate::named(machine), runs[0]));
     }
@@ -835,7 +863,7 @@ fn part(p: &Value, asked: &Value) -> Vec<String> {
         _ => ("not known", p["why"].as_str().unwrap_or("?").to_string()),
     };
     let line = format!("  {word:<9}  {}: {how}", names.join("; "));
-    let but = whys(p).map(|why| format!("  but to leave that out is not enough: {why}"));
+    let but = whys(p).chain(still(p)).map(|why| format!("  but to leave that out is not enough: {why}"));
     [line].into_iter().chain(began(p, asked).into_iter().chain(but).map(|l| format!("           {l}"))).collect()
 }
 
@@ -1388,6 +1416,33 @@ mod tests {
         assert_eq!((&r["verdict"], &r["put_in"], exit(&r)), (&json!("look"), &Value::Null, 3));
         assert!(told.contains("But to leave it out is not enough:\n  without the attack, request 60"), "{told}");
         assert!(!told.contains("everything else is as it was") && !told.contains("go in with"), "{told}");
+    }
+
+    /// Many an application says no with a 200 and the same frame around it. Whether it is one only somebody can tell who
+    /// looks, and then has to know how it goes on.
+    #[tokio::test]
+    async fn a_hole_that_is_closed_with_a_page_much_like_the_other_one_is_no_dead_end() {
+        let gate = |ask: &Value| {
+            let gone: Vec<u64> = ask["attack"].as_str().unwrap().split(',').filter_map(|n| n.parse().ok()).collect();
+            if !gone.contains(&40) {
+                return report(vec![group(&[40, 52, 60, 70, 80], (200, 200))]);
+            }
+            let mut r = report(vec![]);
+            (r["fine"], r["attack"]["unsure"]) = (json!(false), json!([40]));
+            r["against"] = json!(["the attack still gets most of what it got then: request 40"]);
+            r
+        };
+        for (accept, then) in [("none", "40"), ("path:/news", "path:/news,40")] {
+            let mut plan = of(None, &["closes"]);
+            plan.ask["accept"] = json!(accept);
+            let (r, _) = against(&plan, gate).await;
+            assert_eq!((&r["verdict"], &r["roots"], &r["put_in"]), (&json!("look"), &json!([40]), &Value::Null));
+            assert_eq!(exit(&r), 3);
+            let line = r["if_no"].as_str().unwrap();
+            assert!(line.contains(" --attack 40 ") && line.contains(&format!(" --accept {} ", quoted(then))), "{line}");
+            let told = text("shop", &r, &Value::Null);
+            assert!(told.contains("If that is a no, they go in with:") && told.contains(line), "{told}");
+        }
     }
 
     #[tokio::test]

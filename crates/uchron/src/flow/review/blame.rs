@@ -17,10 +17,16 @@ struct Shops {
     open: Vec<Open>,
     /// Twins that became points, as they were.
     halfway: Vec<Shop>,
+    /// How many twins were cleared away, and which one is never born.
+    cleared: usize,
+    fails: usize,
 }
 
 impl Cradle for Shops {
     async fn twin(&mut self, point: &Point) -> Res<Twin> {
+        if self.open.len() + 1 == self.fails {
+            return Err("no room for another twin".into());
+        }
         let shop = open(self.rules).await;
         match point.id.strip_prefix("halfway-").map(|no| self.halfway[no.parse::<usize>().unwrap()].clone()) {
             Some(was) => *shop.shop.lock().unwrap() = was,
@@ -31,7 +37,9 @@ impl Cradle for Shops {
         Ok(twin)
     }
 
-    async fn clear(&mut self, _: &Twin) {}
+    async fn clear(&mut self, _: &Twin) {
+        self.cleared += 1;
+    }
 
     async fn halfway(&mut self, twin: &Twin, _: &Point, at: f64) -> Option<Point> {
         self.halfway.push(self.open.last()?.shop.lock().unwrap().clone());
@@ -76,6 +84,18 @@ async fn blamed(
     sign: &Sign,
     points: &[(&str, u64)],
 ) -> (Res<Found>, usize) {
+    blamed_but_for(day, rules, then, sign, points, 0).await
+}
+
+/// The same when one of the twins is not born.
+async fn blamed_but_for(
+    day: &Day,
+    rules: Rules,
+    then: fn(&mut Shop, &str),
+    sign: &Sign,
+    points: &[(&str, u64)],
+    fails: usize,
+) -> (Res<Found>, usize) {
     let until = day.whole().await;
     let found = gaps(day.tail.lock().await.reads(0.0, until), sign, false, |_| true).unwrap();
     let points: Vec<Point> =
@@ -84,7 +104,7 @@ async fn blamed(
     let mut told = Vec::new();
     // Once with every twin on the whole way, and once with the first one as a point.
     for long in [Duration::from_secs(600), Duration::ZERO] {
-        let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new() };
+        let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new(), cleared: 0, fails };
         let (tail, seen) = (&day.tail, found[0].seen);
         let mut search = Search {
             tail,
@@ -100,7 +120,8 @@ async fn blamed(
             later: false,
         };
         let blamed = search.any_of(&found, &points).await.map(|(_, found)| found);
-        assert_eq!(search.cradle.halfway.is_empty(), !long.is_zero());
+        assert!(fails == 1 || search.cradle.halfway.is_empty() != long.is_zero());
+        assert_eq!(search.cradle.cleared, search.cradle.open.len(), "a twin is left");
         told.push((blamed, search.twins));
     }
     let same = |(found, twins): &(Res<Found>, usize)| {
@@ -478,6 +499,19 @@ async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
     for (thief, (found, twins)) in found.into_iter().enumerate() {
         assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
         assert!(twins <= 10, "{twins} twins for {thief}");
+    }
+}
+
+/// Whichever of the twins is not born, none of the others is left behind.
+#[tokio::test]
+async fn no_twin_is_left_when_another_cannot_be_born() {
+    let story = [("/", ""), ("/note", "x"), ("/steal", EVE), ("/", ""), ("/note", "x"), ("/order", "x"), ("/", "")];
+    let day = day_of("unborn", shelved, &story).await;
+    let sign = Sign::new(true, EVE);
+    let (_, all) = blamed(&day, shelved, nothing, &sign, &[("early", 0)]).await;
+    for fails in 1..=all {
+        let (found, _) = blamed_but_for(&day, shelved, nothing, &sign, &[("early", 0)], fails).await;
+        assert!(why(found).contains("no room"), "twin {fails} of {all}");
     }
 }
 
