@@ -59,7 +59,11 @@ def has_index(db):
 def listens(app, db):
     """Whether the shop's worker, which only waits, waits for this database, and not for one that is gone."""
     asked = "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP%' AND host LIKE '{}:%'"
-    return inside(db, "mariadb", "-N", "-e", asked.format(address(app))).split() == [b"1"]
+    for _ in range(10):
+        if inside(db, "mariadb", "-N", "-e", asked.format(address(app))).split() == [b"1"]:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def pair_of(report):
