@@ -24,7 +24,11 @@ pub type Change = (Range<usize>, Range<usize>);
 
 /// Everything that changed, in the order of the pages. Between two of them the words are the same.
 pub fn changes(a: &[&[u8]], b: &[&[u8]]) -> Vec<Change> {
-    let mut pages = Pages { a, b, work: WORK, changes: Vec::new() };
+    within(a, b, WORK)
+}
+
+fn within(a: &[&[u8]], b: &[&[u8]], work: usize) -> Vec<Change> {
+    let mut pages = Pages { a, b, work, changes: Vec::new() };
     pages.between((0..a.len(), 0..b.len()), 0);
     pages.changes
 }
@@ -62,7 +66,9 @@ impl Pages<'_> {
             }
             return self.between((from..x.end, to..y.end), cut);
         }
-        self.changes.push((x, y));
+        if !x.is_empty() || !y.is_empty() {
+            self.changes.push((x, y));
+        }
     }
 
     /// Compares a stretch the exact way, if it is short enough and there is time for it.
@@ -190,6 +196,34 @@ mod tests {
         assert_eq!(made(&a, &b, &changes), b);
         assert_eq!(changes.len(), 3001);
         assert!(changes[..3000].iter().all(|(x, y)| a[x.clone()] == [b"ann"] && b[y.clone()] == [b"bob"]));
+    }
+
+    #[test]
+    fn whatever_is_cut_can_be_put_together_again() {
+        let mut lot = 1u32;
+        let mut draw = |most: u32| {
+            lot = lot.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (lot >> 16) % most
+        };
+        let mut cut = 0;
+        for _ in 0..20_000 {
+            let mut page = |parts: u32| -> String {
+                let count = draw(parts);
+                (0..count)
+                    .map(|_| ["<b>", "a", " ", "\n", "7,", "}", "c d", "e;"][draw(8) as usize].to_string())
+                    .collect()
+            };
+            let (begin, one, other, end) = (page(20), page(40), page(40), page(20));
+            let (one, other) = (format!("{begin}{one}{end}"), format!("{begin}{other}{end}"));
+            let (a, b) = (words(one.as_bytes()), words(other.as_bytes()));
+            for work in [0, 900, WORK] {
+                let changes = within(&a, &b, work);
+                assert_eq!(made(&a, &b, &changes), b, "{one:?} {other:?} {work}");
+                assert!(changes.iter().all(|(x, y)| !x.is_empty() || !y.is_empty()));
+                cut += usize::from(work == 0 && changes.len() > 1);
+            }
+        }
+        assert!(cut > 5000, "{cut}");
     }
 
     #[test]
