@@ -51,7 +51,7 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
 4. **Nobody writes a test.** The witness must answer every request as the machine did, or the replay cannot be trusted and
    nothing is swapped. The patched twin gets the attack as well, and must answer like the one that was never attacked. An
    empty patch is refused, because the hole is still open. One that says no and does the intruder's bidding all the same is
-   refused, because its work still shows. One that breaks a page is refused, and blamed for that page alone.
+   refused as soon as an answer shows that work. One that breaks a page is refused, and blamed for that page alone.
 5. **The patched one overtakes the visitors.** When it has caught up, the gate shuts for the last few requests and opens
    onto the new machine. That gets the old one's ways out, and the old one is shut in and waits: `undo` passes on to it
    what it missed, once each. Should virtax not shut it in, the report begins with that.

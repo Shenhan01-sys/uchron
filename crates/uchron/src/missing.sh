@@ -59,6 +59,7 @@ ask)
     s/.*\/dists\/\(.*\)\/InRelease$/private \1/p; t
     s/.*\/InRelease$/private/p'
   # Which key a source asks for, by its address and its suite, in both ways that sources are written.
+  {
   for f in "$etc"/apt/sources.list "$etc"/apt/sources.list.d/*.list; do
     [ -f "$f" ] && sed -n 's/^[[:space:]]*deb[[:space:]]*\[[^]]*signed-by=\([^] ]*\)[^]]*\][[:space:]]\{1,\}\([^@[:space:]]*\)[[:space:]]\{1,\}\([^[:space:]]*\).*/key \2 \3 \1/p' "$f"
   done
@@ -75,6 +76,14 @@ ask)
       name == "uris" { uris = value }
       name == "signed-by" { gsub(/[ \t]+/, ",", value); key = value == "" ? "inside" : value }
       END { tell() }'
+  done
+  } >"$here/keys"
+  cat "$here/keys"
+  # And what is in them, and in those that apt believes for every source that names none.
+  sed 's/^key [^ ]* [^ ]* //' "$here/keys" | tr ',' '\n' | sed -n 's/^\//only \//p' >"$here/named"
+  for f in "$etc"/apt/trusted.gpg "$etc"/apt/trusted.gpg.d/*; do echo "all $f"; done >>"$here/named"
+  sort -u "$here/named" | while read -r of f; do
+    [ ! -f "$f" ] || echo "sum $of $(sha256sum <"$f" | cut -d' ' -f1) $f"
   done
   ;;
 count)

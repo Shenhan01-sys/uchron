@@ -16,13 +16,13 @@ the end there is one of these:
 |---|---|---|
 | **put them in** | no answer in the journal would have been otherwise, but for those that you accept: they are counted | 0 |
 | **nothing to do** | the machine has all of them | 0 |
-| **look first** | some would, and all of it follows from one request, or from two or three | 3 |
+| **look first** | some would, and all of it follows from a few requests: three at most for one update | 3 |
 | **they break something**, or **pages change** | what changed does not come down to so few | 3 |
 | any of these, and **what is left out** | somebody holds an update back, or an archive wants a password: a hole may be open, and nothing here tells | 3 |
 | **not known**, and why | the replay cannot be trusted, or the old code still runs, or nobody came | 1 |
 
-It never swaps. The first two end with the command that puts the updates in, and the second one puts them in from before that
-request. With `--updates FOLDER` it takes the `.deb` files that are in there instead. So it can run every night, and a job that
+It never swaps. "Put them in" ends with the command that does so. So does "look first", and then they go in from before those
+requests. An update that the command leaves out is named, with the reason. With `--updates FOLDER` it takes the `.deb` files that are in there instead. So it can run every night, and a job that
 only passes on what does not exit with 0 is quiet until there is something to read.
 
 ## How it finds what it began with
@@ -51,7 +51,8 @@ PHP and cron went on running the old ones. An audit that does not look would say
 [the script](../crates/uchron/src/uchron-update.sh) that puts them in reads from `/proc` who still runs a file that is not
 there any more. Where systemd runs the services it starts them again. Elsewhere `--restart` is the command for it. If something
 still runs the old code then, there is no verdict. A few are let be, for they are only gone when the machine itself starts
-again: the first process, the bus that services meet on, and whoever is logged in. They are named right below the verdict. The same script puts them in for good, so `--swap` is held to that too.
+again: a first process that serves nobody, the bus that services meet on, and whoever is logged in. They are named right below the verdict. In a machine made from an image the application may be the first process itself. Then
+only another machine runs the new code, and there is no verdict. The same script puts them in for good, so `--swap` is held to that too.
 
 **Whoever wants something else of the gate goes first.** At three in the morning somebody finds out about a break-in and types
 `uchron undo`: the audit breaks off at once, says that it gave way, and its twins are cleared away.
@@ -64,17 +65,23 @@ $ uchron updates shop --into folder/
 
 This is the first step of an audit, and a command of its own. It is for Ubuntu and Debian.
 
-- **The machine is asked nothing.** A twin of its newest point is, by its own `apt`, and it has no way out. So this computer
-  fetches the signed lists, from the addresses that the machine uses, and carries them in.
+- **The machine is asked nothing.** Twins are, by their own `apt`, and they have no way out. So this computer fetches the
+  signed lists, from the addresses that the machine uses, and carries them in.
+- **Where updates come from is read in the first point that is still there**, and whose signature is believed. Whoever broke in
+  since could have written an archive of their own there, and its packages would go into a past that they had not touched.
+  When the newest point tells something else, nothing is taken from either, and the report says what changed. Who had the
+  machine before the first point is believed. The report names the archives.
 - **The twin's `apt` checks the signatures** with the machine's own keys. Every file is held against its list. We changed one
   letter in each, on the way: nothing of it was taken.
 - **"Nothing is missing" is never said by mistake.** A list that cannot be fetched or believed, or that is older than two
   weeks, ends it with exit code 1. What somebody holds back on the machine, or what comes from an archive that wants a
-  password, is named with the reason.
-- **The machine is believed when it says where its updates come from**, and somebody may have broken into it. This computer
-  looks the name up once, refuses itself and its neighbours by link, such as the address where a cloud hands out keys, goes to
-  just that address, and follows nobody elsewhere. But a server in your own network it would ask for a file called
-  `InRelease`. Where that is too much, or where a proxy does the asking, give a folder of your own with `--updates`.
+  password, is named with the reason. Archives that carry no security updates of the system, such as PHP's or nginx's own, are not
+  looked into: they are listed below the verdict, and the exit code stays 0. A machine that somebody took over whole may
+  also lie about what it lacks.
+- **An address is still the machine's word.** This computer
+  looks the name up once, refuses its own loopback address and its neighbours by link, such as the address where a cloud hands out keys, goes to
+  just that address, and follows nobody elsewhere. But a server in your own network, or this computer by its address there, it would ask for a
+  file called `InRelease`. Where that is too much, or where a proxy does the asking, give a folder of your own with `--updates`.
 - **One address is not the machine's:** Canonical's list of its security notices, for the numbers in the report. It is fetched
   whole, so nobody learns which of them you lack. Without it the numbers are missing and nothing else.
 
@@ -85,7 +92,7 @@ What your server lacks tells how to get into it. So only you can read the folder
 - **Whether somebody broke in.** It names the request that would have been answered otherwise. That may be a thief's, or that
   of the only one who uses this page. Uchron cannot tell them apart, and a person can.
 - **What shows in no answer.** Somebody who only read what they should not have, and got it in a page that looks the same
-  with the update, is not found. A request that never got an answer is listed, for a hole that brings a server down looks
+  with the update, is not found. A request that never got an answer is listed, also one that the replay had to go without, for a hole that brings a server down looks
   like that.
 - **Anything about a program that reads its own source only when it starts**, such as a service in Python, and still runs the
   old one: no file of it is missing. Name it in `--restart`.

@@ -858,8 +858,8 @@ async fn history(seed: u64) -> Outcome {
     // What is in the machines at the end, whatever they were heard to tell.
     let holds = |role: &str| shops.lock().unwrap()[role].lock().unwrap().things.all.clone();
     // A patch that says no and does it all the same is found out by an answer that shows it. When nobody asks for one any
-    // more, uchron cannot know, and the README says so.
-    out.unseen = judged.against.is_empty() && fine && patched.all != unharmed.all;
+    // more, uchron cannot know, and the README says so. How often that may be so is counted in the end.
+    out.unseen = judged.against.is_empty() && patched.all != unharmed.all;
     for (role, key) in [("control", &attacked), ("without", &unharmed), ("candidate", &patched)] {
         let (there, right) = (holds(role), judged.against.is_empty() || role != "candidate");
         if right && there != key.all {
@@ -944,5 +944,7 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         seeds.len()
     );
     assert!(beside[1].min(beside[2]) >= seeds.len() / 4, "too few pages were read beside a write: {beside:?}");
+    // Two among the first six thousand.
+    assert!(unseen <= 1 + seeds.len() / 500, "{unseen} let in with the intruder's work still there");
     assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
 }

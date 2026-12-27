@@ -1,4 +1,4 @@
-//! A bench: one twin of the newest point, to ask what the machine would say, instead of asking the machine. Nothing is
+//! A bench: one twin of the newest point, or of the first, to ask what the machine would say, instead of asking the machine. Nothing is
 //! replayed into it, nothing is compared, and nothing in here can swap. It is gone when whoever asked for it is.
 
 use super::{Flow, Say, say};
@@ -24,21 +24,24 @@ pub struct Bench {
     run: u64,
 }
 
-/// The newest point of the machine that answers now. One of the machine before the last swap would tell what that lacked.
-fn newest<'a>(points: &'a [Point], here: &str, name: &str) -> Res<&'a Point> {
-    points.iter().filter(|p| p.of.as_deref() == Some(here)).max_by_key(|p| p.next).ok_or_else(|| {
+/// The newest point of the machine that answers now, or the first, which tells what was there before somebody may have
+/// changed it. One of the machine before the last swap would tell what that lacked.
+fn chosen<'a>(points: &'a [Point], here: &str, first: bool, name: &str) -> Res<&'a Point> {
+    let all = points.iter().filter(|p| p.of.as_deref() == Some(here));
+    let one = if first { all.min_by_key(|p| p.next) } else { all.max_by_key(|p| p.next) };
+    one.ok_or_else(|| {
         format!("there is no point of the machine that answers now to look at: uchron point {name} takes one").into()
     })
 }
 
 impl Flow {
     /// Opens a bench, in a [`Slot`](super::Slot). It clears nothing away when it fails: that is for [`Flow::clear`].
-    pub async fn bench(self: &Arc<Self>, inside: Option<&str>, to: &Say) -> Res<(Bench, Value)> {
+    pub async fn bench(self: &Arc<Self>, inside: Option<&str>, first: bool, to: &Say) -> Res<(Bench, Value)> {
         let (run, up) = (self.next_run(), self.gate.upstream());
         self.virt.one_of(&up.id, inside)?;
         let (point, born) = {
             let _points = self.points.lock().await;
-            let point = newest(&self.points().await?, &up.is(), &self.name)?.clone();
+            let point = chosen(&self.points().await?, &up.is(), first, &self.name)?.clone();
             if let Some(full) = self.full().await? {
                 return Err(format!("no twin is born: {full}").into());
             }
@@ -110,10 +113,11 @@ mod tests {
         let point =
             |next: u64, of: &str| Point { id: format!("pnt_{next}"), next, of: Some(of.into()), ..Default::default() };
         let all = [point(4, "new"), point(90, "new"), point(7, "new"), point(95, "old")];
-        assert_eq!(newest(&all, "new", "shop").unwrap().id, "pnt_90");
+        assert_eq!(chosen(&all, "new", false, "shop").unwrap().id, "pnt_90");
+        assert_eq!(chosen(&all, "new", true, "shop").unwrap().id, "pnt_4");
         // Without one nobody can tell what is missing, and it says what to do.
         for none in [&all[3..], &[]] {
-            let e = newest(none, "new", "shop").unwrap_err().to_string();
+            let e = chosen(none, "new", false, "shop").unwrap_err().to_string();
             assert!(e.contains("no point") && e.contains("uchron point shop"), "{e}");
         }
     }

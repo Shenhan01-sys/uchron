@@ -1,4 +1,4 @@
-//! What the control socket does for `bench`: a twin of the newest point for as long as the client stays. Each line after
+//! What the control socket does for `bench`: a twin of the newest point, or of the first, for as long as the client stays. Each line after
 //! the first is a `look` with one command, or a `put` with files of this computer, both as a JSON list of texts. `done`
 //! ends it, and is answered when the twin is cleared away.
 
@@ -16,7 +16,8 @@ pub async fn bench(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut Own
     let slot = flow.slot().await?;
     let run = slot.first;
     let sits = async {
-        let opened = attended(lines, wr, async |to| flow.bench(ask["in"].as_str(), to).await).await;
+        let opened =
+            attended(lines, wr, async |to| flow.bench(ask["in"].as_str(), ask["first"] == true, to).await).await;
         let (bench, brief) = match opened {
             Ok(Ok(opened)) => opened,
             // A birth that was broken off may still come about. One that failed has cleared away after itself.

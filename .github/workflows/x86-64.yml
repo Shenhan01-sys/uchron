@@ -41,6 +41,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: lab/first.sh
       - name: The helper with a real clock, and with real connections in a network of their own
         run: |
           tests=$(cargo test -p uchron-clock --lib --no-run 2>&1 | sed -n 's/.*(\(target.*\)).*/\1/p')

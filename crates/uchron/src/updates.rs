@@ -2,6 +2,8 @@
 //!
 //! The machine itself is asked nothing. A twin of its newest point is, and that has no way out. So this computer fetches
 //! what the twin's apt needs, from the addresses the machine uses anyway: first the signed lists, and then the updates.
+//! Those addresses, and whose signature is believed, come from the first point that is still there: whoever broke in since
+//! may have written others. When the newest point tells something else, nothing is fetched by either.
 //! What is missing, and whether the lists are signed by who the machine trusts, is for the twin's apt to say. A list that
 //! could not be fetched, read or believed is an error and never "nothing is missing".
 
@@ -57,7 +59,7 @@ pub struct Ask<'a> {
 type Tell<'a> = &'a (dyn Fn(&str) + Sync);
 
 /// One archive's part for one release, such as `http://archive.ubuntu.com/ubuntu` and `noble-security`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Source {
     base: String,
     suite: String,
@@ -77,6 +79,9 @@ struct Machine {
     odd: Vec<String>,
     /// The key files that a source names, by its address and its suite.
     keys: BTreeMap<(String, String), BTreeSet<String>>,
+    /// What is in the key files, by their paths: in those that a source names, and in those that apt believes for all.
+    named: BTreeMap<String, String>,
+    common: BTreeMap<String, String>,
 }
 
 /// Whether a text is made of nothing but letters, digits and these.
@@ -111,6 +116,12 @@ impl Machine {
                         m.keys.entry(of).or_default().extend(key.split(',').map(String::from));
                     }
                 }
+                "sum" => {
+                    if let [of, sum, path] = rest.splitn(3, ' ').collect::<Vec<_>>()[..] {
+                        let of = if of == "all" { &mut m.common } else { &mut m.named };
+                        of.insert(path.to_string(), sum.to_string());
+                    }
+                }
                 "from" => {
                     // A folder of packages without releases has no security updates of its own.
                     let Some((base, path)) = rest.rsplit_once("/dists/") else { continue };
@@ -143,6 +154,40 @@ impl Machine {
         Ok(m)
     }
 
+    /// Whose signature is believed for a source: the key files, and what is in them.
+    fn believes(&self, s: &Source) -> BTreeMap<&str, Option<&String>> {
+        let of = (s.base.trim_end_matches('/').to_string(), s.suite.clone());
+        let named: BTreeMap<_, _> =
+            self.keys.get(&of).into_iter().flatten().map(|k| (&**k, self.named.get(k))).collect();
+        // A key may also be named by its number, and is then one of those for all.
+        match named.keys().all(|k| k.starts_with('/')) && !named.is_empty() {
+            true => named,
+            false => named.into_iter().chain(self.common.iter().map(|(k, sum)| (&**k, Some(sum)))).collect(),
+        }
+    }
+
+    /// What of these sources, and of all that have security updates, is not as this machine had it before.
+    fn changed(&self, before: &Machine, used: &[&Source]) -> Option<String> {
+        let ours = |m: &Machine| m.sources.iter().filter(|s| stem(s).is_some()).cloned().collect::<BTreeSet<_>>();
+        let kept = |m: &Machine| {
+            let closes = |all: &[String]| all.iter().filter(|s| closes_holes(s)).cloned().collect::<BTreeSet<_>>();
+            (closes(&m.private), closes(&m.odd))
+        };
+        let named = |s: &Source| format!("{} {}", s.base, s.suite);
+        let (was, is) = (ours(before), ours(self));
+        if let Some(s) = is.symmetric_difference(&was).next() {
+            return Some(named(s));
+        }
+        if kept(self) != kept(before) {
+            return Some("an archive that uchron cannot ask".into());
+        }
+        let other = |s: &&&Source| !self.sources.contains(s) || self.believes(s) != before.believes(s);
+        used.iter().find(other).map(|s| match self.sources.contains(s) {
+            true => format!("whose signature is believed for {}", named(s)),
+            false => named(s),
+        })
+    }
+
     fn key(&self, base: &str, suite: &str) -> Res<String> {
         let of = (base.trim_end_matches('/').to_string(), suite.to_string());
         let Some(keys) = self.keys.get(&of) else { return Ok(String::new()) };
@@ -154,6 +199,11 @@ impl Machine {
             }
         }
     }
+}
+
+/// Whether a suite that uchron cannot ask may have updates that close a hole.
+fn closes_holes(suite: &str) -> bool {
+    suite.contains("security")
 }
 
 /// What a suite of security updates builds on, or nothing when it is none.
@@ -215,8 +265,9 @@ impl Not {
 /// Fetches files with curl, which speaks http and https to every archive, by way of whatever proxy this computer uses.
 #[derive(Default)]
 struct Web {
-    /// For tests: a proxy that is an archive itself.
+    /// For tests: a proxy that is an archive itself, and a curl that goes where it likes.
     proxy: Option<String>,
+    curl: Option<PathBuf>,
 }
 
 impl Web {
@@ -263,7 +314,7 @@ impl Web {
         for _ in 0..3 {
             let (host, port) = host(&url).zip(port(&url)).ok_or(Not::Because("its address has no host".into()))?;
             let (host, there) = (host.to_string(), self.whereabouts(host, port).await?);
-            let mut curl = Command::new("curl");
+            let mut curl = Command::new(self.curl.as_deref().unwrap_or(Path::new("curl")));
             curl.args(["-q", "--silent", "--show-error", "--globoff", "--proto", "=http,https", "--retry", "2"]);
             curl.args(["--connect-timeout", "20", "--max-time", &PATIENCE.as_secs().to_string()]);
             curl.args([
@@ -799,9 +850,9 @@ struct Bench {
 }
 
 impl Bench {
-    async fn open(ask: &Ask<'_>, dir: &Path, tell: Tell<'_>) -> Res<Self> {
+    async fn open(ask: &Ask<'_>, first: bool, dir: &Path, tell: Tell<'_>) -> Res<Self> {
         let mut line = Line::open(ask.socket).await?;
-        let brief = line.ask(&format!("bench {}", json!({"in": ask.inside})), tell).await?;
+        let brief = line.ask(&format!("bench {}", json!({"in": ask.inside, "first": first})), tell).await?;
         if let Some(e) = brief["error"].as_str() {
             return Err(e.into());
         }
@@ -923,19 +974,42 @@ async fn gather_from(web: &Web, ask: &Ask<'_>, now: i64, tell: Tell<'_>) -> Res<
     let dir = half.0.join("lists");
     std::fs::create_dir(&dir)?;
 
-    // Fetching takes a while, and while there is a bench nobody can undo a swap. So there are two, a short one each.
-    let bench = Bench::open(ask, &dir, tell).await?;
+    // Fetching takes a while, and while there is a bench nobody can undo a swap. So there are two, a short one each. The
+    // first is of the first point: whoever broke in since could have this computer ask an archive of their own, and what
+    // comes from there would go into a past that they had not touched.
+    let bench = Bench::open(ask, true, &dir, tell).await?;
+    let since = bench.brief["at"].as_f64().map(points::shown).unwrap_or_default();
     let machine = bench.until_done(async |bench| Machine::read(&bench.ask("ask").await?)).await?;
-    let lists = fetch_lists(web, &machine, &dir, now, tell).await?;
+    let mut lists = fetch_lists(web, &machine, &dir, now, tell).await?;
 
-    let bench = Bench::open(ask, &dir, tell).await?;
+    let bench = Bench::open(ask, false, &dir, tell).await?;
     let asked = format!(
         "machine {}, point {} from {}",
         bench.brief["machine"].as_str().unwrap_or("?"),
         bench.brief["point"].as_str().unwrap_or("?"),
         bench.brief["at"].as_f64().map(points::shown).unwrap_or_default()
     );
-    let (mut found, others) = bench.until_done(async |bench| count(bench, &lists, &machine, &dir, tell).await).await?;
+    let work = async |bench: &mut Bench| {
+        let today = Machine::read(&bench.ask("ask").await?)?;
+        let used: Vec<&Source> = lists.security.iter().map(|f| &f.source).collect();
+        if let Some(what) = today.changed(&machine, &used) {
+            return Err(format!(
+                "where this machine gets its security updates is not what it was on {since}: {}. Whoever broke in could have \
+                 done that, so nothing is taken from there, and nobody can tell what is missing. If it was you, get the \
+                 updates yourself and give their folder with --updates",
+                readable(&what)
+            )
+            .into());
+        }
+        let more = today.sources.iter().filter(|s| !machine.sources.iter().any(|old| old.base == s.base));
+        let more: BTreeSet<String> = more.map(|s| readable(&s.base)).collect();
+        Ok((count(bench, &lists, &machine, &dir, tell).await?, more))
+    };
+    let ((mut found, others), more) = bench.until_done(work).await?;
+    for base in more {
+        let why = (format!("the machine did not ask it yet on {since}, and it was not looked into"), false);
+        lists.skipped.insert(base, why);
+    }
 
     fetch_updates(web, &lists, &found, &half.0, tell).await?;
     if machine.system == "ubuntu"
@@ -950,6 +1024,8 @@ async fn gather_from(web: &Web, ask: &Ask<'_>, now: i64, tell: Tell<'_>) -> Res<
     let written = json!({
         "listed": Timestamp::from_second(lists.date)?.to_string(),
         "asked": asked,
+        "from": lists.security.iter().map(|f| format!("{} {}", f.source.base, f.source.suite)).collect::<Vec<_>>(),
+        "from_since": since,
         "updates": found.updates.iter().map(|(source, u)| written(source, u)).collect::<Vec<_>>(),
         "skipped": skipped.iter().map(|(source, (why, open))| json!({"source": source, "why": why, "open": open})).collect::<Vec<_>>(),
         "others": others,
@@ -997,7 +1073,6 @@ impl Lists {
 
 async fn fetch_lists(web: &Web, machine: &Machine, dir: &Path, now: i64, tell: Tell<'_>) -> Res<Lists> {
     let mut skipped = Skipped::new();
-    let closes_holes = |suite: &str| suite.contains("security");
     for suite in &machine.private {
         let why = ("its address holds a password".to_string(), closes_holes(suite));
         skipped.insert(format!("a private archive ({suite})"), why);
@@ -1181,6 +1256,14 @@ pub fn text(v: &Value, into: &Path) -> String {
         out.push_str("Left out:\n");
         skipped.iter().for_each(|s| out.push_str(&format!("  {}: {}\n", word(&s["source"]), word(&s["why"]))));
     }
+    let from: Vec<String> = all("from").iter().map(word).collect();
+    if !from.is_empty() {
+        out.push_str(&format!(
+            "Asked: {}, as the machine does since {} or longer.\n",
+            from.join(", "),
+            word(&v["from_since"])
+        ));
+    }
     if let Some(n) = v["others"].as_u64().filter(|n| *n > 0) {
         out.push_str(&format!("{n} packages have ordinary updates, which are not looked at.\n"));
     }
@@ -1274,6 +1357,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("uchron-ask-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("etc/apt/sources.list.d")).unwrap();
+        std::fs::create_dir_all(dir.join("etc/apt/trusted.gpg.d")).unwrap();
+        let there = dir.join("two.gpg");
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         write("missing.sh", SCRIPT.1);
@@ -1286,9 +1371,12 @@ mod tests {
         );
         write(
             "etc/apt/sources.list.d/two.sources",
-            "Types: deb\nURIs: http://two.test/x https://me:secret@q.test/x\nSuites: noble noble-security\nSigned-By: /two.gpg\n\n\
-             # by hand\nTypes: deb\nURIs: http://three.test/x\nSuites: noble\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n abc\n",
+            &"Types: deb\nURIs: http://two.test/x https://me:secret@q.test/x\nSuites: noble noble-security\nSigned-By: THERE\n\n\
+             # by hand\nTypes: deb\nURIs: http://three.test/x\nSuites: noble\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n abc\n"
+                .replace("THERE", there.to_str().unwrap()),
         );
+        write("two.gpg", "a\n");
+        write("etc/apt/trusted.gpg.d/all.gpg", "b\n");
         let names = "'https://me:secret@p.test/x/dists/noble-security/InRelease' a 0\n\
                      'https://me:secret@p.test/x/dists/noble-security/main/binary-amd64/Packages.gz' b 0\n\
                      'https://me:secret@q.test/flat/InRelease' b 0\n'http://one.test/x/dists/noble/InRelease' c 0\n";
@@ -1307,6 +1395,17 @@ mod tests {
         assert!(run(&["open", "unused"]).status.success(), "that nothing uses a package is no failure");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!said.contains("secret") && !said.contains("me:"), "{said}");
+        let sums: Vec<&str> = said.lines().filter(|l| l.starts_with("sum ")).collect();
+        let two = format!(
+            "sum only {} {}",
+            "87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+            there.display()
+        );
+        assert!(
+            sums.len() == 2 && sums[0].starts_with("sum all ") && sums[0].ends_with("/apt/trusted.gpg.d/all.gpg"),
+            "{sums:?}"
+        );
+        assert_eq!(sums[1], two);
         let mut keys: Vec<&str> = said.lines().filter(|l| l.starts_with("key ")).collect();
         keys.sort();
         assert_eq!(
@@ -1314,11 +1413,11 @@ mod tests {
             [
                 "key http://one.test/x noble /one.gpg",
                 "key http://three.test/x noble inside",
-                "key http://two.test/x noble /two.gpg",
-                "key http://two.test/x noble-security /two.gpg"
+                &format!("key http://two.test/x noble {}", there.display()),
+                &format!("key http://two.test/x noble-security {}", there.display())
             ]
         );
-        let rest: Vec<&str> = said.lines().filter(|l| !l.starts_with("key ")).collect();
+        let rest: Vec<&str> = said.lines().filter(|l| !l.starts_with("key ") && !l.starts_with("sum ")).collect();
         let private = ["private noble-security", "private"];
         assert_eq!(
             rest,
@@ -1567,7 +1666,7 @@ mod tests {
                 ("ordinary", ended("other nginx\nother bash\nother vim")),
             ];
             let stage = Stage {
-                web: Web { proxy: None },
+                web: Web::default(),
                 serves: Arc::new(Mutex::new(serves)),
                 answers: Arc::new(Mutex::new(answers.map(|(k, v)| (k.to_string(), (0, v))).into())),
                 put: Arc::default(),
@@ -1614,11 +1713,21 @@ mod tests {
                     let (answers, put, benches) = (answers.clone(), put.clone(), benches.clone());
                     tokio::spawn(async move {
                         let (rd, mut wr) = s.into_split();
-                        let mut lines = BufReader::new(rd).lines();
+                        let (mut lines, mut first) = (BufReader::new(rd).lines(), false);
                         while let Ok(Some(line)) = lines.next_line().await {
                             let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
                             let texts: Vec<String> = serde_json::from_str(rest).unwrap_or_default();
                             let answer = match word {
+                                "bench" if rest.contains("\"first\":true") && !first => {
+                                    first = true;
+                                    match answers.lock().unwrap().get("bench") {
+                                        Some((_, e)) => json!({"error": e}),
+                                        None => {
+                                            *benches.lock().unwrap() += 1;
+                                            json!({"machine": "shop", "point": "pnt_1", "at": 1_798_200_000.0})
+                                        }
+                                    }
+                                }
                                 "bench" => match answers.lock().unwrap().get("bench") {
                                     Some((_, e)) => json!({"error": e}),
                                     None => {
@@ -1632,7 +1741,9 @@ mod tests {
                                 }
                                 "look" => {
                                     let what = texts[0].split(' ').nth(2).unwrap_or_default().to_string();
-                                    let (exit, said) = answers.lock().unwrap()[&what].clone();
+                                    let answers = answers.lock().unwrap();
+                                    let today = answers.get(&format!("{what} today")).filter(|_| !first);
+                                    let (exit, said) = today.unwrap_or_else(|| &answers[&what]).clone();
                                     json!({"exit": exit, "said": said})
                                 }
                                 _ => {
@@ -1723,6 +1834,72 @@ mod tests {
         let said = "W: GPG error: BADSIG 871920D1991BC93C\nE: The repository is not signed.\n";
         stage.answers.lock().unwrap().insert("count".into(), (100, said.into()));
         stage.fails("BADSIG").await;
+    }
+
+    /// Whoever got into a machine may write where its updates come from, and whom to believe. What they fetch is to go
+    /// into a past that they had not touched.
+    #[tokio::test]
+    async fn a_machine_that_asks_somebody_else_since_the_first_point_is_not_believed() {
+        let key =
+            "\nsum only aa /usr/share/keyrings/ubuntu-archive-keyring.gpg\nsum all cc /etc/apt/trusted.gpg.d/x.gpg";
+        let before = format!("{}{key}", lines(&MACHINE.replace("system ubuntu", "system debian")).join("\n"));
+        let theirs = "\nfrom http://evil.test/x/dists/noble-security/InRelease\n\
+                      from http://evil.test/x/dists/noble-security/main/binary-amd64/Packages.gz";
+        for (name, today, what) in [
+            ("more", format!("{before}{theirs}"), "http://evil.test/x noble-security"),
+            ("other", before.replace("http://archive.test/ubuntu", "http://evil.test/x"), "test/"),
+            ("key", before.replace("only aa", "only bb"), "whose signature is believed for http://archive.test/ubuntu"),
+            ("nokey", before.replace("key http://archive.test/ubuntu/ noble-security", "key x y"), "whose signature"),
+            ("less", before.replace("noble-security/universe", "noble-security/main"), "noble-security"),
+            ("base", before.replace("ubuntu/dists/noble/", "ubuntu/dists/other/"), "http://archive.test/ubuntu noble"),
+            ("private", before.replace("private noble-apps-security", "private a-security"), "that uchron cannot ask"),
+        ] {
+            let stage = Stage::new(name).await;
+            stage.answers.lock().unwrap().insert("ask".into(), (0, ended(&before)));
+            stage.answers.lock().unwrap().insert("ask today".into(), (0, ended(&today)));
+            stage.fails(what).await;
+            stage.fails("is not what it was on 2026-12-25").await;
+            assert!(!stage.put.lock().unwrap().join("").contains("evil.test"));
+        }
+        // What has nothing to do with it may change. An archive that came later is named.
+        let stage = Stage::new("later").await;
+        let later = "\nfrom http://new.test/x/dists/tools/InRelease\nfrom http://new.test/x/dists/tools/main/binary-amd64/Packages.gz";
+        let today = format!("{}{later}", before.replace("all cc", "all dd"));
+        stage.answers.lock().unwrap().insert("ask".into(), (0, ended(&before)));
+        stage.answers.lock().unwrap().insert("ask today".into(), (0, ended(&today)));
+        let v = stage.gather().await.unwrap();
+        assert!(v["skipped"].to_string().contains("http://new.test/x"), "{}", v["skipped"]);
+        assert_eq!(v["from"], json!(["http://archive.test/ubuntu noble-security", "http://archive.test/ubuntu noble"]));
+        assert!(text(&v, Path::new("f")).contains("Asked: http://archive.test/ubuntu noble-security, "));
+        // Without a key of its own a source goes by those for all.
+        let bare = |sum: &str| {
+            let said = format!(
+                "from http://a.test/x/dists/b-security/InRelease\n\
+                 from http://a.test/x/dists/b-security/main/binary-amd64/Packages.gz\nsum all {sum} /etc/apt/trusted.gpg.d/x.gpg"
+            );
+            Machine::read(&lines(&said)).unwrap()
+        };
+        let (was, is) = (bare("aa"), bare("bb"));
+        assert_eq!(bare("aa").changed(&was, &[&was.sources[0]]), None);
+        assert!(is.changed(&was, &[&was.sources[0]]).unwrap().contains("whose signature"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_another_address_than_the_one_looked_up_is_refused() {
+        if Web::default().by_proxy() {
+            return; // then somebody else goes there
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("uchron-curl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (curl, to) = (dir.join("curl"), dir.join("got"));
+        for (from, fine) in [("192.0.2.7", true), ("127.0.0.1", false), ("", false)] {
+            std::fs::write(&curl, format!("#!/bin/sh\necho x >{}\nprintf '200 {from} '\n", to.display())).unwrap();
+            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let got = Web { curl: Some(curl.clone()), proxy: None }.fetch("http://192.0.2.7/x", &to, 9).await;
+            assert_eq!(got.is_ok(), fine, "{from:?}: {got:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

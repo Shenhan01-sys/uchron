@@ -49,11 +49,33 @@ old() {
   done
 }
 
-# Who is better left alone, and named in the end: the first process, the bus the services meet on, uchron's own clock, and
-# whoever is logged in, with the shell that waits for them to type. Of sshd only the service itself is started again, which
+# Whether somebody waits for visitors: with a socket that listens, or one that takes whatever comes. Who may not be looked
+# at is taken for one that does.
+serves() {
+  ls "/proc/$1/fd/" >/dev/null 2>&1 || return 0
+  for at in $(awk 'FNR > 1 && (FILENAME ~ /tcp/ ? $4 == "0A" : FILENAME ~ /udp/) { print $10 }
+      FNR > 1 && FILENAME ~ /unix/ && $4 == "00010000" { print $7 }' \
+      "/proc/$1/net/tcp" "/proc/$1/net/tcp6" "/proc/$1/net/udp" "/proc/$1/net/udp6" "/proc/$1/net/unix" 2>/dev/null); do
+    for fd in "/proc/$1/fd/"*; do
+      [ "$(readlink "$fd" 2>/dev/null)" != "socket:[$at]" ] || return 0
+    done
+  done
+  return 1
+}
+
+# In a machine made from an image the first process may be the application itself. It is as old as any, and only gone with
+# the machine.
+first=1
+case $(cat /proc/1/comm 2>/dev/null) in
+  systemd | init) ;;
+  *) if serves 1; then first=0; fi ;;
+esac
+
+# Who is better left alone, and named in the end: the first process, unless visitors get their answers from it, the bus the
+# services meet on, uchron's own clock, and whoever is logged in, with the shell that waits for them to type. Of sshd only the service itself is started again, which
 # no session notices.
 others() {
-  awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|su|sudo|screen|tmux.*|uchron-clock)$/ \
+  awk -v first=$first '$1 != first && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|su|sudo|screen|tmux.*|uchron-clock)$/ \
     && !($2 ~ /^(sh|dash|bash|zsh|fish)$/ && $4 > 0) && !($2 ~ /^sshd/ && $3 !~ /^sshd?\.service$/)'
 }
 names() { awk '{ print $2 }' | sort -u | tr '\n' ' '; }
@@ -105,7 +127,9 @@ if [ "${1:-}" = settle ]; then
   fi
   [ -z "$again${UCHRON_RESTART:-}" ] || echo "uchron-update: started again: ${again:-by command}"
   if [ -n "$left" ]; then
-    echo "uchron-update: STILL OLD: $(echo "$left" | names)"
+    only=
+    case "$left" in "1 "*) only="(the first process of this machine, which only another machine replaces) " ;; esac
+    echo "uchron-update: STILL OLD: $(echo "$left" | names)$only"
     exit 75
   fi
   exit 0

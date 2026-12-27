@@ -8,7 +8,7 @@
 //! It is about answers. Uchron cannot tell a thief from the only one who uses a page, and what shows in no answer is not
 //! seen here, so it never says that a hole was used, or that it was not.
 
-use crate::{Res, points::shown};
+use crate::{Res, judge::numbers, points::shown};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,6 +52,8 @@ pub struct Updates {
     pub left_out: Vec<(String, bool)>,
     /// Of when the list is that they were counted by.
     pub listed: Option<String>,
+    /// Which archives they come from, and since when at least the machine asks those.
+    pub from: Option<String>,
 }
 
 pub struct Plan {
@@ -75,7 +77,7 @@ pub fn updates(folder: &Path, now: f64) -> Res<Updates> {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "deb") {
             let path = std::fs::canonicalize(path)?;
-            if path.to_str().is_none_or(|p| p.contains('\n')) {
+            if path.to_str().is_none_or(|p| p.contains(char::is_control)) {
                 return Err(format!("{path:?} has a name that no command can be told").into());
             }
             files.push(path);
@@ -100,6 +102,11 @@ pub fn updates(folder: &Path, now: f64) -> Res<Updates> {
     }
     for s in list(&told["skipped"]) {
         found.left_out.push((format!("{}: {}", word(&s["source"]), word(&s["why"])), s["open"] != false));
+    }
+    let from: Vec<String> = list(&told["from"]).iter().map(word).collect();
+    if !from.is_empty() {
+        found.from =
+            Some(format!("{}, as the machine does since {} or longer", from.join(", "), word(&told["from_since"])));
     }
     let mut taken = BTreeSet::new();
     for u in list(&told["updates"]) {
@@ -227,6 +234,10 @@ fn mute(r: &Value) -> Option<(Mute, String)> {
             ),
         ));
     }
+    // The candidate never got that far, for a reason that has nothing to do with the updates.
+    if exit.is_null() {
+        return Some((Mute::Unclear, r["why"].as_str().unwrap_or("the rehearsal says nothing").to_string()));
+    }
     if *exit != 0 {
         let last = r["patch"]["said"].as_str().unwrap_or("").trim().to_string();
         return Some((Mute::Refused, format!("the updates did not go in (exit {exit}): {last}")));
@@ -262,6 +273,8 @@ struct Audit<'a, F> {
     runs: Vec<u64>,
     /// Every rehearsal starts from the point of the first, whatever comes in between.
     point: Option<String>,
+    /// Writes that got no answer and that a rehearsal went without.
+    dropped: BTreeSet<u64>,
 }
 
 fn not_known(out: &mut Value, why: &str) {
@@ -303,6 +316,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         }
         let r = (self.rehearse)(ask).await?;
         self.runs.extend(r["run"].as_u64());
+        self.dropped.extend(r["left_out"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         if let Some(point) = r["point"].as_str() {
             self.point.get_or_insert_with(|| point.to_string());
         }
@@ -465,13 +479,44 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                 for k in ["put_in", "roots", "became"] {
                     out[k] = rest[k].clone();
                 }
+                if rest["put_in"].is_string() {
+                    out["without"] =
+                        bad.iter().flat_map(|p| p["updates"].as_array().cloned().unwrap_or_default()).collect();
+                }
             } else {
                 out["together"] = json!(not_together(rest));
             }
         }
         if whole.mute.is_none() {
-            let worst = ["breaks", "changes", "not known"].into_iter().find(|w| bad.iter().any(|p| p["verdict"] == *w));
-            let look = out["put_in"].is_string().then_some("look");
+            let is = |word: &str| bad.iter().any(|p| p["verdict"] == word);
+            let worst = ["breaks", "changes", "not known"].into_iter().find(|w| is(w));
+            // One that a few requests began, and that is held against for more than those, stays out as well.
+            if worst.is_none() && is("look") {
+                let mut roots: BTreeSet<u64> = roots_of(&out).collect();
+                let mut became = out["became"].as_array().cloned().unwrap_or_default();
+                let mut against = Vec::new();
+                for p in &bad {
+                    became.extend(
+                        p["became"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b["no"].as_u64().is_none_or(|no| !roots.contains(&no)))
+                            .cloned(),
+                    );
+                    roots.extend(roots_of(p));
+                    let name = p["updates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    against.extend(whys(p).map(|why| format!("{name}: {why}")));
+                }
+                (out["roots"], out["became"], out["against"]) = (json!(roots), json!(became), json!(against));
+            }
+            let look = (is("look") || out["put_in"].is_string()).then_some("look");
             if let Some(word) = worst.or(look) {
                 out["verdict"] = json!(word);
             }
@@ -531,6 +576,10 @@ fn over(mut out: Value, part: &Part) -> Value {
     out
 }
 
+fn whys(part: &Value) -> impl Iterator<Item = &str> {
+    part["against"].as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
 fn roots_of(part: &Value) -> impl Iterator<Item = u64> {
     part["roots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
 }
@@ -545,7 +594,7 @@ fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
 /// each. `rehearse` puts one `uchron patch` to the gate.
 pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) -> Res<Value> {
     let updates = &plan.updates.all;
-    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None };
+    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None, dropped: BTreeSet::new() };
     let mut out = match updates.len() {
         0 => json!({"updates": [], "verdict": "nothing", "roots": [], "put_in": null}),
         1 => a.of(updates, &[], BEGINNINGS).await?.out,
@@ -559,6 +608,8 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
         }
     };
     out["runs"] = json!(a.runs);
+    out["not_replayed"] = json!(a.dropped);
+    out["from"] = json!(plan.updates.from);
     let left_out = |are: bool| -> Vec<&String> {
         plan.updates.left_out.iter().filter(|(_, open)| *open == are).map(|(what, _)| what).collect()
     };
@@ -637,7 +688,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             out.extend(began(r, asked));
             let them = if roots == 1 { "it" } else { "them" };
             out.push(String::new());
-            let against: Vec<&str> = r["against"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let against: Vec<&str> = whys(r).collect();
             match against.is_empty() {
                 true => out.push(format!("Leave {them} out, and everything else is as it was.")),
                 false => {
@@ -709,6 +760,14 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             if more > 0 { format!(", and {more} more, which --json names") } else { String::new() },
         ));
     }
+    let dropped: Vec<u64> = r["not_replayed"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if !dropped.is_empty() {
+        notes.push(format!(
+            "{} never got an answer, and the replay went without: only so does the unpatched twin agree with the machine. \
+             What the updates would do there is not known. A hole that brings a server down looks like that",
+            numbers(&dropped)
+        ));
+    }
     if number("restart_alone") > 0 {
         notes.push(format!(
             "{} other as soon as the services start again, with the updates or without",
@@ -732,6 +791,9 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     notes.extend(
         r["left_out"].as_array().into_iter().flatten().filter_map(|w| Some(format!("left out: {}", w.as_str()?))),
     );
+    if let Some(from) = r["from"].as_str() {
+        notes.push(format!("the updates were asked of {from}"));
+    }
     if verdict == "put in" {
         notes.push("this is about answers: what shows in none of them is not seen here".into());
     }
@@ -741,12 +803,16 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     }
     let runs: Vec<String> = r["runs"].as_array().into_iter().flatten().map(Value::to_string).collect();
     if let Some(line) = r["put_in"].as_str() {
-        let they = if matches!(verdict, "put in" | "look") { "They go" } else { "The others go" };
-        out.push(format!("\n{they} in with:\n\n  {line}"));
+        let without: Vec<String> =
+            r["without"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let all = without.is_empty() && matches!(verdict, "put in" | "look");
+        let but = if without.is_empty() { String::new() } else { format!("\n\nThat leaves out {}.", some(&without)) };
+        out.push(format!("\n{} in with:\n\n  {line}{but}", if all { "They go" } else { "The others go" }));
     } else if !runs.is_empty() && verdict != "nothing" {
         out.push(format!("\nAll that was seen: uchron report {} --run {}", crate::named(machine), runs[0]));
     }
-    out.join("\n")
+    // Much of it is the machine's word, and a terminal obeys more than letters.
+    out.join("\n").chars().filter(|c| !c.is_control() || *c == '\n').collect()
 }
 
 /// What a few of the updates do without the rest, and the requests that it began with.
@@ -762,7 +828,8 @@ fn part(p: &Value, asked: &Value) -> Vec<String> {
         _ => ("not known", p["why"].as_str().unwrap_or("?").to_string()),
     };
     let line = format!("  {word:<9}  {}: {how}", names.join("; "));
-    [line].into_iter().chain(began(p, asked).into_iter().map(|l| format!("           {l}"))).collect()
+    let but = whys(p).map(|why| format!("  but to leave that out is not enough: {why}"));
+    [line].into_iter().chain(began(p, asked).into_iter().chain(but).map(|l| format!("           {l}"))).collect()
 }
 
 /// The requests it began with, each on a line: when it came, what it asked for, and what it would have been told.
@@ -966,6 +1033,67 @@ mod tests {
         let (r, asked) = against(&of(None, &["one", "two"]), gate(true)).await;
         assert_eq!((&r["verdict"], &r["put_in"]), (&json!("breaks"), &Value::Null));
         assert_eq!(asked.last().unwrap()["attack"], "40,50", "it was looked at");
+    }
+
+    #[tokio::test]
+    async fn one_that_stays_out_is_named_with_the_reason_although_another_goes_in() {
+        // Requests 40 and 50 came through two holes. To leave 40 out is not enough.
+        let gate = |ask: &Value| {
+            let (puts, attack) = (puts(ask), ask["attack"].as_str().unwrap());
+            let gone = |no: &str| attack.split(',').any(|a| a == no);
+            let mut groups = Vec::new();
+            groups.extend((puts.contains(&"one") && !gone("40")).then(|| group(&[40], (200, 403))));
+            groups.extend((puts.contains(&"two") && !gone("50")).then(|| group(&[50], (200, 403))));
+            let mut r = report(groups);
+            if puts.contains(&"one") && gone("40") {
+                r["fine"] = json!(false);
+                r["against"] = json!(["the attack's work still shows in request 44"]);
+            }
+            r
+        };
+        let (r, _) = against(&of(None, &["one", "two", "three"]), gate).await;
+        assert_eq!((&r["verdict"], &r["roots"], exit(&r)), (&json!("look"), &json!([40, 50]), 3));
+        let line = r["put_in"].as_str().unwrap();
+        assert!(line.contains(" --attack 50 ") && !line.contains("one.deb") && line.contains("three.deb"), "{line}");
+        let told = text("shop", &r, &Value::Null);
+        for said in [
+            "  one 7.18: the attack's work still shows in request 44",
+            "but to leave that out is not enough: the attack's work",
+            "The others go in with:",
+            "That leaves out one 7.18.",
+        ] {
+            assert!(told.contains(said), "{said:?} is not in {told}");
+        }
+        assert!(!told.contains("everything else is as it was") && !told.contains("They go in"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_write_that_the_replay_went_without_is_named() {
+        let mut first = report(vec![group(&[40], (200, 403))]);
+        first["left_out"] = json!([12, 30]);
+        let (r, _) = run(&plan(None), vec![first, report(vec![])]).await;
+        assert_eq!(r["not_replayed"], json!([12, 30]), "whichever rehearsal it was");
+        assert!(text("shop", &r, &Value::Null).contains("requests 12 and 30 never got an answer, and the replay went"));
+    }
+
+    #[tokio::test]
+    async fn a_twin_that_was_lost_is_not_blamed_on_the_updates() {
+        let mut lost = report(vec![]);
+        (lost["patch"], lost["fine"]) = (json!({"exit": null, "said": ""}), json!(false));
+        lost["why"] = json!("the replay cannot be trusted (the witness is gone)");
+        let (r, asked) = run(&of(None, &["a", "b", "c"]), vec![lost]).await;
+        assert_eq!((&r["verdict"], exit(&r), asked.len()), (&json!("not known"), 1, 1));
+        let told = text("shop", &r, &Value::Null);
+        assert!(told.contains("NOT KNOWN: the replay cannot be trusted (the witness is gone)"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn what_a_machine_says_moves_no_cursor() {
+        let mut r = report(vec![]);
+        r["patch"] = json!({"exit": 1, "said": "uchron-update: \u{1b}[2J\rfine\u{7}"});
+        let (r, _) = run(&plan(None), vec![r]).await;
+        let told = text("shop", &r, &Value::Null);
+        assert!(told.contains("[2Jfine") && !told.contains(|c: char| c.is_control() && c != '\n'), "{told:?}");
     }
 
     #[tokio::test]

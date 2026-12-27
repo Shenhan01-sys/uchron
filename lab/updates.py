@@ -5,8 +5,8 @@
 
 The shop's nginx is an old one of Ubuntu's, so there is something to find. The answer key comes from a copy of the shop
 that may reach the archives, by its own apt and without uchron. Then a proxy changes one letter in what comes from the
-archives, in the signed list, in a list it names and in a package, and each must be refused. The shop itself is asked
-nothing: what runs in it and what is on its disk must be the same before and after."""
+archives, in the signed list, in a list it names and in a package, and each must be refused. In the end somebody
+in the shop writes another archive into its sources, and nothing may be fetched from there. The shop itself is asked nothing: what runs in it and what is on its disk must be the same before and after."""
 import http.server
 import os
 import re
@@ -45,6 +45,10 @@ FINGERPRINT = r"""
 find /etc /usr /opt /root /var/lib/dpkg /var/lib/apt /var/cache -xdev -printf '%p %s %m %T@\n' | sort | sha256sum
 ps --ppid 2 -p 2 --deselect -o pid=,args= | grep -v -e 'ps --ppid' -e 'sh -c' -e 'grep -v'
 """
+
+
+# Another archive, as whoever got into the shop could write it down. It is nowhere.
+SOMEBODY_ELSES = "printf 'Types: deb\\nURIs: http://archive.invalid/ubuntu\\nSuites: noble-security\\nComponents: main\\n' >/etc/apt/sources.list.d/more.sources"
 
 
 class Meddler(http.server.BaseHTTPRequestHandler):
@@ -164,6 +168,9 @@ def play(seed):
         time.sleep(15)  # after a client that broke off the gate looks for a twin that was only being born, for a while
         aside = pushed_aside(fresh("aside"))
         after = inside(shop, "sh", "-c", FINGERPRINT).decode()
+        inside(shop, "sh", "-c", SOMEBODY_ELSES)
+        taken = uchron("point")
+        written = by_way_of("", fresh("elsewhere"))  # by no proxy
         stop.set()
         go_home()
         kept = promises(ledger.promised, shop)
@@ -194,6 +201,9 @@ def play(seed):
         "N3 a signed list with another letter is refused by the twin's apt": meddle["signed list"]["meddled"] > 0 and refused(meddle["signed list"], "BADSIG"),
         "N3 a list with another letter is refused": meddle["list"]["meddled"] > 0 and refused(meddle["list"], "is not what the signed list says"),
         "N3 a package with another letter is refused": meddle["package"]["meddled"] > 0 and refused(meddle["package"], "is not what the signed list says"),
+        "N19 the archives it asked are named": any(a.endswith(" noble-security") and ".ubuntu.com/" in a for a in found.get("from") or []),
+        "N19 an archive that is in the sources only since the first point is not asked": bool(taken.get("point"))
+            and refused(written, "is not what it was on") and "archive.invalid" in written["error"],
         "N9 without a way to the archives it says that nobody can tell, exit code 1": refused(offline, "nobody can tell what is missing"),
         "N10 no visitor's request failed, and none took 4 seconds": not ledger.failed and asked.keys() == answered.keys() and 0 < slowest < 4,
         "every promise is kept, once": whole(kept),
@@ -204,8 +214,8 @@ def play(seed):
         "nothing is left behind, and the shop answers": not any(behind.values()) and serving == SHOP,
     }, {"kind": "updates", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept,
         "seconds": round(took, 1), "slowest_request_s": slowest, "outlived": round(outlived, 1), "aside": aside, "behind": behind, "cleared_s": cleared, "serving": serving, "born": [name for name, _ in seen.values()],
-        "found": {k: found.get(k) for k in ("listed", "asked", "updates", "skipped", "others", "error", "exit")}, "answer_key": key,
-        "refusals": {what: r["error"][-600:] for what, r in {**meddle, "offline": offline}.items()},
+        "found": {k: found.get(k) for k in ("listed", "asked", "from", "from_since", "updates", "skipped", "others", "error", "exit")}, "answer_key": key,
+        "refusals": {what: r["error"][-600:] for what, r in {**meddle, "offline": offline, "another archive": written}.items()},
         "fingerprints": [before[-1500:], after[-1500:]] if before != after else None}
 
 

@@ -40,7 +40,9 @@ be judged within 20 seconds, nothing is swapped and the machine goes on. In an e
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
-20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's is the same every time. On 27
+20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's is the same every time. One thing
+it cannot know: a patch that says no and does the intruder's bidding all the same goes in when no visitor asks for a page
+that would show it. That was so in 2 of 6,000 histories on 28 December, of 274 with such a patch. On 27
 December it was not, twice. In one history a second had turned while the application was at a write, and codes made of
 that second went unchecked: a patch that spoils nothing else could have gone in. In another a bad patch was refused, but
 one of the answers it had spoiled was missing from the report. Now a second turns on purpose in a third of these
