@@ -57,8 +57,9 @@ uchron: virtax starts the clock helper in shop, which answers nobody but this ga
 
 `watch` asks virtax to run it in the machine, with a key that it draws, and nobody who cannot say the key hears a word from
 it. It does not stand among the machine's processes, and virtax starts it again should it end. (Somebody who is root in
-the machine can set its clock without any helper.) A twin is born with it and its key. For virtax sets the clock of a machine that carries on from a point to today, and the helper sets it back
-within 5 ms: so no job in a twin of last Tuesday ever finds that a week has gone by.
+the machine can set its clock without any helper.) A twin is born with it and its key. Virtax sets the clock of a machine
+that carries on from a point to today, and the helper sets it back within 5 ms: so no job in a twin of last Tuesday ever
+finds that a week has gone by.
 
 Without that, or in an `efi` machine, which takes no guest services, put it in by hand:
 
@@ -77,6 +78,32 @@ Two things `watch` cannot see for itself. Some applications write when a page is
 that way. `--writes path:/index.php?route=checkout` names such pages, and they are treated as the writes they are. And
 an application with a database server, MariaDB for one, need not hold up its readers while somebody saves: `--beside` lets
 pages be read next to a write. Leave it off for SQLite, where readers make writers fail.
+
+## A database in another machine
+
+```console
+$ uchron watch shop --with db --beside                    # points are taken of both from now on
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'
+$ uchron patch shop --in db --swap -- "mariadb shop -e 'CREATE INDEX by_title ON tasks (title(20))'"
+```
+
+A hole in the shop is enough to write into its database, so to undo a break-in is to undo it there. With `--with`,
+several machines go wherever the first one goes.
+
+- **One instant.** Two points taken one after the other hold two different moments: an order that the shop knows of and its
+  database does not. But the gate knows when nobody's request is under way, and holds everybody until both points are
+  ready.
+- **Twins are born as pairs,** each pair on a network of its own that leads nowhere. There the shop finds *its* database by
+  the name it always asked for, and never the one that answers visitors.
+- **What was open between them is hung up.** The memory of a machine holds its open connections, also to a database that
+  has another address now. An application that asks there waits for a minute or more. So each twin is given the old
+  addresses itself, on its loopback device: nobody there knows of these connections, they end at once, and the application
+  connects anew.
+- **Both clocks are held at the same time,** and both machines are swapped, let out, shut in and undone together. Visitors
+  only ever reach the shop, so nobody meets a new shop with an old database.
+
+The shop has to look for its database by a name that virtax's network knows, not by an address. And nothing but requests may
+make it write: a job of its own that writes to both at its own time can fall between the two points.
 
 ## Who did it
 
@@ -370,8 +397,8 @@ machines are three deep: one layer less, and touching a page of memory cost a si
 - **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
 - **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
   is stopped, or killed, goes on with both when it starts again.
-- **Follow an application beyond its own machine.** The twins have no way out. An application that asks another server
-  for part of its answers will answer differently there, and uchron then refuses to swap.
+- **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
+  somebody else's server for part of its answers will answer differently there, and uchron then refuses to swap.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
 - **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
