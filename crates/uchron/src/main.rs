@@ -24,6 +24,7 @@ mod rules;
 mod secrets;
 mod serving;
 mod twin;
+mod updates;
 mod virt;
 mod ways;
 
@@ -57,6 +58,7 @@ usage:
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
+  uchron updates <machine> --into FOLDER [--in MACHINE] [--json]
   uchron hold <machine> --for MS
   uchron status <machine>
   uchron version
@@ -115,6 +117,11 @@ mend lets an agent write the patch. COMMAND reads a text and writes its answer, 
 attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
 touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
 with the command by which a person puts it in.
+
+updates fills FOLDER with the security updates that the machine lacks, each file checked against the archive's signed list,
+and an updates.json that tells what they are. It is for Ubuntu and Debian. A twin of the newest point is asked, not the
+machine, and this computer fetches the files with curl, from the addresses the machine uses. When a list cannot be
+fetched or believed, or is older than two weeks, it exits with 1, for then nobody can tell what is missing.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks. Two more say what an
@@ -265,6 +272,7 @@ async fn main() {
         Some("watch") => watch(rest).await,
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
+        Some("updates") => updates(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest),
         Some("points") => list(rest).await,
@@ -767,6 +775,20 @@ async fn mend(raw: &[String]) -> Res<()> {
             "Read the patch, {script}, and what the agent was told and said, in {told}. It goes in with:\n\n  {put_in}"
         );
     }
+    Ok(())
+}
+
+/// Fills a folder with the security updates that the machine lacks.
+async fn updates(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &["into", "in", "json"], 1, false)?;
+    let socket = a.data(a.word(0, "machine")?).join("control.sock");
+    let into = Path::new(a.flag("into").ok_or("updates needs --into FOLDER, one that is not there yet")?);
+    let ask = updates::Ask { socket: &socket, inside: a.flag("in"), into };
+    let v = tokio::select! {
+        v = updates::gather(&ask, &|said| eprintln!("uchron: {said}")) => v?,
+        _ = tokio::signal::ctrl_c() => return Err("it was interrupted, and nothing of it is kept".into()),
+    };
+    println!("{}", if a.flag("json").is_some() { v.to_string() } else { updates::text(&v, into) });
     Ok(())
 }
 

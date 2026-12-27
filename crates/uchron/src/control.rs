@@ -2,6 +2,8 @@
 //! line. A command that takes a while sends `{"say": ...}` lines as it goes; the last line is the answer. Only the
 //! gate's owner may use it.
 
+mod bench;
+
 use crate::{
     Res,
     flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Start},
@@ -66,11 +68,17 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "blame" | "exam" | "undo" | "keep", None) => json!({"error":
-                "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
+            ("point" | "points" | "requests" | "patch" | "blame" | "exam" | "bench" | "undo" | "keep", None) => {
+                json!({"error":
+                "this gate watches a machine virtax does not know here, so it can only hold and tell its status"})
+            }
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("exam", Some(flow)) => match exam(flow, rest, &mut lines, &mut wr).await {
+                Ok(()) => return Ok(()),
+                Err(e) => json!({"error": e.to_string()}),
+            },
+            ("bench", Some(flow)) => match bench::bench(flow, rest, &mut lines, &mut wr).await {
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },

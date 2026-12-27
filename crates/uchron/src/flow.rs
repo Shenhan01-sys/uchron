@@ -5,6 +5,7 @@
 //! does not, the replay itself cannot be trusted, and uchron refuses to swap whatever the candidate says. When the
 //! operator tells which requests were the attack, a third twin lives through the history in which they never came.
 
+mod bench;
 mod blame;
 #[cfg(test)]
 mod chance;
@@ -15,6 +16,7 @@ mod needed;
 mod review;
 mod seconds;
 
+pub use bench::Bench;
 pub use blame::{BlameAsk, Page, Sign};
 pub use exam::Exam;
 
@@ -79,8 +81,8 @@ const PATIENT: Duration = Duration::from_secs(30);
 const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
-/// What the twins of an exam can be.
-const ROLES: [&str; 6] = ["control", "without", "workbench", "candidate", "second", "search"];
+/// What a twin can be.
+const ROLES: [&str; 7] = ["control", "without", "workbench", "candidate", "second", "search", "bench"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
