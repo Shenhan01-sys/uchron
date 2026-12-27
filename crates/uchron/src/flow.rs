@@ -1492,7 +1492,9 @@ impl Flow {
             let mut became: Vec<Value> = judged.fended.iter().map(became).collect();
             // Whoever has to say whether that is a no needs what is the same as well: a page that says no first and goes on
             // as before has only that to tell it by.
-            for b in became.iter_mut().filter(|b| report::to_look_at(b)).take(LOOKED_AT) {
+            let waits = |b: &Value| b["no"].as_u64().is_some_and(|no| judged.unsure.contains(&no));
+            became.sort_by_key(|b| !waits(b));
+            for b in became.iter_mut().filter(|b| report::to_look_at(b)).take(LOOKED_AT.max(judged.unsure.len())) {
                 let no = b["no"].as_u64().unwrap_or(0);
                 let then = self.tail.lock().await.record(no).ok().flatten();
                 let now = judged.fended.get(&no).and_then(|c| c.response.clone());
@@ -1500,6 +1502,7 @@ impl Flow {
                     b["both"] = report::both(&then.response, &now);
                 }
             }
+            became.sort_by_key(|b| b["no"].as_u64());
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
                 "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent, "unsure": judged.unsure,
                 "became": became,

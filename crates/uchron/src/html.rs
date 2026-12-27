@@ -143,7 +143,7 @@ fn histories(r: &Value) -> String {
 fn looks(attack: &Value) -> String {
     let unsure = numbers(&attack["unsure"]);
     let mut out = String::new();
-    for b in attack["became"].as_array().into_iter().flatten().filter(|b| crate::report::to_look_at(b)) {
+    for b in crate::report::asked_first(attack).into_iter().filter(|b| crate::report::to_look_at(b)) {
         let (no, both) = (b["no"].as_u64().unwrap_or(0), &b["both"]);
         let ask = if unsure.contains(&no) {
             "The patch is refused until you say that this is a no"
