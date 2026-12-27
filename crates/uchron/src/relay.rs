@@ -1,0 +1,573 @@
+//! How an agent in a machine without a network device asks its model something. A helper beside it, `uchron-room`, carries
+//! its connections through the one line that uchron holds, and here they come out: read as requests, held against the
+//! rules, and sent on to one address, with a key that the agent never sees.
+//!
+//! The agent may be anybody's, or an honest one that a thief's words have turned. So nothing goes by what it says about
+//! itself, and what is not known here is refused. A model's own provider would go out for whoever asks: it opens web
+//! pages, calls other servers and fetches pictures by their address. None of that is passed on.
+
+use crate::{
+    Res,
+    http1::{Reader, Request, Response},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    process::Command,
+    sync::mpsc,
+};
+
+/// How long a model may take for one answer, and how much an agent may say and be told at once.
+const PATIENCE: Duration = Duration::from_secs(600);
+const LONGEST: usize = 8 << 20;
+const TOLD: u64 = 32 << 20;
+/// How many connections may be open at a time, and how many bytes one piece may have.
+const OPEN: usize = 16;
+const PIECE: usize = 1 << 20;
+/// How many refusals are kept for the report.
+const KEPT: usize = 50;
+/// What a request to a model may hold. All of it is words, numbers, and tools that the agent runs itself.
+const PARTS: [&str; 27] = [
+    "model",
+    "messages",
+    "system",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop",
+    "stop_sequences",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "thinking",
+    "metadata",
+    "output_config",
+    "context_management",
+    "cache_control",
+    "response_format",
+    "reasoning_effort",
+    "seed",
+    "options",
+    "keep_alive",
+    "format",
+    "think",
+];
+
+/// Where the model is, and what whoever pays for it has to show there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub at: String,
+    /// The path in that address, which is what the agent has to ask for.
+    path: String,
+    /// A file with the headers that hold the key, one in a line.
+    key: Option<PathBuf>,
+}
+
+impl Model {
+    pub fn new(at: &str, key: Option<PathBuf>) -> Res<Self> {
+        let rest = at.strip_prefix("https://").or(at.strip_prefix("http://"));
+        let path = rest.and_then(|rest| rest.find('/').map(|slash| &rest[slash..])).filter(|path| path.len() > 1);
+        let plain = at.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'?' | b'#' | b'@'));
+        match path.filter(|_| plain) {
+            Some(path) => Ok(Model { path: path.into(), at: at.into(), key }),
+            None => Err(format!("{at} is no address of a model: give one like https://host/v1/messages").into()),
+        }
+    }
+
+    /// The headers with the key. They are read each time, so a key can be changed while an agent is at work.
+    fn key(&self) -> Res<Vec<(String, String)>> {
+        let Some(file) = &self.key else { return Ok(Vec::new()) };
+        let said = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let header = |line: &str| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_string(), value.trim().to_string())).filter(|(n, v)| fits(n) && fits(v))
+        };
+        let lines = said.lines().filter(|l| !l.trim().is_empty());
+        let all: Option<Vec<_>> = lines.map(header).collect();
+        all.filter(|all| !all.is_empty())
+            .ok_or_else(|| format!("{} holds no line like \"x-api-key: ...\"", file.display()).into())
+    }
+}
+
+/// Whether this can stand in a header, and in what curl is told of it.
+fn fits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\\'))
+}
+
+/// Why a request may not go to a model, when it may not: something in it would have the provider go out, or is not known.
+fn refused(asked: &Value) -> Option<String> {
+    let Some(all) = asked.as_object() else { return Some("it is no object".into()) };
+    if let Some(part) = all.keys().find(|k| !PARTS.contains(&k.as_str())) {
+        return Some(format!("{part:?} is not known here"));
+    }
+    if !all.get("model").is_some_and(Value::is_string) || !all.get("messages").is_some_and(Value::is_array) {
+        return Some("it names no model, or holds no messages".into());
+    }
+    for tool in listed(&all.get("tools").cloned().unwrap_or_default()) {
+        match tool.get("type") {
+            None => {}
+            Some(kind) if kind == "custom" || kind == "function" => {}
+            Some(kind) => return Some(format!("a tool of the kind {kind} is run by the provider")),
+        }
+    }
+    let system = all.get("system").and_then(content);
+    let said = listed(&all["messages"]).into_iter().find_map(|m| m.get("content").and_then(content));
+    system.or(said)
+}
+
+fn listed(v: &Value) -> Vec<&Value> {
+    v.as_array().into_iter().flatten().collect()
+}
+
+/// The same for what one message says.
+fn content(v: &Value) -> Option<String> {
+    let block = |b: &Value| {
+        let kind = b["type"].as_str().unwrap_or("nothing");
+        match kind {
+            "text" | "thinking" | "redacted_thinking" | "tool_use" => None,
+            "tool_result" => b.get("content").and_then(content),
+            "image" | "document" if matches!(b["source"]["type"].as_str(), Some("base64" | "text")) => None,
+            "image" | "document" => Some(format!("a {kind} may come along, and not by its address")),
+            _ => Some(format!("a part of the kind {kind:?} is not known here")),
+        }
+    };
+    match v {
+        Value::Null | Value::String(_) => None,
+        Value::Array(all) => all.iter().find_map(block),
+        _ => Some("a message holds neither words nor parts".into()),
+    }
+}
+
+/// What the agent may still ask, and what came of everything it asked.
+pub struct Relay {
+    model: Model,
+    left: AtomicU64,
+    asked: AtomicU64,
+    refused: Mutex<Vec<String>>,
+    /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
+    clean: Box<dyn Fn(&mut Value) + Send + Sync>,
+    /// Where everything that was asked and told is kept.
+    dir: PathBuf,
+}
+
+impl Relay {
+    pub fn new(
+        model: Model,
+        asks: u64,
+        dir: &Path,
+        clean: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) -> Res<Arc<Self>> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let (asked, refused) = (AtomicU64::new(0), Mutex::default());
+        Ok(Arc::new(Relay {
+            model,
+            left: AtomicU64::new(asks),
+            asked,
+            refused,
+            clean: Box::new(clean),
+            dir: dir.into(),
+        }))
+    }
+
+    /// How often the model was asked, and what was not passed on.
+    pub fn told(&self) -> Value {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        json!({"asked": self.asked.load(SeqCst), "refused": *refused})
+    }
+
+    fn refuse(&self, status: u16, why: String) -> Response {
+        let mut all = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() < KEPT {
+            all.push(why.chars().take(200).collect());
+        }
+        Response::own(status, "Refused", &why)
+    }
+
+    /// Carries the agent's connections until the line ends. `heard` is what the helper beside it writes, `say` what it
+    /// reads.
+    pub async fn serve(self: &Arc<Self>, mut heard: mpsc::Receiver<Vec<u8>>, say: mpsc::Sender<Vec<u8>>) -> Res<()> {
+        let (mut open, mut buf) = (HashMap::<u32, DuplexStream>::new(), Vec::new());
+        let mut at_work = tokio::task::JoinSet::new();
+        while let Some(more) = heard.recv().await {
+            buf.extend(more);
+            while let Some((no, piece)) = next_piece(&mut buf)? {
+                while at_work.try_join_next().is_some() {}
+                if no == 0 {
+                    continue;
+                }
+                if piece.is_empty() {
+                    // It said all it had to, and may still wait for the answer.
+                    if let Some(mut theirs) = open.remove(&no) {
+                        let _ = theirs.shutdown().await;
+                    }
+                    continue;
+                }
+                if !open.contains_key(&no) {
+                    if at_work.len() >= OPEN {
+                        self.refuse(429, format!("more than {OPEN} connections at a time"));
+                        let _ = say.send(pieced(no, &[])).await;
+                        continue;
+                    }
+                    let (theirs, ours) = tokio::io::duplex(PIECE);
+                    let (relay, say) = (self.clone(), say.clone());
+                    at_work.spawn(async move { relay.one(no, ours, say).await });
+                    open.insert(no, theirs);
+                }
+                if let Some(theirs) = open.get_mut(&no)
+                    && theirs.write_all(&piece).await.is_err()
+                {
+                    open.remove(&no); // it was answered, whatever else it says
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers one connection, which asks one thing.
+    async fn one(self: Arc<Self>, no: u32, ours: DuplexStream, say: mpsc::Sender<Vec<u8>>) {
+        let mut reader = Reader::new(ours);
+        let asked = async {
+            let head = reader.request_head().await?.ok_or_else(|| crate::http1::bad("it asked nothing"))?;
+            reader.request_body(head, LONGEST).await
+        };
+        let answer = match tokio::time::timeout(PATIENCE, asked).await {
+            Ok(Ok(asked)) => self.pass_on(no, &asked, &say).await.err(),
+            Ok(Err(e)) => Some(self.refuse(400, format!("a request that could not be read: {e}"))),
+            Err(_) => None,
+        };
+        if let Some(answer) = answer {
+            let _ = say.send(pieced(no, &answer.encode(false, true))).await;
+        }
+        let _ = say.send(pieced(no, &[])).await;
+    }
+
+    /// Asks the model, and tells what it says as it says it. Gives the answer when it is none of the model's.
+    async fn pass_on(&self, no: u32, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Result<(), Response> {
+        let path = asked.target.split('?').next().unwrap_or("");
+        if asked.method != "POST" || path != self.model.path {
+            let what = format!("{} {}", asked.method, asked.target);
+            return Err(self.refuse(404, format!("{what}: only POST {} goes on to the model", self.model.path)));
+        }
+        let Ok(mut body) = serde_json::from_slice::<Value>(&asked.body) else {
+            return Err(self.refuse(400, "a request that is no JSON".into()));
+        };
+        if let Some(why) = refused(&body) {
+            return Err(self.refuse(400, why));
+        }
+        if self.left.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
+            return Err(self.refuse(429, "it has asked as often as it may".into()));
+        }
+        (self.clean)(&mut body);
+        let n = self.asked.fetch_add(1, SeqCst) + 1;
+        // Written anew: of a name that stands there twice the provider might take the other one.
+        let file = self.dir.join(format!("{n:04}.json"));
+        let sent = self.send(no, &file, &body, asked, say).await;
+        sent.map_err(|e| Response::own(502, "Bad Gateway", &format!("the model could not be asked: {e}")))
+    }
+
+    async fn send(&self, no: u32, file: &Path, body: &Value, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
+        std::fs::write(file, body.to_string())?;
+        // What it may say itself beside the body: which form of the interface it speaks.
+        let theirs = asked.headers.iter().filter(|(k, _)| {
+            ["anthropic-version", "anthropic-beta", "accept"].iter().any(|name| k.eq_ignore_ascii_case(name))
+        });
+        let theirs = theirs.map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned())).filter(|(_, v)| fits(v));
+        // Told through curl's input, for everybody on this computer sees its command line.
+        let mut told = format!("url = \"{}\"\n", self.model.at);
+        for (name, value) in theirs.chain(self.model.key()?) {
+            told.push_str(&format!("header = \"{name}: {value}\"\n"));
+        }
+        let mut curl = Command::new("curl");
+        curl.args(["-q", "--silent", "--show-error", "--globoff", "--proto", "=http,https", "--http1.1", "--raw"]);
+        curl.args(["--include", "--suppress-connect-headers", "--no-buffer", "--max-redirs", "0"]);
+        curl.args(["--connect-timeout", "20", "--max-time", &PATIENCE.as_secs().to_string()]);
+        curl.args([
+            "--header",
+            "Content-Type: application/json",
+            "--header",
+            "Expect:",
+            "--header",
+            "Connection: close",
+        ]);
+        curl.args(["--config", "-", "--request", "POST"]);
+        curl.arg("--data-binary").arg(format!("@{}", file.display())).env_remove("VIRTAX_API_KEY");
+        let mut curl =
+            curl.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut stdin = curl.stdin.take().ok_or("curl takes no words")?;
+        stdin.write_all(told.as_bytes()).await?;
+        drop(stdin);
+        let mut out = curl.stdout.take().ok_or("curl says nothing")?;
+        let mut kept = tokio::fs::File::create(file.with_extension("answer")).await?;
+        let (mut piece, mut all) = (vec![0; 32 * 1024], 0u64);
+        loop {
+            let n = out.read(&mut piece).await?;
+            if n == 0 {
+                break;
+            }
+            all += n as u64;
+            if all > TOLD {
+                return Err(format!("the answer has more than {} MiB", TOLD >> 20).into());
+            }
+            kept.write_all(&piece[..n]).await?;
+            say.send(pieced(no, &piece[..n])).await?;
+        }
+        kept.flush().await?;
+        let done = curl.wait_with_output().await?;
+        match done.status.success() || all > 0 {
+            true => Ok(()),
+            false => Err(String::from_utf8_lossy(&done.stderr).trim().to_string().into()),
+        }
+    }
+}
+
+fn pieced(no: u32, piece: &[u8]) -> Vec<u8> {
+    [&no.to_be_bytes()[..], &(piece.len() as u32).to_be_bytes(), piece].concat()
+}
+
+/// Takes the first piece out of what came so far, when all of it is there.
+fn next_piece(buf: &mut Vec<u8>) -> Res<Option<(u32, Vec<u8>)>> {
+    let word = |at: usize| buf.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (Some(no), Some(length)) = (word(0), word(4)) else { return Ok(None) };
+    let length = length as usize;
+    if length > PIECE {
+        return Err("the helper beside the agent says something else than it should".into());
+    }
+    if buf.len() < 8 + length {
+        return Ok(None);
+    }
+    let piece = buf[8..8 + length].to_vec();
+    buf.drain(..8 + length);
+    Ok(Some((no, piece)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::Secrets;
+    use tokio::net::TcpListener;
+
+    /// A folder of its own for each test, gone when that is over.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("uchron-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Dir(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn words(text: &str) -> Value {
+        json!({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": text}]})
+    }
+
+    fn post(path: &str, headers: &str, body: &str) -> Vec<u8> {
+        format!("POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    /// A model that says how it was asked, and tells every word it hears.
+    async fn model() -> (String, Arc<Mutex<Vec<Request>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, heard) = (listener.local_addr().unwrap(), Arc::new(Mutex::new(Vec::new())));
+        let all = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let mut rd = Reader::new(rd);
+                let head = rd.request_head().await.unwrap().unwrap();
+                let asked = rd.request_body(head, 1 << 24).await.unwrap();
+                let away = String::from_utf8_lossy(&asked.body).contains("go away");
+                all.lock().unwrap().push(asked);
+                let answer: &[u8] = match away {
+                    true => b"HTTP/1.1 307 Elsewhere\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n",
+                    false => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                };
+                wr.write_all(answer).await.unwrap();
+            }
+        });
+        (format!("http://{at}/v1/messages"), heard)
+    }
+
+    /// What comes back on each connection when all of this is said at once.
+    async fn said(relay: &Arc<Relay>, all: Vec<Vec<u8>>) -> Vec<String> {
+        let ((hear, heard), (say, mut back)) = (mpsc::channel(8), mpsc::channel::<Vec<u8>>(8));
+        let (relay, many) = (relay.clone(), all.len());
+        let served = tokio::spawn(async move { relay.serve(heard, say).await.map_err(|e| e.to_string()) });
+        tokio::spawn(async move {
+            hear.send(pieced(0, &[])).await.unwrap();
+            for (no, asks) in (1..).zip(all) {
+                // Cut where no piece ends.
+                for part in pieced(no, &asks).chunks(700) {
+                    hear.send(part.to_vec()).await.unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        });
+        let (mut answers, mut open, mut buf) = (vec![Vec::new(); many], many, Vec::new());
+        while open > 0 {
+            buf.extend(back.recv().await.expect("an answer to each"));
+            while let Some((no, piece)) = next_piece(&mut buf).unwrap() {
+                open -= usize::from(piece.is_empty());
+                answers[no as usize - 1].extend(piece);
+            }
+        }
+        served.abort();
+        answers.into_iter().map(|a| String::from_utf8(a).unwrap()).collect()
+    }
+
+    fn relay(name: &str, at: &str, key: Option<PathBuf>, asks: u64) -> (Dir, Arc<Relay>) {
+        let (dir, secrets) = (Dir::new(name), Mutex::new(Secrets::default()));
+        let clean = move |v: &mut Value| secrets.lock().unwrap().clean_all(v);
+        let relay = Relay::new(Model::new(at, key).unwrap(), asks, &dir.0.join("asks"), clean).unwrap();
+        (dir, relay)
+    }
+
+    #[tokio::test]
+    async fn the_model_is_asked_with_a_key_that_the_agent_neither_has_nor_can_replace() {
+        let (at, heard) = model().await;
+        let keys = Dir::new("relay-keys");
+        std::fs::create_dir_all(&keys.0).unwrap();
+        let key = keys.0.join("key");
+        std::fs::write(&key, "x-api-key: the-owner-s\n").unwrap();
+        let (dir, relay) = relay("relay-key", &at, Some(key), 9);
+        let theirs = "x-api-key: a-thief-s\r\nAuthorization: Bearer a-thief-s\r\nX-Other: 1\r\nanthropic-version: 2023-06-01\r\n";
+        let body = words("login with password=correcthorse9 please").to_string();
+        let answers = said(&relay, vec![post("/v1/messages?beta=true&to=elsewhere", theirs, &body)]).await;
+        assert!(answers[0].starts_with("HTTP/1.1 200 OK") && answers[0].contains("hello"), "{answers:?}");
+        let asked = heard.lock().unwrap().remove(0);
+        let all: Vec<String> =
+            asked.headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v)).to_lowercase()).collect();
+        assert!(
+            all.contains(&"x-api-key: the-owner-s".into()) && all.contains(&"anthropic-version: 2023-06-01".into())
+        );
+        assert!(!all.iter().any(|h| h.contains("thief") || h.starts_with("x-other")), "{all:?}");
+        assert_eq!(asked.target, "/v1/messages", "nothing goes along behind the path");
+        let body = String::from_utf8(asked.body).unwrap();
+        assert!(body.contains("password=«secret") && !body.contains("correcthorse9"), "{body}");
+        assert!(dir.0.join("asks/0001.json").exists() && dir.0.join("asks/0001.answer").exists());
+        assert_eq!(relay.told(), json!({"asked": 1, "refused": []}));
+    }
+
+    #[tokio::test]
+    async fn nothing_else_goes_on_and_nobody_is_sent_elsewhere() {
+        let (at, heard) = model().await;
+        let (_dir, relay) = relay("relay-else", &at, None, 2);
+        let good = words("hi").to_string();
+        let asks = vec![
+            post("/v1/files", "", &good),
+            b"GET /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+            post("/v1/messages", "", "{\"model\": "),
+            b"\x16\x03\x01 no words at all\r\n\r\n".to_vec(),
+        ];
+        for answer in said(&relay, asks).await {
+            assert!(answer.starts_with("HTTP/1.1 40"), "{answer}");
+        }
+        assert!(heard.lock().unwrap().is_empty(), "the model heard of none of them");
+        let away = said(&relay, vec![post("/v1/messages", "", &words("go away").to_string())]).await;
+        assert!(away[0].starts_with("HTTP/1.1 307"), "it is told so, and not taken there: {away:?}");
+        let asks = vec![post("/v1/messages", "", &good), post("/v1/messages", "", &good)];
+        let mut last: Vec<String> = said(&relay, asks).await.iter().map(|a| a[9..12].to_string()).collect();
+        last.sort();
+        assert_eq!(last, ["200", "429"], "two in all, and no more");
+        let told = relay.told();
+        assert_eq!((&told["asked"], told["refused"].as_array().unwrap().len()), (&json!(2), 5), "{told}");
+    }
+
+    #[test]
+    fn whatever_would_have_the_provider_go_out_is_refused() {
+        let with = |part: &str, v: Value| {
+            let mut asked = words("hi");
+            asked[part] = v;
+            refused(&asked)
+        };
+        let says = |block: Value| with("messages", json!([{"role": "user", "content": [block]}]));
+        let mine =
+            json!([{"name": "fetch", "description": "d", "input_schema": {"properties": {"url": {"type": "string"}}}}]);
+        for good in [
+            refused(&words("hi")),
+            with("tools", mine),
+            with("tools", json!([{"type": "function", "function": {"name": "f"}}])),
+            with("system", json!([{"type": "text", "text": "be brief", "cache_control": {"type": "ephemeral"}}])),
+            says(json!({"type": "tool_use", "id": "1", "name": "fetch", "input": {"url": "http://x"}})),
+            says(json!({"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "x"}]})),
+            says(json!({"type": "image", "source": {"type": "base64", "data": ""}})),
+        ] {
+            assert_eq!(good, None);
+        }
+        let by_address = json!({"type": "image", "source": {"type": "url", "url": "http://x/?data"}});
+        for bad in [
+            with("tools", json!([{"type": "web_search_20250305", "name": "web_search"}])),
+            with("tools", json!([{"name": "f"}, {"type": "web_fetch_20250910", "name": "web_fetch"}])),
+            with("tools", json!([{"type": "code_execution_20250825", "name": "c"}])),
+            with("mcp_servers", json!([{"type": "url", "url": "http://x"}])),
+            with("container", json!("c")),
+            with("something_new", json!(1)),
+            with("system", json!([by_address])),
+            says(by_address.clone()),
+            says(json!({"type": "document", "source": {"type": "file", "file_id": "f"}})),
+            says(json!({"type": "tool_result", "content": [by_address]})),
+            says(json!({"type": "image_url", "image_url": {"url": "http://x"}})),
+            says(json!({"type": "container_upload", "file_id": "f"})),
+            says(json!({"text": "of no kind"})),
+            with("messages", json!([{"role": "user", "content": {"type": "text"}}])),
+            with("messages", json!("hi")),
+            refused(&json!([1])),
+        ] {
+            assert!(bad.is_some());
+        }
+    }
+
+    #[test]
+    fn an_address_has_to_be_one_and_a_key_has_to_be_a_header() {
+        for bad in [
+            "v1/messages",
+            "https://host",
+            "https://host/",
+            "ftp://host/x",
+            "https://a@host/v1",
+            "https://h/v?x=1",
+            "https://h/\"x",
+        ] {
+            assert!(Model::new(bad, None).is_err(), "{bad}");
+        }
+        let dir = Dir::new("relay-key-file");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("key");
+        let model = Model::new("https://host/v1/messages", Some(file.clone())).unwrap();
+        for (said, good) in [("x-api-key: k\n\n", true), ("k", false), ("", false), ("a: b\nurl = \"http://x\"", false)]
+        {
+            std::fs::write(&file, said).unwrap();
+            assert_eq!(model.key().is_ok(), good, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_says_something_else_ends_the_line() {
+        let mut buf = pieced(3, b"abc");
+        buf.extend(&pieced(4, b"")[..5]);
+        assert_eq!(next_piece(&mut buf).unwrap(), Some((3, b"abc".to_vec())));
+        assert_eq!(next_piece(&mut buf).unwrap(), None, "the rest is still to come");
+        assert!(next_piece(&mut b"HTTP/1.1 200 OK".to_vec()).is_err());
+    }
+}

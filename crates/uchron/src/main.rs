@@ -21,6 +21,7 @@ mod mend;
 mod names;
 mod points;
 mod record;
+mod relay;
 mod report;
 mod rules;
 mod secrets;
