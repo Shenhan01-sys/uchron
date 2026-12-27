@@ -45,9 +45,9 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
    agent reaches another twin, or the machine that answers visitors.
 3. **Their clocks are held.** Virtax sets the clock of a new twin to today. A small helper in it, which virtax runs as a
    guest service, wakes at that moment, sets it back, and holds it where it was when each request came in. So sessions last
-   as long as they did, and dates come out the same. It goes back only while nobody in the twin is at work: MariaDB's timer
-   thread, caught in the middle of a round, would go round for ever. Those moments are read from the machine, not from the
-   gate, for a capture moves a machine's clock, by as much as 73 ms in our lab.
+   as long as they did, and dates come out the same. Whoever saw today in that instant is let out of it again: MariaDB's
+   timer thread, caught in the middle of a round, would go round for ever. Those moments are read from the machine, not
+   from the gate, for a capture moves a machine's clock, by as much as 73 ms in our lab.
 4. **Nobody writes a test.** The witness must answer every request as the machine did, or the replay cannot be trusted and
    nothing is swapped. The patched twin gets the attack as well, and must answer like the one that was never attacked. An
    empty patch is refused, because the hole is still open. One that says no and does the intruder's bidding all the same is

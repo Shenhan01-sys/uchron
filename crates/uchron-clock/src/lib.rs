@@ -16,8 +16,8 @@
 //! every timer in it that waits for a time of day is due at once. MariaDB's thread for timers then looks at the clock,
 //! and goes round until none is due by that look. When the clock goes back to last week in the middle of its round, all
 //! that it starts anew stays due for ever: it never comes out, and every INSERT that needs a timer waits for it. So the
-//! clock goes back when nobody in the machine is at work, and when somebody runs in circles all the same, it shows today
-//! once more until they are out.
+//! clock goes back before anybody else has had their turn, as well as this can, and when somebody runs in circles all the
+//! same, it shows today once more until they are out.
 
 #[cfg(target_os = "linux")]
 mod away;
@@ -50,7 +50,7 @@ const STRANGERS: usize = 32;
 const LEAP: f64 = 1.0;
 /// How long ago such a step may have been to come from the machine's birth.
 const JUST_NOW: Duration = Duration::from_secs(20);
-/// How long everybody in the machine has to come to rest before the clock goes back.
+/// How long everybody in the machine has to come to rest before the gate sets the clock back.
 const REST: Duration = Duration::from_millis(3);
 /// How long somebody may be at work after it did, before they are taken to run in circles: in a machine that was just
 /// born there is much to do for a moment, and in one that waits for the next request there is not.
@@ -186,7 +186,6 @@ impl Clock {
 
     /// Puts the clock back to where it was before it leapt, with nobody left behind who saw the later time.
     fn put_back(&self, leap: Leap, busy: Duration) -> io::Result<()> {
-        self.rest(REST);
         (self.set)(leap.before)?;
         for _ in 0..OUT {
             if self.rest(busy) {
@@ -337,7 +336,10 @@ impl Clock {
                     let now = (self.now)();
                     let set = match now - secs > STEP {
                         // The gate asks something again as of a moment ago.
-                        true => self.put_back(Leap { before: secs, after: now, at: Instant::now() }, BUSY),
+                        true => {
+                            self.rest(REST);
+                            self.put_back(Leap { before: secs, after: now, at: Instant::now() }, BUSY)
+                        }
                         false => (self.set)(secs),
                     };
                     held.seen = Some((secs, Instant::now()));
@@ -527,15 +529,16 @@ mod tests {
 
     #[test]
     fn nobody_who_looked_at_todays_clock_is_left_running_in_circles() {
-        // At rest when the clock leaps, at work for a moment, for longer than the clock waits, and in a twin of a twin.
-        for (works, held, late) in [(0, false, false), (1, false, false), (20, false, true), (20, true, true)] {
+        // At rest when the clock leaps, at work for a moment, for longer, and in a twin of a twin.
+        for (works, held, late) in [(0, false, false), (1, false, true), (20, false, true), (20, true, true)] {
             WALL.take();
             let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
             wall(500.0);
             clock.tick(start);
             assert_eq!(says_here(&clock, if held { "T 500\n" } else { "P 1\n" }), "ok\n");
             wall(900_000.0);
-            WORKS.set((Some(Instant::now() + Duration::from_millis(works)), 900_000.0));
+            let until = (works > 0).then(|| Instant::now() + Duration::from_millis(works));
+            WORKS.set((until, 900_000.0));
             clock.tick(start + WATCH_EVERY);
             let (now, set) = WALL.with_borrow(|wall| (wall.0, wall.1.clone()));
             assert_eq!(now, 500.0, "{works}: it is held where the point was: {set:?}");
