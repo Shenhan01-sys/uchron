@@ -840,10 +840,14 @@ impl Bench {
         Ok(lines)
     }
 
-    /// Ends it, and waits until the twin is gone: only then can somebody undo a swap, or patch.
-    async fn done(mut self) -> Res<()> {
-        self.line.ask("done", |_| ()).await?;
-        Ok(())
+    /// Does the work, ends the bench whatever came of it, and waits until the twin is gone: only then can somebody
+    /// undo a swap, or patch.
+    async fn until_done<T>(mut self, work: impl AsyncFnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let came = work(&mut self).await;
+        let ended = self.line.ask("done", |_| ()).await;
+        let came = came?; // what went wrong with the work says more than what went wrong with the end
+        ended?;
+        Ok(came)
     }
 }
 
@@ -877,6 +881,36 @@ impl Drop for Half {
     }
 }
 
+/// What apt in the twin says is missing, and how many more there are that close no hole, when that can be told.
+async fn count(
+    bench: &mut Bench,
+    lists: &Lists,
+    machine: &Machine,
+    dir: &Path,
+    tell: Tell<'_>,
+) -> Res<(Sorted, Option<usize>)> {
+    let files = carry(lists, machine, dir)?;
+    bench.put(&files.iter().collect::<Vec<_>>()).await?;
+    tell("apt in the twin checks the signatures, and counts");
+    let missing = Missing::read(&bench.ask("count").await?)?;
+    let mut found = sorted(&missing)?;
+    with_new(bench, &mut found).await?;
+    let mut packages: Vec<&String> = found.updates.values().flat_map(|u| &u.packages).collect();
+    packages.sort();
+    if !packages.is_empty() {
+        let names = packages.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(" ");
+        let open: BTreeSet<String> = told(&bench.ask(&format!("open {names}")).await?, "open").collect();
+        found.updates.values_mut().for_each(|u| u.used = u.packages.iter().any(|p| open.contains(p)));
+    }
+    if lists.ordinary.is_empty() {
+        return Ok((found, None));
+    }
+    // How many more there are that close no hole is only good to know.
+    let missed: BTreeSet<&String> = missing.all.iter().map(|g| &g.name).chain(&missing.back).collect();
+    let said = bench.ask("ordinary").await.ok();
+    Ok((found, said.map(|said| told(&said, "other").filter(|o| !missed.contains(o)).count())))
+}
+
 /// Fills a folder with the security updates that the machine lacks and an `updates.json` that tells what they are, and
 /// gives what stands in there.
 pub async fn gather(ask: &Ask<'_>, tell: Tell<'_>) -> Res<Value> {
@@ -890,40 +924,18 @@ async fn gather_from(web: &Web, ask: &Ask<'_>, now: i64, tell: Tell<'_>) -> Res<
     std::fs::create_dir(&dir)?;
 
     // Fetching takes a while, and while there is a bench nobody can undo a swap. So there are two, a short one each.
-    let mut bench = Bench::open(ask, &dir, tell).await?;
-    let machine = Machine::read(&bench.ask("ask").await?)?;
-    bench.done().await?;
+    let bench = Bench::open(ask, &dir, tell).await?;
+    let machine = bench.until_done(async |bench| Machine::read(&bench.ask("ask").await?)).await?;
     let lists = fetch_lists(web, &machine, &dir, now, tell).await?;
 
-    let mut bench = Bench::open(ask, &dir, tell).await?;
+    let bench = Bench::open(ask, &dir, tell).await?;
     let asked = format!(
         "machine {}, point {} from {}",
         bench.brief["machine"].as_str().unwrap_or("?"),
         bench.brief["point"].as_str().unwrap_or("?"),
         bench.brief["at"].as_f64().map(points::shown).unwrap_or_default()
     );
-    let files = carry(&lists, &machine, &dir)?;
-    bench.put(&files.iter().collect::<Vec<_>>()).await?;
-    tell("apt in the twin checks the signatures, and counts");
-    let missing = Missing::read(&bench.ask("count").await?)?;
-    let mut found = sorted(&missing)?;
-    with_new(&mut bench, &mut found).await?;
-    let mut packages: Vec<&String> = found.updates.values().flat_map(|u| &u.packages).collect();
-    packages.sort();
-    if !packages.is_empty() {
-        let names = packages.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(" ");
-        let open: BTreeSet<String> = told(&bench.ask(&format!("open {names}")).await?, "open").collect();
-        found.updates.values_mut().for_each(|u| u.used = u.packages.iter().any(|p| open.contains(p)));
-    }
-    // How many more there are that close no hole is only good to know.
-    let missed: BTreeSet<&String> = missing.all.iter().map(|g| &g.name).chain(&missing.back).collect();
-    let others = match lists.ordinary.is_empty() {
-        true => None,
-        false => {
-            bench.ask("ordinary").await.ok().map(|said| told(&said, "other").filter(|o| !missed.contains(o)).count())
-        }
-    };
-    bench.done().await?;
+    let (mut found, others) = bench.until_done(async |bench| count(bench, &lists, &machine, &dir, tell).await).await?;
 
     fetch_updates(web, &lists, &found, &half.0, tell).await?;
     if machine.system == "ubuntu"
@@ -1505,6 +1517,8 @@ mod tests {
         /// What the twin's script answers, by its first word, and how it ends.
         answers: Arc<Mutex<BTreeMap<String, (i32, String)>>>,
         put: Arc<Mutex<Vec<String>>>,
+        /// How many benches were opened and not ended.
+        benches: Arc<Mutex<i32>>,
     }
 
     use std::sync::Arc;
@@ -1557,6 +1571,7 @@ mod tests {
                 serves: Arc::new(Mutex::new(serves)),
                 answers: Arc::new(Mutex::new(answers.map(|(k, v)| (k.to_string(), (0, v))).into())),
                 put: Arc::default(),
+                benches: Arc::default(),
                 dir,
             };
             stage.with_archive().await.with_gate()
@@ -1593,10 +1608,10 @@ mod tests {
 
         fn with_gate(self) -> Self {
             let listener = UnixListener::bind(self.dir.join("control.sock")).unwrap();
-            let (answers, put) = (self.answers.clone(), self.put.clone());
+            let (answers, put, benches) = (self.answers.clone(), self.put.clone(), self.benches.clone());
             tokio::spawn(async move {
                 while let Ok((s, _)) = listener.accept().await {
-                    let (answers, put) = (answers.clone(), put.clone());
+                    let (answers, put, benches) = (answers.clone(), put.clone(), benches.clone());
                     tokio::spawn(async move {
                         let (rd, mut wr) = s.into_split();
                         let mut lines = BufReader::new(rd).lines();
@@ -1606,7 +1621,10 @@ mod tests {
                             let answer = match word {
                                 "bench" => match answers.lock().unwrap().get("bench") {
                                     Some((_, e)) => json!({"error": e}),
-                                    None => json!({"machine": "shop", "point": "pnt_12", "at": 1_798_350_000.0}),
+                                    None => {
+                                        *benches.lock().unwrap() += 1;
+                                        json!({"machine": "shop", "point": "pnt_12", "at": 1_798_350_000.0})
+                                    }
                                 },
                                 "put" => {
                                     put.lock().unwrap().push(std::fs::read_to_string(&texts[0]).unwrap_or_default());
@@ -1617,7 +1635,10 @@ mod tests {
                                     let (exit, said) = answers.lock().unwrap()[&what].clone();
                                     json!({"exit": exit, "said": said})
                                 }
-                                _ => json!({"ended": true}),
+                                _ => {
+                                    *benches.lock().unwrap() -= 1;
+                                    json!({"ended": true})
+                                }
                             };
                             let _ = wr.write_all(format!("{answer}\n").as_bytes()).await;
                         }
@@ -1629,7 +1650,10 @@ mod tests {
 
         async fn gather(&self) -> Res<Value> {
             let (socket, into) = (self.dir.join("control.sock"), self.dir.join("into"));
-            gather_from(&self.web, &Ask { socket: &socket, inside: None, into: &into }, NOW + 60, &|_| ()).await
+            let done =
+                gather_from(&self.web, &Ask { socket: &socket, inside: None, into: &into }, NOW + 60, &|_| ()).await;
+            assert_eq!(*self.benches.lock().unwrap(), 0, "a twin was left to the gate to find");
+            done
         }
 
         /// It must fail, say so, and leave nothing that somebody could take for an answer.

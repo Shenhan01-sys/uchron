@@ -12,6 +12,8 @@ use tokio::sync::{Notify, OwnedMutexGuard};
 
 /// How long somebody waits for a flow that gives way to be gone, with its twins.
 const GONE: Duration = Duration::from_secs(30);
+/// How long somebody waits for a flow that only has its twins to clear away: one whose client just went, as a rule.
+const CLEARS: Duration = Duration::from_secs(3);
 /// What a rehearsal ends with that gave way.
 pub const GAVE_WAY: &str = "it gave way to somebody who wanted something else of this gate";
 
@@ -41,7 +43,7 @@ impl Flow {
     }
 
     pub async fn slot(self: &Arc<Self>) -> Res<Slot> {
-        let one = self.one.clone().try_lock_owned().map_err(|_| BUSY)?;
+        let one = tokio::time::timeout(CLEARS, self.one.clone().lock_owned()).await.map_err(|_| BUSY)?;
         self.count_on().await?;
         Ok(self.opened(one))
     }
@@ -126,6 +128,22 @@ mod tests {
         let busy = flow.after_who_gives_way(flow.one.lock()).await.map(drop).map_err(|e| e.to_string());
         assert_eq!(busy, Err(BUSY.to_string()));
         drop(turn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn whoever_comes_while_the_last_twins_are_cleared_away_waits_for_that() {
+        let (flow, dir) = flow("clears").await;
+        let last = flow.one.clone().try_lock_owned().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(last);
+        });
+        let slot = flow.slot().await.map(drop).map_err(|e| e.to_string());
+        assert_ne!(slot, Err(BUSY.to_string()));
+        // A flow that goes on is another matter.
+        let _long = flow.one.clone().try_lock_owned().unwrap();
+        assert_eq!(flow.slot().await.map(drop).map_err(|e| e.to_string()), Err(BUSY.to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

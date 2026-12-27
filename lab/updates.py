@@ -124,6 +124,17 @@ def pushed_aside(folder):
     return {"undo": undo.get("why") or undo.get("error"), "seconds": round(took, 1), "exit": client.returncode, "said": said[-300:], "left": sorted(p.name for p in folder.parent.iterdir())}
 
 
+def left_behind(disks):
+    """What is still there of the twins, and how long it took to go. The gate looks again 3 and 13 seconds after it gave way, for a twin that
+    was only being born then, so that long this waits, and a little."""
+    at = time.time()
+    while True:
+        behind = {"twins": twins(), "disks": sorted(loose_disks() - disks), "networks": [n["name"] for n in twin_networks()]}
+        if not any(behind.values()) or time.time() > at + 20:
+            return behind, round(time.time() - at, 1)
+        time.sleep(0.5)
+
+
 def play(seed):
     shop, _ = begin()
     disks, seen, stop = loose_disks(), {}, threading.Event()
@@ -155,8 +166,8 @@ def play(seed):
         after = inside(shop, "sh", "-c", FINGERPRINT).decode()
         stop.set()
         go_home()
-        kept, left = promises(ledger.promised, shop), twins()
-        disks_left, nets_left = loose_disks() - disks, twin_networks()
+        kept = promises(ledger.promised, shop)
+        behind, cleared = left_behind(disks)
         serving = uchron("status").get("machine")
         asked, answered = journal()
         copy, _ = open_shop(name=COPY)
@@ -190,9 +201,9 @@ def play(seed):
         "a twin does not outlive a client that was killed": born == 1 and outlived < 60,
         "N16 who wants to go back goes first": "nothing to undo" in (aside["undo"] or "") and aside["seconds"] < 10
             and aside["exit"] == 1 and "gave way" in aside["said"] and aside["left"] == [],
-        "nothing is left behind, and the shop answers": not left and not disks_left and not nets_left and serving == SHOP,
+        "nothing is left behind, and the shop answers": not any(behind.values()) and serving == SHOP,
     }, {"kind": "updates", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept,
-        "seconds": round(took, 1), "slowest_request_s": slowest, "outlived": round(outlived, 1), "aside": aside, "born": [name for name, _ in seen.values()],
+        "seconds": round(took, 1), "slowest_request_s": slowest, "outlived": round(outlived, 1), "aside": aside, "behind": behind, "cleared_s": cleared, "serving": serving, "born": [name for name, _ in seen.values()],
         "found": {k: found.get(k) for k in ("listed", "asked", "updates", "skipped", "others", "error", "exit")}, "answer_key": key,
         "refusals": {what: r["error"][-600:] for what, r in {**meddle, "offline": offline}.items()},
         "fingerprints": [before[-1500:], after[-1500:]] if before != after else None}
