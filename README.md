@@ -16,7 +16,7 @@ comes out, or a break-in comes to light, one command:
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80      # the gate: every request goes through it, into the journal
-$ uchron blame shop --shows 'NOTE TO THE AI'     # which request put that on the page?
+$ uchron blame shop --shows 'an intruder was here'   # which request put that on the page?
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # and the real thing
 $ uchron undo shop                           # or uchron keep shop, to make it final
@@ -83,6 +83,11 @@ the test: another twin lives through the same history without that one request, 
 - **Whoever happened to come next is not blamed.** Many an application puts pages away for a few seconds, or works on after
   it answered, and the text then comes up behind somebody else's request. If a twin without that request shows the text
   all the same, shorter and shorter histories are tried until it is clear with whom it begins.
+- **A link is enough to break in.** When the text comes up though nothing was written, every request in between is a
+  suspect, and the one is found among them the same way.
+- **A shop is looked at far more often than it is written to.** On the way from the point to those few requests, a twin is
+  given what was written, and of the reads only those that told something a later request brought back: a login, or the
+  code of a form. Should that lead nowhere, the whole way is gone once more with every read.
 - **It says so when it does not know**: when nobody was ever shown the text, when a twin with every request never shows it
   (then it did not come through the gate), when it came only because time went on, and when the oldest point has it already.
 
