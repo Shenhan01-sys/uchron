@@ -6,11 +6,11 @@ Most break-ins are never seen by anybody. What everybody does see is that a secu
 about the past: had it been in since yesterday, which answers would have been otherwise?
 
 ```console
-$ uchron audit shop --updates folder/ --restart shop-restart
+$ uchron audit shop
 ```
 
-The folder holds the `.deb` files. They are put into a twin, every request since the point is sent again, and in the end
-there is one of these:
+It finds out by itself which updates are missing, puts them into a twin, and sends every request since the point again. In
+the end there is one of these:
 
 | It says | When | Exit code |
 |---|---|---|
@@ -20,7 +20,7 @@ there is one of these:
 | **not known**, and why | the replay cannot be trusted, or the old code still runs, or nobody came | 1 |
 
 It never swaps. The first two end with the command that puts the updates in, and the second one puts them in from before that
-request. So it can run every night, and a job that only passes on what does not exit with 0 is quiet until there is something
+request. With `--updates FOLDER` it takes the `.deb` files that are in there instead. So it can run every night, and a job that only passes on what does not exit with 0 is quiet until there is something
 to read.
 
 ## How it finds what it began with
@@ -28,14 +28,16 @@ to read.
 1. All updates go into one twin. When no answer changes, that is all, and it is what happens most nights.
 2. If some do, the first request that was answered otherwise is taken away from another twin's history. When everything else
    then is as it is with the update, all of it followed from that one.
-3. If not, the first of what is left is taken away as well, up to three.
+3. If not, and there are several updates, they are halved until it is known which one it is. The others are not blamed for it,
+   and go in with the command at the end. It gives up after some two dozen rehearsals and names those it did not look at.
+4. Of a single one, the first of what is left is taken away as well, up to three.
 
 There is no new judge in this. Every step is a rehearsal of [`uchron patch`](judging.md), and `uchron report --run N` shows
 each.
 
 **What a mere restart does is not the update's doing.** Services have to start again for an update to work, and then a page
 may say "open since 14:02" or have forgotten something. So a third twin gets no update and only has its services started
-again. What changes there as well is not held against the update.
+again, with its clock held at the same moment as that of the updated one. What changes there as well is not held against the update.
 
 **An update does nothing until what runs the old code is started again.** Until then the new files lie on the disk, and the
 machine answers as if nothing had been done. We tried: 65 updates went into an Ubuntu without a word of complaint, and nginx,
@@ -46,6 +48,26 @@ still runs the old code then, there is no verdict. The same script puts them in 
 
 **Whoever wants something else of the gate goes first.** At three in the morning somebody finds out about a break-in and types
 `uchron undo`: the audit is over within a few seconds, with its twins, and says that it gave way.
+
+## Which updates are missing
+
+```console
+$ uchron updates shop --into folder/
+```
+
+This is the first step of an audit, and a command of its own. It is for Ubuntu and Debian.
+
+- **The machine is asked nothing.** A twin of its newest point is, by its own `apt`, and it has no way out. So this computer
+  fetches the signed lists, from the addresses that the machine uses, and carries them in.
+- **The twin's `apt` checks the signatures** with the machine's own keys. Every file is held against its list. We changed one
+  letter in each, on the way: nothing of it was taken.
+- **"Nothing is missing" is never said by mistake.** A list that cannot be fetched or believed, or that is older than two
+  weeks, ends it with exit code 1. What somebody holds back on the machine, or what comes from an archive that wants a
+  password, is named with the reason.
+- **One address is not the machine's:** Canonical's list of its security notices, for the numbers in the report. It is fetched
+  whole, so nobody learns which of them you lack. Without it the numbers are missing and nothing else.
+
+What your server lacks tells how to get into it. So only you can read the folder. Keep it to yourself.
 
 ## What it does not tell
 

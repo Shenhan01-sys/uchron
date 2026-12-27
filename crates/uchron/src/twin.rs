@@ -953,8 +953,9 @@ impl Twin {
     }
 
     /// Holds the clocks of both at one moment, while their services are started again: what tells since when it runs then
-    /// tells the same in both. A newborn twin's clock is held too, but wherever the point was taken. Right before the end of
-    /// a second a busy machine runs over it, and after a minute it is today.
+    /// tells the same in both. A newborn twin's clock is held too, but each at the last time it saw before its clock leapt to
+    /// today, and those are some hundredths of a second apart: one says 14:20:40 and the other :41. And after a minute it is
+    /// today all the same.
     pub async fn stand_still(&self, other: &Twin) -> io::Result<()> {
         let now = self.clock.read().await?;
         let at = now.min(now.floor() + 0.5);
