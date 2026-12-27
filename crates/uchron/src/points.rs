@@ -47,6 +47,17 @@ pub fn moment(text: &str, now: f64) -> Res<f64> {
     Ok(at)
 }
 
+/// A time still to come, as people write it.
+pub fn deadline(text: &str, now: f64) -> Res<f64> {
+    let read = parse_datetime::parse_datetime(text)
+        .map_err(|_| format!("{text:?} is no time. Say 2027-01-31, or \"next friday 18:00\""))?;
+    let at = read.unix_epoch_second() as f64;
+    match at > now {
+        true => Ok(at),
+        false => Err(format!("{text:?} is {}, which is over already", shown(at)).into()),
+    }
+}
+
 /// A time as this computer's clock on the wall shows it.
 pub fn shown(at: f64) -> String {
     match Timestamp::from_second(at.floor() as i64) {

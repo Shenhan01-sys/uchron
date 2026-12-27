@@ -121,6 +121,12 @@ impl Model {
     }
 }
 
+fn count(tally: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let line = format!("{:.3}\n", crate::gate::now());
+    std::fs::OpenOptions::new().create(true).append(true).open(tally)?.write_all(line.as_bytes())
+}
+
 /// Whether this can stand in a header, and in what curl is told of it.
 fn fits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\\'))
@@ -174,6 +180,8 @@ fn content(v: &Value) -> Option<String> {
 pub struct Relay {
     model: Model,
     left: AtomicU64,
+    /// A line goes in there for each time.
+    tally: Option<PathBuf>,
     asked: AtomicU64,
     refused: Mutex<Vec<String>>,
     listens: tokio::sync::Notify,
@@ -189,6 +197,7 @@ impl Relay {
     pub fn new(
         model: Model,
         asks: u64,
+        tally: Option<PathBuf>,
         dir: &Path,
         clean: impl Fn(&mut Value) + Send + Sync + 'static,
     ) -> Res<Arc<Self>> {
@@ -198,6 +207,7 @@ impl Relay {
         Ok(Arc::new(Relay {
             model,
             left: AtomicU64::new(asks),
+            tally,
             asked,
             refused,
             listens,
@@ -305,6 +315,10 @@ impl Relay {
         }
         if self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
             return Err(self.refuse(429, "it has asked as often as it may".into()));
+        }
+        // Before it is asked: one that breaks off now was asked all the same, and has to be paid for.
+        if let Err(e) = self.tally.as_deref().map_or(Ok(()), count) {
+            return Err(self.refuse(500, format!("it cannot be written down that it asked: {e}")));
         }
         self.model.keep_cheap(&mut body);
         (self.clean)(&mut body);
@@ -525,7 +539,8 @@ mod tests {
     fn relay(name: &str, at: &str, key: Option<PathBuf>, asks: u64) -> (Dir, Arc<Relay>) {
         let (dir, secrets) = (Dir::new(name), Mutex::new(Secrets::default()));
         let clean = move |v: &mut Value| secrets.lock().unwrap().clean_all(v);
-        let relay = Relay::new(Model::new(at, key).unwrap(), asks, &dir.0.join("asks"), clean).unwrap();
+        let tally = Some(dir.0.join("tally"));
+        let relay = Relay::new(Model::new(at, key).unwrap(), asks, tally, &dir.0.join("asks"), clean).unwrap();
         (dir, relay)
     }
 
@@ -558,7 +573,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_else_goes_on_and_nobody_is_sent_elsewhere() {
         let (at, heard) = model().await;
-        let (_dir, relay) = relay("relay-else", &at, None, 2);
+        let (dir, relay) = relay("relay-else", &at, None, 2);
         let good = words("hi").to_string();
         let asks = vec![
             post("/v1/files", "", &good),
@@ -576,6 +591,7 @@ mod tests {
         let mut last: Vec<String> = said(&relay, asks).await.iter().map(|a| a[9..12].to_string()).collect();
         last.sort();
         assert_eq!(last, ["200", "429"], "two in all, and no more");
+        assert_eq!(std::fs::read_to_string(dir.0.join("tally")).unwrap().lines().count(), 2);
         let told = relay.told();
         assert_eq!((&told["asked"], told["refused"].as_array().unwrap().len()), (&json!(2), 5), "{told}");
     }

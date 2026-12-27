@@ -445,7 +445,7 @@ impl Release {
     }
 }
 
-fn sha256(file: &Path) -> Res<String> {
+pub(crate) fn sha256(file: &Path) -> Res<String> {
     let sum = ring::digest::digest(&ring::digest::SHA256, &std::fs::read(file)?);
     Ok(sum.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }

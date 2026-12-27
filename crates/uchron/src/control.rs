@@ -6,8 +6,9 @@ mod bench;
 
 use crate::{
     Res,
-    flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Start},
-    gate::Gate,
+    flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Sitting, Start},
+    gate::{Gate, now},
+    lease,
     rules::Rule,
 };
 use serde_json::{Value, json};
@@ -69,7 +70,8 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
             }
             ("hold", _) => hold(&gate, rest).await,
             (
-                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep",
+                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep"
+                | "dismiss",
                 None,
             ) => {
                 json!({"error":
@@ -81,6 +83,7 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },
+            ("dismiss", Some(flow)) => json!({"stopped": flow.break_off("the agent was dismissed", true)}),
             ("rehearse", Some(flow)) => {
                 rehearse(flow, rest, &mut lines, &mut wr).await.unwrap_or_else(|e| json!({"error": e.to_string()}))
             }
@@ -205,22 +208,46 @@ async fn rehearse(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut Owne
 async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
     let ask = patch_ask(rest)?;
     let turn = flow.turn_for(&ask).await?;
-    let run = turn.run;
-    let opened = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await;
-    let (mut exam, brief) = match opened.and_then(|opened| opened) {
-        Ok(opened) => opened,
-        Err(e) => {
-            flow.clear(run, true).await;
-            return Err(e);
+    let (run, _one, sitting) = (turn.run, turn.one.clone(), flow.sitting());
+    let mut opened = false;
+    let sits = async {
+        let (mut exam, brief) = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await??;
+        opened = true;
+        questions(&mut exam, brief, &sitting, lines, wr).await
+    };
+    let sat = tokio::select! {
+        sat = sits => sat,
+        why = sitting.over() => {
+            flow.clear_at_once(run).await;
+            return Err(why.into()); // which is the answer to whatever is asked now
         }
     };
-    let sat = questions(&mut exam, brief, lines, wr).await;
-    exam.end(sat.is_err()).await;
-    let _ = send(wr, &json!({"ended": true})).await; // only now can another flow begin
+    flow.clear(run, sat.is_err()).await;
+    if opened {
+        let _ = send(wr, &json!({"ended": true})).await; // only now can another flow begin
+    }
     sat
 }
 
-async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
+/// What a room is to be made of. That of a hired agent stands in the paper it is hired by, and not in what is asked.
+fn room(flow: &Flow, text: &str, sitting: &Sitting) -> Res<crate::flow::room::Plan> {
+    let mut v: Value = serde_json::from_str(text)?;
+    if v["hired"] == true {
+        let mut paper = lease::plan(flow.dir(), flow.name(), now())?;
+        paper["dir"] = v["dir"].clone();
+        sitting.hired_until(paper["until"].as_f64().unwrap_or(0.0));
+        v = paper;
+    }
+    crate::flow::room::Plan::read(&v)
+}
+
+async fn questions(
+    exam: &mut Exam,
+    brief: Value,
+    sitting: &Sitting,
+    lines: &mut Lines,
+    wr: &mut OwnedWriteHalf,
+) -> Res<()> {
     send(wr, &brief).await?;
     while let Some(line) = lines.next_line().await? {
         let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
@@ -236,7 +263,7 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
                     Err(e) => json!({"error": e.to_string()}),
                 }
             }
-            ("room", _) => match crate::flow::room::Plan::read(&serde_json::from_str(text).unwrap_or_default()) {
+            ("room", _) => match room(exam.flow(), text, sitting) {
                 Err(e) => json!({"error": e.to_string()}),
                 Ok(plan) => match attended(lines, wr, async |_| exam.open_room(&plan).await).await? {
                     Ok(()) => json!({"open": true}),

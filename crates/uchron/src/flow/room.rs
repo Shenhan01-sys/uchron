@@ -29,6 +29,8 @@ pub struct Plan {
     with: Vec<PathBuf>,
     model: Option<Model>,
     asks: u64,
+    /// Where it is written down how often it asked, when that counts for longer than this exam.
+    tally: Option<PathBuf>,
     dir: PathBuf,
 }
 
@@ -46,6 +48,7 @@ impl Plan {
             with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from).collect(),
             model,
             asks: v["asks"].as_u64().unwrap_or(0),
+            tally: word("tally").map(PathBuf::from),
             dir: word("dir").ok_or("what the agent says has to be kept somewhere")?.into(),
         })
     }
@@ -84,7 +87,7 @@ impl Exam {
             virt.exec(&id, &format!("chmod 755 /usr/local/bin/{HELPER}"), None).await?;
             let secrets = self.secrets.clone();
             let clean = move |v: &mut Value| secrets.lock().unwrap_or_else(|e| e.into_inner()).clean_all(v);
-            let relay = Relay::new(at.clone(), plan.asks, &plan.dir.join("asks"), clean)?;
+            let relay = Relay::new(at.clone(), plan.asks, plan.tally.clone(), &plan.dir.join("asks"), clean)?;
             let (say, heard) = virt.line(&id, &[&format!("/usr/local/bin/{HELPER}"), &PORT.to_string()]).await?;
             let carries = relay.clone();
             let task = tokio::spawn(async move {

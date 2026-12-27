@@ -38,9 +38,7 @@ pub struct Exam {
     pub(super) secrets: Arc<std::sync::Mutex<Secrets>>,
     /// Where the agent lives, when it does not live beside uchron.
     pub(super) room: Option<super::room::Room>,
-    /// The first run of the exam: every one since is its own, for nothing else can run.
-    first: u64,
-    _one: OwnedMutexGuard<()>,
+    _one: Arc<OwnedMutexGuard<()>>,
 }
 
 /// The beginning and the end of a text that is too long to be told.
@@ -95,7 +93,8 @@ fn exhibit(r: &Record, near: Option<&str>, secrets: &mut Secrets) -> Value {
 
 /// The right to hold an exam: no other flow runs, and the exam's runs begin with this one.
 pub struct Turn {
-    one: OwnedMutexGuard<()>,
+    /// Whoever keeps this as well can clear up behind an exam before anybody else has the turn.
+    pub one: Arc<OwnedMutexGuard<()>>,
     pub run: u64,
 }
 
@@ -110,7 +109,7 @@ impl Flow {
             Err(_) => self.after_who_gives_way(self.one.clone().lock_owned()).await?,
         };
         self.count_on().await?;
-        Ok(Turn { one, run: self.next_run() })
+        Ok(Turn { one: Arc::new(one), run: self.next_run() })
     }
 
     /// Opens an exam: the unpatched twins and the workbench are born, and the unpatched ones live through the journal.
@@ -134,18 +133,8 @@ impl Flow {
             let unpatched = Unpatched::new(control, Some(without.sparing(ask.spared())), window);
             let until = self.complete().await?;
             let secrets = Default::default();
-            let mut exam = Exam {
-                flow: self.clone(),
-                ask,
-                birth,
-                until,
-                unpatched,
-                workbench,
-                secrets,
-                room: None,
-                first,
-                _one: one,
-            };
+            let mut exam =
+                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, room: None, _one: one };
             let why = match exam.begin(to).await {
                 Ok(brief) => {
                     // Every patch is held against these twins, so they had better write in the right second.
@@ -182,6 +171,10 @@ impl Flow {
 }
 
 impl Exam {
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
     async fn begin(&mut self, to: &Say) -> Res<Value> {
         let flow = self.flow.clone();
         tokio::try_join!(self.unpatched.ready(), self.workbench.ready())?;
@@ -346,11 +339,6 @@ impl Exam {
             "patch": {"exit": report["patch"]["exit"], "said": for_the_writer}, "examples": examples,
             "script": file.display().to_string(), "report": report::text(&report),
         }))
-    }
-
-    /// Clears every twin of the exam away. `broken_off` tells that one may just be being born.
-    pub async fn end(self, broken_off: bool) {
-        self.flow.clear(self.first, broken_off).await;
     }
 }
 
