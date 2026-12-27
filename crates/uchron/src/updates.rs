@@ -774,13 +774,16 @@ impl Bench {
         Ok(())
     }
 
-    /// What the script says, without its last line. An answer without that was cut off or broken off, and what is not in
-    /// it may still be missing.
+    /// What the script says, and behind it how many lines that are. Of a long answer the middle is lost on the way, and
+    /// what stood there would seem not to be missing.
     async fn ask(&mut self, what: &str) -> Res<Vec<String>> {
-        let done = self.line.ask(&format!("look {}", json!([format!("sh {} {what}", SCRIPT.0)])), |_| ()).await?;
+        let run = format!("sh {} {what} >out 2>aside", SCRIPT.0);
+        let look = format!("{run} && cat out && echo end $(wc -l <out) || {{ code=$?; cat out aside; exit $code; }}");
+        let done = self.line.ask(&format!("look {}", json!([look])), |_| ()).await?;
         let said = done["said"].as_str().or(done["error"].as_str()).unwrap_or_default();
         let mut lines: Vec<String> = said.lines().map(str::to_string).collect();
-        if done["exit"] != 0 || lines.pop().as_deref() != Some("end") {
+        let end = lines.pop().and_then(|l| l.strip_prefix("end ")?.trim().parse::<usize>().ok());
+        if done["exit"] != 0 || end != Some(lines.len()) {
             let mut last: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
             last.reverse();
             return Err(
@@ -1231,10 +1234,13 @@ mod tests {
             std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
-        let mut sh = std::process::Command::new("sh");
-        let ran =
-            sh.args(["missing.sh", "ask"]).current_dir(&dir).env("ETC", dir.join("etc")).env("PATH", path).output();
-        let said = String::from_utf8(ran.unwrap().stdout).unwrap();
+        let run = |what: &[&str]| {
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("missing.sh").args(what).current_dir(&dir).env("ETC", dir.join("etc")).env("PATH", &path);
+            sh.output().unwrap()
+        };
+        let said = String::from_utf8(run(&["ask"]).stdout).unwrap();
+        assert!(run(&["open", "unused"]).status.success(), "that nothing uses a package is no failure");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!said.contains("secret") && !said.contains("me:"), "{said}");
         let mut keys: Vec<&str> = said.lines().filter(|l| l.starts_with("key ")).collect();
@@ -1252,7 +1258,7 @@ mod tests {
         let private = ["private noble-security", "private"];
         assert_eq!(
             rest,
-            ["system ubuntu noble", "from http://one.test/x/dists/noble/InRelease", private[0], private[1], "end"]
+            ["system ubuntu noble", "from http://one.test/x/dists/noble/InRelease", private[0], private[1]]
         );
     }
 
@@ -1413,6 +1419,12 @@ mod tests {
         }
     }
 
+    /// An answer of the script, with how long it is.
+    fn ended(said: &str) -> String {
+        let said: Vec<&str> = said.lines().collect();
+        said.iter().map(|l| format!("{l}\n")).chain([format!("end {}\n", said.len())]).collect()
+    }
+
     /// An archive with one security update, and a gate with a twin that lacks it.
     struct Stage {
         dir: PathBuf,
@@ -1457,17 +1469,17 @@ mod tests {
             let goes = "nginx [1.0-1] (2.0-1 Ubuntu:24.04/noble-security [amd64])";
             let new = "libnew (1.0-1 Ubuntu:24.04/noble [amd64])";
             let count = format!(
-                "now {goes}\nall {goes}\nnow {new}\nall {new}\nhad nginx amd64 1.0-1 nginx 1.0-1\n{}{}end\n",
+                "now {goes}\nall {goes}\nnow {new}\nall {new}\nhad nginx amd64 1.0-1 nginx 1.0-1\n{}{}",
                 entry("nginx", "2.0-1", "nginx", &sum(&deb), deb.len()),
                 entry("libnew", "1.0-1", "new", &sum(&deb), deb.len())
             );
             let machine = MACHINE.replace("system ubuntu", "system debian");
             let answers = [
-                ("ask", format!("{}\nend\n", lines(&machine).join("\n"))),
-                ("count", count),
-                ("with", "with nginx\nwith libnew\nend\n".into()),
-                ("open", "open nginx\nend\n".into()),
-                ("ordinary", "other nginx\nother bash\nother vim\nend\n".into()),
+                ("ask", ended(&lines(&machine).join("\n"))),
+                ("count", ended(&count)),
+                ("with", ended("with nginx\nwith libnew")),
+                ("open", ended("open nginx")),
+                ("ordinary", ended("other nginx\nother bash\nother vim")),
             ];
             let stage = Stage {
                 web: Web { proxy: None },
@@ -1640,16 +1652,19 @@ mod tests {
 
         let stage = Stage::new("none").await;
         let bare = "system ubuntu noble\nfrom http://archive.test/ubuntu/dists/noble/InRelease\n\
-                    from http://archive.test/ubuntu/dists/noble/main/binary-amd64/Packages.gz\nprivate noble-security\nend\n";
-        stage.answers.lock().unwrap().insert("ask".into(), (0, bare.into()));
+                    from http://archive.test/ubuntu/dists/noble/main/binary-amd64/Packages.gz\nprivate noble-security";
+        stage.answers.lock().unwrap().insert("ask".into(), (0, ended(bare)));
         stage.fails("asks no archive for security updates").await;
 
         // An answer that was cut off lacks its last line, and maybe the one that matters.
         let stage = Stage::new("cut").await;
         stage.answers.lock().unwrap().insert("count".into(), (0, "now bash [1] (2 X [amd64])\n".into()));
         stage.fails("could not tell what is missing").await;
+        let lost = ended("now a\nnow b\nnow c").replace("now b\n", "");
+        stage.answers.lock().unwrap().insert("count".into(), (0, lost));
+        stage.fails("could not tell what is missing").await;
         // And one that went wrong is none, whatever stands in it.
-        stage.answers.lock().unwrap().insert("count".into(), (1, "end\n".into()));
+        stage.answers.lock().unwrap().insert("count".into(), (1, ended("")));
         stage.fails("could not tell what is missing").await;
     }
 
@@ -1667,7 +1682,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_list_that_was_read_can_say_that_nothing_is_missing() {
         let stage = Stage::new("nothing").await;
-        stage.answers.lock().unwrap().insert("count".into(), (0, "end\n".into()));
+        stage.answers.lock().unwrap().insert("count".into(), (0, ended("")));
         let v = stage.gather().await.unwrap();
         assert_eq!(v["updates"], json!([]));
         let told = text(&v, Path::new("f"));
