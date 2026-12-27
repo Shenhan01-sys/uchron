@@ -602,6 +602,8 @@ pub struct Twin {
     pub replayed: u64,
     /// How many of them could not be compared, because nobody knows what the original answered.
     pub unknown: u64,
+    /// The first few of those.
+    unanswered: Vec<u64>,
     /// How many requests were left out, because they never reached the original.
     never: u64,
     /// Answers of which one was right and another was not, with no time between them: the wrong one, and what differed
@@ -752,6 +754,7 @@ impl Twin {
             changed: BTreeMap::new(),
             replayed: 0,
             unknown: 0,
+            unanswered: Vec::new(),
             never: 0,
             wavered: BTreeMap::new(),
             wavering: HashSet::new(),
@@ -2056,6 +2059,9 @@ impl Twin {
         }
         if rec.fate == Fate::Unknown {
             self.unknown += 1;
+            if self.unanswered.len() < QUESTIONS {
+                self.unanswered.push(rec.no);
+            }
             return Ok(());
         }
         let first = before.as_ref().unwrap_or(&told);
@@ -2658,7 +2664,7 @@ impl Twin {
         anew.extend(self.units.iter().map(|unit| format!("every number of {unit}")));
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
-               "unknown": self.unknown, "never_arrived": self.never, "spared": self.spared.len(),
+               "unknown": self.unknown, "unanswered": self.unanswered, "never_arrived": self.never, "spared": self.spared.len(),
                "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "asked_behind": self.asked_behind, "moments": self.moments, "agreed": self.agreed, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,

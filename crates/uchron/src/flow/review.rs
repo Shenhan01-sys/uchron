@@ -70,7 +70,7 @@ fn plain(shop: &mut Shop, req: &Request) -> Response {
     Response::own(200, "OK", "saved")
 }
 
-struct Open {
+pub(super) struct Open {
     addr: SocketAddr,
     clock: u16,
     shop: Arc<Slot<Shop>>,
@@ -383,6 +383,7 @@ fn ask(accept: &str) -> PatchAsk {
         inside: None,
         at_once: 4,
         anew: false,
+        beside: None,
     }
 }
 
@@ -628,8 +629,13 @@ fn request(method: &str, target: &str) -> Request {
     Request { method, target, version: 1, headers, body: Vec::new(), framed }
 }
 
+/// A shop nobody buys in.
+pub(super) async fn closed() -> Open {
+    open(plain).await
+}
+
 /// A gate before a shop, and the flows of it, without a virtax.
-async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
+pub(super) async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
     let _ = std::fs::remove_dir_all(dir);
     let clock = crate::clock::Clock::new(SocketAddr::new(shop.addr.ip(), shop.clock), 2);
     let up = Upstream::new("shop".into(), String::new(), shop.addr, clock);

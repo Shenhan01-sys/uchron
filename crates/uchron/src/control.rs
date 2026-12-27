@@ -66,14 +66,19 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "blame" | "exam" | "undo" | "keep", None) => json!({"error":
-                "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
+            ("point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "undo" | "keep", None) => {
+                json!({"error":
+                "this gate watches a machine virtax does not know here, so it can only hold and tell its status"})
+            }
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("exam", Some(flow)) => match exam(flow, rest, &mut lines, &mut wr).await {
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },
+            ("rehearse", Some(flow)) => {
+                rehearse(flow, rest, &mut lines, &mut wr).await.unwrap_or_else(|e| json!({"error": e.to_string()}))
+            }
             ("point" | "patch" | "blame" | "undo" | "keep", Some(flow)) => {
                 long(flow.clone(), word, rest, &mut wr).await
             }
@@ -117,6 +122,7 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         accepting,
         inside: v["in"].as_str().map(str::to_string),
         anew: v["anew"] == true,
+        beside: v["beside"].as_str().map(str::to_string),
         at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })
@@ -164,6 +170,21 @@ async fn attended<T>(lines: &mut Lines, wr: &mut OwnedWriteHalf, work: impl Asyn
             }
             Some(said) = rx.recv() => send(wr, &json!({ "say": said })).await?,
             gone = lines.next_line() => return Err(format!("the client went away ({gone:?})").into()),
+        }
+    }
+}
+
+/// A patch without a swap, for a client that nobody waits for. It is over when the client goes away, and when somebody
+/// else wants something of this gate.
+async fn rehearse(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<Value> {
+    let ask = patch_ask(rest)?;
+    let slot = flow.slot().await?;
+    let first = slot.first;
+    match attended(lines, wr, async |to| flow.rehearse(ask, slot, to).await).await {
+        Ok(done) => done,
+        Err(e) => {
+            flow.clear(first, true).await;
+            Err(e)
         }
     }
 }

@@ -85,6 +85,9 @@ pub fn judge(
         Some(w) => (w.changed, Some(w.spared), w.apart),
         None => (&nothing, None, BTreeMap::new()),
     };
+    // One that was spared nothing went through something else that is not the patch, such as a mere restart. That it may
+    // tell more than the patched one, or fail somebody, is not held against the patch.
+    let attacked = spared.is_some_and(|s| !s.is_empty()) || !attack.is_empty();
     if let Some(spared) = spared {
         j.attack = spared.keys().copied().collect();
         // A new version number at the bottom of the page is no answer to an attack.
@@ -140,12 +143,12 @@ pub fn judge(
                 }
             }
             match shows {
-                true if named(no, c) => {}
+                true if !attacked || named(no, c) => {}
                 true => j.shows.push(*no),
                 false => {
                     j.undone.push(*no);
                     // Somebody honest got an answer then and an error now: their work may have stood on the intruder's.
-                    if c.status.0 < 400 && c.status.1 >= 400 && own.is_empty() && !named(no, c) {
+                    if attacked && c.status.0 < 400 && c.status.1 >= 400 && own.is_empty() && !named(no, c) {
                         lost.push(*no);
                     }
                 }
@@ -158,7 +161,8 @@ pub fn judge(
             }
         }
     }
-    j.shows.extend(clean.iter().filter(|(no, w)| !candidate.contains_key(no) && !named(no, w)).map(|(no, _)| *no));
+    let silent = clean.iter().filter(|(no, w)| attacked && !candidate.contains_key(no) && !named(no, w));
+    j.shows.extend(silent.map(|(no, _)| *no));
     j.shows.sort();
     if !j.shows.is_empty() {
         j.against.push(format!("the attack's work still shows in {}", numbers(&j.shows)));
@@ -173,7 +177,7 @@ pub fn judge(
     }
     let given = |c: &Change| c.question.is_none() && c.diffs.iter().any(counted_address);
     let moved: BTreeMap<u64, &Change> =
-        clean.iter().filter(|(no, w)| given(w) && !named(no, w)).map(|(no, w)| (*no, w)).collect();
+        clean.iter().filter(|(no, w)| attacked && given(w) && !named(no, w)).map(|(no, w)| (*no, w)).collect();
     if !moved.is_empty() {
         let pairs = moved.values().filter_map(|w| w.diffs.iter().find(|d| counted_address(d)));
         let pairs: Vec<String> = pairs.take(3).map(|d| format!("{} is {}", d.was, d.now)).collect();
@@ -410,5 +414,28 @@ pub mod tests {
         for (label, read) in counts.into_iter().chain([(&b"order/"[..], true)]) {
             assert_eq!(judged(label, read, "none"), Vec::<String>::new(), "{label:?}");
         }
+    }
+
+    #[test]
+    fn what_a_mere_restart_changes_as_well_is_not_the_patchs_doing_and_no_attack() {
+        // The third twin was spared nothing, and only started its services again: a counter begins anew, and somebody who
+        // was logged in is not any more.
+        let counter = |now: &str| change("/count", &[], (200, 200), &[("57", now)]);
+        let login = || change("/account", &[], (200, 403), &[("status 200", "status 403")]);
+        let (clean, none) = (BTreeMap::from([(5, counter("1")), (6, login()), (9, counter("2"))]), BTreeMap::new());
+        let judged = |candidate: Vec<(u64, Change)>| {
+            let without = Without { changed: &clean, spared: &none, apart: BTreeMap::new() };
+            judge(&BTreeMap::from_iter(candidate), Some(without), &[], &[])
+        };
+        // The patched one need not tell all of it: it may have been started a moment later.
+        let j = judged(vec![(5, counter("1")), (6, login())]);
+        assert!(j.against.is_empty() && j.unexpected.is_empty() && j.shows.is_empty(), "{:?}", j.against);
+        assert_eq!(j.undone, [5, 6]);
+        // What the patch does on top of that is told, on the same page too.
+        let mut both = counter("1");
+        both.diffs.push(Diff { was: "Buy".into(), now: "Error".into(), ..Diff::default() });
+        let j = judged(vec![(5, both), (6, login()), (7, counter("x"))]);
+        assert_eq!(j.unexpected.keys().copied().collect::<Vec<_>>(), [5, 7]);
+        assert_eq!(j.unexpected[&5].diffs[0].now, "Error");
     }
 }

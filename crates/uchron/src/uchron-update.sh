@@ -1,0 +1,123 @@
+#!/bin/sh
+# Puts the packages that lie beside it in and has every service run what they brought. An update is only on the disk until
+# whoever runs the old code is started again, and until then a machine answers as if nothing had been done.
+#
+#   sh uchron-update.sh                    puts in ./*.deb, starts the services again that still run the old code, and ends
+#                                          with 75 when something goes on running it
+#   sh uchron-update.sh again [UNIT...]    puts nothing in, and only starts the same again
+#
+# UCHRON_RESTART is the command that starts the services again on a machine without systemd.
+set -u
+cd "$(dirname "$0")" || exit 1
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 LC_ALL=C
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+systemd() { [ -d /run/systemd/system ]; }
+
+fail() {
+  tail -n 15 "$log"
+  echo "uchron-update: $1"
+  exit 1
+}
+
+# Every process that runs a file which is not there any more: its number, its name, its service, and the file.
+old() {
+  for p in /proc/[0-9]*; do
+    file=$(readlink "$p/exe" 2>/dev/null) || continue # the kernel's own, or gone by now
+    case $file in
+      *' (deleted)') ;;
+      *) file=$(awk '$2 ~ /x/ && / \(deleted\)$/ && $6 ~ /^\// && $6 !~ /^\/(dev\/|run\/|tmp\/|memfd:|SYSV|anon_hugepage)/ { print $6; exit }' "$p/maps" 2>/dev/null) ;;
+    esac
+    [ -n "$file" ] || continue
+    unit=$(sed -n 's/.*\/\([^/]*\.service\)$/\1/p' "$p/cgroup" 2>/dev/null | head -n 1)
+    echo "${p#/proc/} $(tr ' ' _ <"$p/comm" 2>/dev/null) ${unit:--} ${file%% *}"
+  done
+}
+
+# What answers no visitor, and is better left alone: the first process, who is logged in, the bus the services meet on, and
+# uchron's own clock.
+others() { awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|sshd|sshd-session|su|sudo|uchron-clock)$/'; }
+names() { awk '{ print $2 }' | sort -u | tr '\n' ' '; }
+
+# Every service that runs, with its first process: one that has another afterwards was started again.
+running() {
+  systemd || return 0
+  systemctl list-units --type=service --state=running --no-legend --plain | while read -r unit _; do
+    echo "$unit $(systemctl show -p MainPID --value "$unit")"
+  done | sort
+}
+
+restart() {
+  if [ -n "$*" ]; then systemctl restart "$@" >>"$log" 2>&1 || fail "$* did not start again"; fi
+  if [ -n "${UCHRON_RESTART:-}" ]; then sh -c "$UCHRON_RESTART" </dev/null >>"$log" 2>&1 || fail "it ended with $?: $UCHRON_RESTART"; fi
+}
+
+if [ "${1:-}" = again ]; then
+  shift
+  restart "$@"
+  echo "uchron-update: only started again: ${*:-by command}"
+  exit 0
+fi
+
+if [ "${1:-}" = settle ]; then
+  put_in=$UCHRON_PUT_IN before=$UCHRON_BEFORE
+  unset UCHRON_PUT_IN UCHRON_BEFORE
+  units=
+  if systemd; then
+    systemctl daemon-reload >>"$log" 2>&1
+    units=$(old | others | awk '$3 != "-" { print $3 }' | sort -u)
+  fi
+  # shellcheck disable=SC2086 # one word for each service
+  restart $units
+  # Whoever ends takes a moment.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    left=$(old | others)
+    [ -n "$left" ] || break
+    sleep 1
+  done
+  again=
+  if systemd; then
+    again=$(running | while read -r unit pid; do echo "$before" | grep -qxF "$unit $pid" || echo "$unit"; done | tr '\n' ' ')
+  fi
+  echo "uchron-update: put in: ${put_in#, }"
+  let_be=$(old | names)
+  if [ -n "$let_be" ] && [ -z "$left" ]; then
+    echo "uchron-update: until the machine starts again, the old code is still run by: $let_be"
+  fi
+  [ -z "$again${UCHRON_RESTART:-}" ] || echo "uchron-update: started again: ${again:-by command}"
+  if [ -n "$left" ]; then
+    echo "uchron-update: STILL OLD: $(echo "$left" | names)"
+    exit 75
+  fi
+  exit 0
+fi
+
+put_in=
+for deb in ./*.deb; do
+  [ -f "$deb" ] || fail "no package lies beside it"
+  package=$(dpkg-deb -f "$deb" Package) && version=$(dpkg-deb -f "$deb" Version) || fail "$deb is no package"
+  had=$(dpkg-query -W -f '${Version}' "$package" 2>/dev/null)
+  dpkg --compare-versions "${had:-0~}" ge "$version" || put_in="$put_in, $package ${had:-none} -> $version"
+done
+before=$(running)
+if [ -z "$put_in" ]; then
+  if [ -z "$(old | others)" ]; then
+    echo "uchron-update: nothing to put in, and nobody runs old code"
+    exit 0
+  fi
+  # Somebody put them in, and never started again what they are for.
+  rm -f "$log"
+  exec env UCHRON_PUT_IN="nothing new" UCHRON_BEFORE="$before" sh "$PWD/uchron-update.sh" settle
+fi
+by_hand=$(apt-mark showmanual)
+# It may read what the machine was told about where packages come from, and fetch nothing: a twin has no way out.
+apt-get -y -o DPkg::Lock::Timeout=60 -o Acquire::Retries=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+  install ./*.deb </dev/null >>"$log" 2>&1 || fail "the packages did not go in"
+# Naming a package makes apt believe that somebody wanted it.
+for package in $(apt-mark showmanual); do
+  case " $(echo $by_hand) " in *" $package "*) ;; *) apt-mark auto "$package" >>"$log" 2>&1 ;; esac
+done
+
+rm -f "$log"
+# From here on by a shell that has the new files itself: this one may still hold on to the old C library.
+exec env UCHRON_PUT_IN="$put_in" UCHRON_BEFORE="$before" sh "$PWD/uchron-update.sh" settle
