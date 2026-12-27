@@ -550,6 +550,7 @@ mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
+            alike: false,
             diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), ..Diff::default() }],
             question: None,
             response: None,

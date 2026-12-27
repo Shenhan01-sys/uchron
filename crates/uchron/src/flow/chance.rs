@@ -779,7 +779,7 @@ async fn history(seed: u64) -> Outcome {
         let may = |at: &usize| writes[..*at].iter().all(|w| *w < until) && writes[*at..].iter().all(|w| *w >= from);
         let told = |at: usize, patch, attack| {
             let there = [&writes[..at], &[i], &writes[at..]].concat();
-            played(&acts, &there, patch, attack, None).0.swap_remove(i)
+            played(&acts, &there, patch, attack, Some(&was)).0.swap_remove(i)
         };
         let places: Vec<usize> = (0..=writes.len()).filter(may).collect();
         let (here, elsewhere): (Vec<usize>, Vec<usize>) =

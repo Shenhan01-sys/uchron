@@ -3,7 +3,8 @@
 //! the few writes in between, and is asked for the page after each of them. What it finds is believed only when another
 //! twin, which is spared that request, does not come to show it.
 //!
-//! The gate stays open all the while, one twin lives at a time, and nothing here can swap. On the way from the point to the
+//! The gate stays open all the while, one twin lives at a time, or a few where a page was put away, and nothing here can
+//! swap. On the way from the point to the
 //! first of those writes a twin gets the writes, and of the reads only those that somebody needed later. When that way is
 //! long all the same, the first twin becomes a point itself there, and the others are born from that.
 
@@ -15,6 +16,7 @@ use crate::{
     rules::Rule,
     twin::{self, Shown, Twin},
 };
+use futures_util::future::join_all;
 use memchr::memmem::Finder;
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +35,8 @@ const MANY: usize = 5;
 const AGAIN: Duration = Duration::from_millis(100);
 /// How much later a twin is asked that does not have the sign: by then no page is left that was put away before.
 const LATER: f64 = 86_400.0;
+/// How many twins look side by side for who came before a page that was put away: each has the whole way to go.
+const SIDE_BY_SIDE: usize = 3;
 /// How long the first twin's way to the first write in question may be before it is worth a point.
 const LONG: Duration = Duration::from_secs(2);
 
@@ -536,11 +540,8 @@ impl<C: Cradle> Search<'_, C> {
             (tail.writes(path.from, self.seen.to), tail.numbers(path.from, self.seen.to))
         };
         for suspects in [writes, all] {
-            if self.walk(path, &suspects.iter().copied().collect(), false).await? != Walked::Never {
-                continue; // it takes none of them
-            }
             let mut blamed = BTreeSet::new();
-            while let Some(no) = self.first_of(path, suspects.clone(), &blamed, self.seen.to).await? {
+            while let Some(no) = self.first_side_by_side(path, &suspects, &blamed).await? {
                 blamed.insert(no);
                 let walked = self.walk(path, &blamed, false).await?;
                 let more = self.has(walked);
@@ -606,6 +607,58 @@ impl<C: Cradle> Search<'_, C> {
         }
     }
 
+    /// The same with a few twins at once, and nothing as well when the page has the sign without any of them.
+    async fn first_side_by_side(&mut self, path: &Path, all: &[u64], spared: &BTreeSet<u64>) -> Res<Option<u64>> {
+        let all: Vec<u64> = all.iter().copied().filter(|no| !spared.contains(no)).collect();
+        // So many of them are not enough, and so many are.
+        let (mut not, mut enough) = (None, all.len());
+        loop {
+            let from = not.map_or(0, |not| not + 1);
+            if from >= enough {
+                return Ok(all.get(enough.wrapping_sub(1)).copied().filter(|_| not.is_some()));
+            }
+            let (n, at_once) = (enough - from, SIDE_BY_SIDE.min(enough - from));
+            // The first time one of them gets none at all.
+            let many: BTreeSet<usize> = match not {
+                None => (0..at_once).map(|i| from + i * n / at_once).collect(),
+                Some(_) => (0..at_once).map(|i| from + (2 * i + 1) * n / (2 * at_once)).collect(),
+            };
+            let without = many.iter().map(|many| all[*many..].iter().chain(spared).copied().collect()).collect();
+            let walked = self.walk_side_by_side(path, without).await?;
+            if not.is_none() && walked[0] != Walked::Never {
+                return Ok(None); // it takes none of them
+            }
+            enough = many.iter().zip(&walked).find(|(_, w)| self.has(**w)).map_or(enough, |(many, _)| *many);
+            not = many.into_iter().take_while(|many| *many < enough).last().or(not);
+        }
+    }
+
+    /// Several twins go the whole way, each spared others, and are asked in the end.
+    async fn walk_side_by_side(&mut self, path: &Path, spared: Vec<BTreeSet<u64>>) -> Res<Vec<Walked>> {
+        let mut twins = Vec::new();
+        let mut born = Ok(());
+        for spared in &spared {
+            self.twins += 1;
+            let spare = spared.iter().map(|no| Rule::No(*no)).collect();
+            match self.cradle.twin(&path.point).await {
+                Ok(twin) => twins.push(twin.sparing(spare).passing_on(true).without(&path.idle)),
+                Err(e) => {
+                    born = Err(e);
+                    break;
+                }
+            }
+        }
+        let walked = match &born {
+            Ok(()) => join_all(twins.iter_mut().map(|twin| self.to_the_end(twin, path))).await,
+            Err(_) => Vec::new(),
+        };
+        for twin in &twins {
+            self.cradle.clear(twin).await;
+        }
+        born?;
+        walked.into_iter().collect()
+    }
+
     /// A twin lives through the requests up to the answer that had the sign, but for some, and is asked for the page:
     /// after every write from `from` on, or only in the end.
     async fn walk(&mut self, path: &Path, spared: &BTreeSet<u64>, every: bool) -> Res<Walked> {
@@ -652,6 +705,13 @@ impl<C: Cradle> Search<'_, C> {
                 }
             }
         }
+        self.to_the_end(twin, path).await
+    }
+
+    /// The rest of the way up to the answer that had the sign, and what the page is like there.
+    async fn to_the_end(&self, twin: &mut Twin, path: &Path) -> Res<Walked> {
+        twin.ready().await?;
+        let (question, last) = (&path.question, self.record(self.seen.no).await?);
         twin.catch_up(self.tail, self.seen.to).await?;
         // Many a page is the one of the time before for the first who asks, and made anew behind their back.
         let mut answer = twin.tells(question, &last, true).await?;

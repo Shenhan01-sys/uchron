@@ -12,7 +12,10 @@ So nobody writes a test for the patch. The recorded traffic is the test, and the
 it. An empty patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
 refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
 because every request you call the attack must be answered otherwise than it was. (Only one that had been turned away
-then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) A patch that breaks a page is refused,
+then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) Many an
+application tells the same thing now in one order and then in another, or names the server that made the page. So another
+answer is not enough: when an attack gets the same status and at least half of the words it got then, the patch is refused
+until somebody has looked and says with `--accept` and its number that this is a no. A patch that breaks a page is refused,
 and blamed for that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer
 it changes is one that you must expect.
 

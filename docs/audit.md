@@ -21,8 +21,8 @@ the end there is one of these:
 | any of these, and **what is left out** | somebody holds an update back, or an archive wants a password: a hole may be open, and nothing here tells | 3 |
 | **not known**, and why | the replay cannot be trusted, or the old code still runs, or nobody came | 1 |
 
-It never swaps. "Put them in" ends with the command that does so. So does "look first", and then they go in from before
-those requests. An update that the command leaves out is named, with the reason. With `--updates FOLDER` it takes the `.deb`
+It never swaps. "Put them in" ends with the command that does so. So does "look first", unless it is not enough to leave
+those requests out, and then they go in from before them. An update that the command leaves out is named, with the reason. With `--updates FOLDER` it takes the `.deb`
 files that are in there instead. So it can run every night, and a job that only passes on what does not exit with 0 is quiet
 until there is something to read.
 
@@ -52,7 +52,7 @@ nginx, PHP and cron went on running the old ones. An audit that does not look wo
 script](../crates/uchron/src/uchron-update.sh) that puts them in reads from `/proc` who still runs a file that is not there
 any more. Where systemd runs the services it starts them again. Elsewhere `--restart` is the command for it. If something
 still runs the old code then, there is no verdict. A few are let be, for they are only gone when the machine itself starts
-again: a first process that serves nobody, the bus that services meet on, and whoever is logged in. They are named right
+again: a first process that serves nobody or is called `init`, the bus that services meet on, and whoever is logged in. They are named right
 below the verdict. In a machine made from an image the application may be the first process itself. Then only another
 machine runs the new code, and there is no verdict. The same script puts them in for good, so `--swap` is held to that too.
 
@@ -72,13 +72,16 @@ This is the first step of an audit, and a command of its own. It is for Ubuntu a
 - **Where updates come from is read in the first point that is still there**, and whose signature is believed. Whoever broke
   in since could have written an archive of their own there, and its packages would go into a past that they had not
   touched. When the newest point tells something else, nothing is taken from either, and the report says what changed. Who
-  had the machine before the first point is believed. The report names the archives.
+  had the machine before the first point is believed. The report names the archives. An honest change counts as well: a
+  key added to `trusted.gpg.d` for some other archive, or a second architecture. Then the audit ends with exit code 1 until
+  the last point from before the change is gone, which takes two weeks, and never happens to a point that you took by hand.
+  Until then give a folder of your own with `--updates`.
 - **The twin's `apt` checks the signatures** with the machine's own keys. Every file is held against its list. We changed one
   letter in each, on the way: nothing of it was taken.
 - **"Nothing is missing" is never said by mistake.** A list that cannot be fetched or believed, or that is older than two
   weeks, ends it with exit code 1. What somebody holds back on the machine, or what comes from an archive that wants a
   password, is named with the reason. Archives that carry no security updates of the system, such as PHP's or nginx's own,
-  are not looked into: they are listed below the verdict, and the exit code stays 0. A machine that somebody took over whole
+  are not looked into: they are counted below the verdict, and the exit code stays 0. A machine that somebody took over whole
   may also lie about what it lacks.
 - **An address is still the machine's word.** This computer looks the name up once, refuses its own loopback address and its
   neighbours by link, such as the address where a cloud hands out keys, goes to just that address, and follows nobody

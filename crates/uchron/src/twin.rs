@@ -116,6 +116,8 @@ pub struct Change {
     /// The request's header names in lower case, so that `--accept header:NAME` can tell whose request it was.
     pub marks: Vec<String>,
     pub status: (u16, u16),
+    /// Whether the status is the same, and at least half of what the original told is told here too.
+    pub alike: bool,
     pub diffs: Vec<Diff>,
     /// The request, when it only reads and so can be asked again.
     pub question: Option<Request>,
@@ -132,6 +134,29 @@ impl Change {
     pub fn page(&self) -> Option<String> {
         self.question.as_ref().map(|_| report::kind(&self.target))
     }
+}
+
+/// Whether at least half of the words of one answer are in the other. Where somebody is sent on, that is told as well.
+fn mostly_told(then: &Response, now: &Response) -> bool {
+    let told = |res: &Response| {
+        let to = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));
+        let to = to.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+        let way = to.split_once("://").map_or(to.as_str(), |(_, rest)| rest.find('/').map_or("", |at| &rest[at..]));
+        [way.as_bytes(), b" ", &res.plain()].concat()
+    };
+    let (then, now) = (told(then), told(now));
+    let words = |page| compare::words(page).into_iter().filter(|w: &&[u8]| w.iter().any(u8::is_ascii_alphanumeric));
+    let mut there: HashMap<&[u8], usize> = HashMap::new();
+    words(&now).for_each(|w| *there.entry(w).or_default() += 1);
+    let (mut all, mut told) = (0, 0);
+    for word in words(&then) {
+        all += 1;
+        if let Some(n) = there.get_mut(word).filter(|n| **n > 0) {
+            *n -= 1;
+            told += 1;
+        }
+    }
+    told * 2 >= all
 }
 
 /// The kind of page a request asks for, when it only reads.
@@ -2231,6 +2256,7 @@ impl Twin {
             target: rec.request.target.clone(),
             marks: marks(&rec.request),
             status: (rec.response.status, res.status),
+            alike: rec.response.status == res.status && mostly_told(&rec.response, &res),
             diffs,
             question: (!rec.writes).then(|| rec.request.clone()),
             response: (self.kept <= ROOM).then(|| Arc::new(res)),

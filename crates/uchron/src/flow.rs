@@ -180,6 +180,11 @@ pub struct PatchAsk {
 }
 
 impl PatchAsk {
+    /// How far to replay when so many requests are there. Only a rehearsal ends early: a swap must know them all.
+    fn enough(&self, ahead: u64) -> u64 {
+        self.until.filter(|_| !self.swap).map_or(ahead, |until| ahead.min(until))
+    }
+
     /// The requests a twin is spared that lives through the history without the attack.
     fn spared(&self) -> Vec<Rule> {
         self.attack.iter().map(|(_, r)| r.clone()).collect()
@@ -1475,7 +1480,7 @@ impl Flow {
                 json!({"no": no, "status": [c.status.0, c.status.1], "example": example})
             };
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
-                "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent,
+                "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent, "unsure": judged.unsure,
                 "became": judged.fended.iter().map(became).collect::<Vec<_>>(),
                 "undone": judged.undone.len(), "healed": judged.undone, "shows": judged.shows});
         }
@@ -1629,7 +1634,7 @@ impl Flow {
         // Nobody waits for another: the unpatched twins set out at once, and the patched one follows them as soon as the
         // patch is in. When that breaks, the others need not go on. A rehearsal has seen enough with what had come when
         // the patch was in. Only a swap must overtake visitors.
-        let enough = |ahead: u64| ask.until.filter(|_| !ask.swap).map_or(ahead, |until| ahead.min(until));
+        let enough = |ahead: u64| ask.enough(ahead);
         let ahead = enough(self.complete().await?);
         let race = Race::of(ask.swap, ahead, &[unpatched.next(), unpatched.next(), candidate.next]);
         if let (Some(_), Some(twin)) = (&ask.baseline, &unpatched.without) {

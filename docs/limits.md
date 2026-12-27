@@ -27,10 +27,15 @@
   was told the number, it does not notice.
 - **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
   and is gone after a swap.
-- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
-  shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
+- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. When it still
+  gets the same status and at least half of what it got then, uchron refuses the patch until you have looked and `--accept`
+  that request by its number. A page that tells mostly something else every time it is asked passes for one that was turned
+  away, though the hole is open. The report shows what became of each, and points at those that still got a 200. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
+- **See two words trade places in the answer to a write**, when other pages of the application are known to tell the same two
+  now in one order and then in another. "From Ana to Bob" and "from Bob to Ana" are then the same to it. Such an answer
+  cannot be asked for again.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give

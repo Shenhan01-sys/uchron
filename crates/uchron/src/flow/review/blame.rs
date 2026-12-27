@@ -463,6 +463,24 @@ async fn whoever_only_brought_it_to_light_is_not_blamed_for_it() {
     assert_eq!(numbers(&found), [2]);
 }
 
+/// Several twins look side by side where a page was put away, and none may point at the one beside.
+#[tokio::test]
+async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
+    let found = join_all((0..10).map(async |thief| {
+        let mut story: Vec<(&str, &str)> = vec![("/", "")];
+        story.extend((0..10).map(|i| if i == thief { ("/steal", EVE) } else { ("/note", "x") }));
+        story.extend([("/", ""), ("/order", "x"), ("/", "")]);
+        let day = day_of(&format!("among-{thief}"), shelved, &story).await;
+        let (found, twins) = blamed(&day, shelved, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+        (numbers(&found), twins)
+    }))
+    .await;
+    for (thief, (found, twins)) in found.into_iter().enumerate() {
+        assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
+        assert!(twins <= 10, "{twins} twins for {thief}");
+    }
+}
+
 /// A shop that does what it is asked only when the next one comes.
 fn later(shop: &mut Shop, req: &Request) -> Response {
     if let Some(account) = shop.kept.take() {

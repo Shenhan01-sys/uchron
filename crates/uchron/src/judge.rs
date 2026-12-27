@@ -55,6 +55,8 @@ pub struct Judged {
     pub fended: BTreeMap<u64, Change>,
     /// Those that were turned away as it was, or whose answer nobody knows, and that got no other now: they tell nothing.
     pub silent: Vec<u64>,
+    /// Those of the fended that still got most of what they got then: somebody has to look whether that is a no.
+    pub unsure: Vec<u64>,
     /// The answers that differ because the attack never happened.
     pub undone: Vec<u64>,
     /// Where the attack's work still shows.
@@ -117,7 +119,19 @@ pub fn judge(
             let some = if j.fended.is_empty() { "" } else { ". Those that did no harm do not belong in --attack" };
             let open = numbers(&open);
             j.against.push(format!("the attack is answered as it was then, so the hole is still open: {open}{some}"));
-        } else if !spared.is_empty() && j.fended.is_empty() && clean.is_empty() {
+        }
+        // An application tells many a thing now one way and then another, and not all of that can be found out.
+        let unsure =
+            |(no, c): &(&u64, &Change)| c.alike && spared.get(*no).is_some_and(|b| b.landed() && !excused(no, b));
+        j.unsure = j.fended.iter().filter(unsure).map(|(no, _)| *no).collect();
+        if !j.unsure.is_empty() {
+            let (all, them) = (numbers(&j.unsure), if j.unsure.len() == 1 { "it" } else { "them" });
+            j.against.push(format!(
+                "the attack still gets most of what it got then: {all}. Look whether that is a no, and if it is, --accept \
+                 {them} by number"
+            ));
+        }
+        if open.is_empty() && !spared.is_empty() && j.fended.is_empty() && clean.is_empty() {
             let all = numbers(spared.keys());
             j.against
                 .push(format!("no answer shows whether the attack still works: not that to {all}, and no later one"));
@@ -220,6 +234,7 @@ pub mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
+            alike: false,
             diffs: diffs
                 .iter()
                 .map(|(was, now)| Diff { was: was.to_string(), now: now.to_string(), ..Diff::default() })
