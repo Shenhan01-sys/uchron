@@ -27,6 +27,9 @@ the test: another twin lives through the same history without that one request, 
 - **Whoever merely came next should not be blamed.** Many an application puts pages away for a few seconds, or works on after
   it answered, and the text then comes up behind somebody else's request. If a twin without that request shows the text
   all the same, shorter and shorter histories are tried until it is clear with whom it begins.
+- **Whoever only brought it to light is not blamed either.** A shop may give out an old page for an hour, until somebody
+  orders and it is made anew. So a twin without the suspect is asked once more with its clock a day ahead, when no old
+  page is left. If the text is there then, whoever did it came earlier, and is looked for from the point on.
 - **A link is enough to break in.** When the text comes up though nothing was written, every request in between is a
   suspect, and the one is found among them the same way.
 - **A shop is looked at far more often than it is written to.** On the way from the point to those few requests, a twin is

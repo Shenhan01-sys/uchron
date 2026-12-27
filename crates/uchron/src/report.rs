@@ -327,6 +327,9 @@ pub fn blamed(r: &Value) -> String {
     if let Some(n) = r["idle"].as_u64().filter(|n| *n > 0) {
         out.push(format!("Before request {}, {n} reads were left out: nobody needed later what they told.", r["from"]));
     }
+    if r["put_away"] == true {
+        out.push("It came to light only later: until then others were still given a page from before that.".into());
+    }
     if r["alone"] == true {
         out.push("Nobody saw that page both with and without it, so it may be so for this one visitor alone.".into());
     }
@@ -715,7 +718,9 @@ mod tests {
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");
         }
-        assert!(!said.contains("one visitor") && !said.contains("left out"));
+        assert!(!said.contains("one visitor") && !said.contains("left out") && !said.contains("came to light"));
+        r["put_away"] = json!(true);
+        assert!(blamed(&r).contains("came to light only later"));
         r["idle"] = json!(7);
         r["from"] = json!(91);
         let said = blamed(&r);

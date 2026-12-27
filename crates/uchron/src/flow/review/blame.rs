@@ -86,8 +86,19 @@ async fn blamed(
     for long in [Duration::from_secs(600), Duration::ZERO] {
         let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new() };
         let (tail, seen) = (&day.tail, found[0].seen);
-        let mut search =
-            Search { tail, sign, seen, to: &to, cradle, twins: 0, halfway: None, long, whole: false, idle: 0 };
+        let mut search = Search {
+            tail,
+            sign,
+            seen,
+            to: &to,
+            cradle,
+            twins: 0,
+            halfway: None,
+            long,
+            whole: false,
+            idle: 0,
+            later: false,
+        };
         let blamed = search.any_of(&found, &points).await.map(|(_, found)| found);
         assert_eq!(search.cradle.halfway.is_empty(), !long.is_zero());
         told.push((blamed, search.twins));
@@ -399,6 +410,59 @@ async fn a_page_that_was_put_away_does_not_make_an_innocent_request_look_guilty(
     assert_eq!(numbers(&found), [3]);
 }
 
+/// A shop that puts its page away for an hour, or until somebody orders.
+fn shelved(shop: &mut Shop, req: &Request) -> Response {
+    match req.target.as_str() {
+        "/order" => {
+            shop.kept = None;
+            Response::own(200, "OK", "saved")
+        }
+        "/" => {
+            if shop.kept.is_none() || shop.now >= shop.kept_at + 3600 {
+                (shop.kept, shop.kept_at) = (Some(shop.account.clone()), shop.now);
+            }
+            page("1.0", shop.kept.as_deref().unwrap_or_default(), 0)
+        }
+        _ => plain(shop, req),
+    }
+}
+
+#[tokio::test]
+async fn whoever_only_brought_it_to_light_is_not_blamed_for_it() {
+    let sign = Sign::new(true, EVE);
+    // Behind the theft somebody still sees the page from before it.
+    let theft = [("/", ""), ("/note", "x"), ("/steal", EVE), ("/", ""), ("/note", "x"), ("/order", "x"), ("/", "")];
+    let day = day_of("shelved", shelved, &theft).await;
+    let (found, _) = blamed(&day, shelved, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+    // The same by a link, which no twin gets at first, for nobody needed what it told.
+    let link = [("/", ""), ("/note", "x"), (LINK, ""), ("/", ""), ("/note", "x"), ("/order", "x"), ("/", "")];
+    let day = day_of("shelved-link", shelved, &link).await;
+    let (found, _) = blamed(&day, shelved, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+    // Where nobody orders in the twins, for an order needs what somebody read, they never come to show it.
+    let needs: Rules = |shop, req| match req.target.as_str() {
+        "/x" => {
+            shop.blocked = "basket".into();
+            Response::own(200, "OK", "<p>in the basket</p>")
+        }
+        "/order" if shop.blocked.is_empty() => Response::own(200, "OK", "nothing to order"),
+        _ => shelved(shop, req),
+    };
+    let order: Vec<_> = [("/x", "")].into_iter().chain(theft).collect();
+    let day = day_of("shelved-basket", needs, &order).await;
+    let (found, _) = blamed(&day, needs, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [3]);
+    // And whoever did it is blamed, though the next day it would have come by itself.
+    let sale: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.now >= AT as i64 + 40_000 => page("1.0", EVE, 0),
+        _ => plain(shop, req),
+    };
+    let day = day_of("tomorrow", sale, &theft[..3].iter().copied().chain([("/", "")]).collect::<Vec<_>>()).await;
+    let (found, _) = blamed(&day, sale, nothing, &sign, &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [2]);
+}
+
 /// A shop that does what it is asked only when the next one comes.
 fn later(shop: &mut Shop, req: &Request) -> Response {
     if let Some(account) = shop.kept.take() {
@@ -515,7 +579,8 @@ async fn what_only_one_visitor_sees_is_asked_for_as_that_visitor() {
 }
 
 /// Days drawn by lot, and who is to blame by the shop's book alone: whoever puts Eve's account in, though all who did
-/// so before them are left out. Every second shop puts its page away for a while, so that some of them come out late.
+/// so before them are left out. One shop in three puts its page away for a while, so that some of them come out late, and
+/// one until somebody orders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
     const KINDS: [(&str, &str); 7] = [
@@ -536,7 +601,7 @@ async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
         (lot % n as u64) as usize
     };
     let (mut days, mut none, mut several) = (Vec::new(), 0, 0);
-    while days.len() < 60 {
+    while days.len() < 90 {
         let story: Vec<_> = (0..=draw(9)).map(|_| KINDS[draw(KINDS.len())]).collect();
         // Somebody has to see it in the end, and nobody looks for more than five.
         let last = story.iter().rev().find(|(target, _)| *target != "/note");
@@ -550,9 +615,15 @@ async fn on_days_drawn_by_lot_the_ones_to_blame_are_those_the_book_names() {
     }
     assert!(several > 20 && none > 20, "the lots are too much alike");
     let judged = days.into_iter().enumerate().map(|(no, (story, guilty))| async move {
-        let (rules, looks): (Rules, _) = if no % 2 == 1 { (lazy, 3) } else { (plain, 0) };
-        let story: Vec<_> =
+        let (rules, looks): (Rules, _) = [(plain as Rules, 0), (lazy, 3), (shelved, 1)][no % 3];
+        let mut story: Vec<_> =
             [("/", "")].into_iter().chain(story).chain(vec![("/x", ""); looks]).chain([("/", "")]).collect();
+        if no % 3 == 2 {
+            // Somebody looks right behind the last who did it, and somebody orders before the end.
+            let last = guilty[guilty.len() - 1] as usize;
+            story.insert(last + 1, ("/", ""));
+            story.insert(story.len() - 1, ("/order", "x"));
+        }
         let day = day_of(&format!("lot-{no}"), rules, &story).await;
         let (found, _) = blamed(&day, rules, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
         let found = numbers(&found);

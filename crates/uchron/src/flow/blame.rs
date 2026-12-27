@@ -31,6 +31,8 @@ const FURTHER: usize = 5_000;
 const MANY: usize = 5;
 /// How long a twin that does not have the sign in the end is given before it is asked once more.
 const AGAIN: Duration = Duration::from_millis(100);
+/// How much later a twin is asked that does not have the sign: by then no page is left that was put away before.
+const LATER: f64 = 86_400.0;
 /// How long the first twin's way to the first write in question may be before it is worth a point.
 const LONG: Duration = Duration::from_secs(2);
 
@@ -196,7 +198,7 @@ pub(super) fn gaps(
 }
 
 /// What became of a twin that was asked for the page.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Walked {
     /// It had the sign before the first of the writes.
     There,
@@ -204,6 +206,8 @@ pub(super) enum Walked {
     Since(u64),
     /// It had it in the end, and was not asked before that or did not have it then.
     End,
+    /// It did not have it, but would have had it a day later.
+    Later,
     Never,
     /// It gave no page in the end, but this status.
     Silent(u16),
@@ -294,6 +298,8 @@ pub(super) struct Found {
     pub(super) blamed: BTreeSet<u64>,
     /// Whether there may be still others.
     pub(super) more: bool,
+    /// Whether what they did showed only later, for until then others were given a page from before it.
+    pub(super) put_away: bool,
     pub(super) point: Point,
     pub(super) from: u64,
     pub(super) alone: bool,
@@ -316,9 +322,12 @@ pub(super) struct Search<'a, C> {
     /// Whether the twins get every read on the way, too, and how many they did not get the last time.
     pub(super) whole: bool,
     pub(super) idle: usize,
+    /// Whether a twin that has the sign only a day later has it.
+    pub(super) later: bool,
 }
 
 /// A history to live through again and again: from this point, with this question asked from this write on.
+#[derive(Clone)]
 struct Path {
     point: Point,
     question: Request,
@@ -380,14 +389,20 @@ impl<C: Cradle> Search<'_, C> {
             let Some((path, walked)) = self.begin(&way, question, points).await? else {
                 return Err(self.older(points).into());
             };
-            if let Walked::Since(_) | Walked::End = walked {
-                let (blamed, more) = self.prove(&path, walked).await?;
+            let proven = match walked {
+                Walked::Since(_) | Walked::End => Some(self.prove(&path, walked).await?),
+                Walked::Later => self.put_away(&path).await?,
+                _ => None,
+            };
+            if let Some((blamed, more)) = proven {
                 let Path { point, from, idle, .. } = path;
+                let put_away = blamed.first().is_some_and(|no| *no < from);
                 let mut got = self.tail.lock().await.numbers(point.next, from);
                 got.retain(|no| !idle.contains(no));
-                return Ok(Found { blamed, more, point, from, alone: way.alone, way: got, idle: idle.len() });
+                let (alone, way, idle) = (way.alone, got, idle.len());
+                return Ok(Found { blamed, more, put_away, point, from, alone, way, idle });
             }
-            last = Some(walked);
+            last = (walked != Walked::Later).then_some(walked);
         }
         let (sign, seen) = (self.sign, self.seen.no);
         Err(match last {
@@ -471,6 +486,8 @@ impl<C: Cradle> Search<'_, C> {
             walked = self.walk(path, &without, true).await?;
             match walked {
                 Walked::Never => return Ok((without, false)),
+                // It is there without that request, too, and only stands behind an older page.
+                Walked::Later => return Ok(self.put_away(path).await?.unwrap_or((without, false))),
                 Walked::Silent(status) => {
                     return Err(format!(
                         "the page {} after request {no}, but without that a twin gives no page, only a {status}. So \
@@ -492,6 +509,49 @@ impl<C: Cradle> Search<'_, C> {
                 walked = Walked::Since(first);
             }
         }
+    }
+
+    /// Who did it, when others still got a page from before it, and it came to light only behind somebody who did nothing
+    /// but have that page made anew. So all since the point are suspects, and every twin is asked a day later, too. Nobody,
+    /// when the day alone would have brought it.
+    async fn put_away(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
+        say(
+            self.to,
+            format!("the page {} only later, for an older one was still told: who came before that?", self.sign),
+        );
+        self.forget_halfway().await;
+        let path = Path { from: path.point.next, ..path.clone() };
+        self.later = true;
+        let found = self.before_that(&path).await;
+        self.later = false;
+        self.forget_halfway().await;
+        found
+    }
+
+    async fn before_that(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
+        let (writes, all) = {
+            let tail = self.tail.lock().await;
+            (tail.writes(path.from, self.seen.to), tail.numbers(path.from, self.seen.to))
+        };
+        for suspects in [writes, all] {
+            if self.walk(path, &suspects.iter().copied().collect(), false).await? != Walked::Never {
+                continue; // it takes none of them
+            }
+            let mut blamed = BTreeSet::new();
+            while let Some(no) = self.first_of(path, suspects.clone(), &blamed, self.seen.to).await? {
+                blamed.insert(no);
+                let walked = self.walk(path, &blamed, false).await?;
+                let more = self.has(walked);
+                if !more || blamed.len() == MANY {
+                    return Ok(Some((blamed, more)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn has(&self, walked: Walked) -> bool {
+        walked == Walked::End || self.later && walked == Walked::Later
     }
 
     /// The first of the suspects before `until` that is enough together with those before it: the page has the sign in the
@@ -536,9 +596,10 @@ impl<C: Cradle> Search<'_, C> {
                 None => enough.saturating_sub(step),
             };
             let without = all[many..].iter().chain(spared).copied().collect();
-            match self.walk(path, &without, false).await? {
-                Walked::End => (enough, step) = (many, step * 2),
-                _ => not = Some(many),
+            let walked = self.walk(path, &without, false).await?;
+            match self.has(walked) {
+                true => (enough, step) = (many, step * 2),
+                false => not = Some(many),
             }
         }
     }
@@ -596,8 +657,10 @@ impl<C: Cradle> Search<'_, C> {
             tokio::time::sleep(AGAIN).await;
             answer = twin.tells(question, &last, true).await?;
         }
+        let tomorrow = Record { t0: last.t0 + LATER, t1: last.t0 + LATER, ..last };
         Ok(match self.sign.on(&answer) {
             Some(true) => Walked::End,
+            Some(false) if self.sign.on(&twin.tells(question, &tomorrow, false).await?) == Some(true) => Walked::Later,
             Some(false) => Walked::Never,
             None => Walked::Silent(answer.status),
         })
@@ -660,8 +723,19 @@ impl Flow {
         let (births, at_once) = (HashMap::new(), ask.at_once);
         let cradle = Twins { flow: self, to, at_once, births, halfway: None, left_behind: Vec::new() };
         let (tail, sign, seen) = (&self.tail, &ask.sign, gaps[0].seen);
-        let mut search =
-            Search { tail, sign, seen, to, cradle, twins: 0, halfway: None, long: LONG, whole: false, idle: 0 };
+        let mut search = Search {
+            tail,
+            sign,
+            seen,
+            to,
+            cradle,
+            twins: 0,
+            halfway: None,
+            long: LONG,
+            whole: false,
+            idle: 0,
+            later: false,
+        };
         let answer = search.any_of(&gaps, &points).await;
         let (twins, left_behind) = (search.twins, search.cradle.left_behind);
         let (gap, found) = answer?;
@@ -674,16 +748,16 @@ impl Flow {
             blamed.push(one(*no).await?.1);
         }
         let suspects = {
-            let tail = self.tail.lock().await;
+            let (tail, from) = (self.tail.lock().await, if found.put_away { found.point.next } else { found.from });
             match found.blamed.iter().all(|no| tail.is_write(*no)) {
-                true => tail.writes(found.from, gap.seen.to).len(),
-                false => tail.numbers(found.from, gap.seen.to).len(),
+                true => tail.writes(from, gap.seen.to).len(),
+                false => tail.numbers(from, gap.seen.to).len(),
             }
         };
         say(to, format!("{twins} twins were asked, and all of them are cleared away"));
         Ok(json!({
             "machine": self.name, "sign": ask.sign.to_string(), "page": page, "seen": seen,
-            "clean": clean, "blamed": blamed, "more": found.more, "alone": found.alone, "suspects": suspects,
+            "clean": clean, "blamed": blamed, "more": found.more, "alone": found.alone, "suspects": suspects, "put_away": found.put_away,
             "from": found.from, "way": found.way, "idle": found.idle,
             "point": found.point.id, "point_at": found.point.at, "twins": twins, "left_behind": left_behind,
             "read_seconds": read, "seconds": started.elapsed().as_secs_f64(), "steps": to.steps(),
