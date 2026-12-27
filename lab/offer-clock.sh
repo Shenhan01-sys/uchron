@@ -19,8 +19,9 @@ fi
 
 archive=go-containerregistry_Linux_$tool.tar.gz
 mkdir -p lab/parts "$work/registry"
-[ -f "lab/parts/$archive" ] || curl -fsSL --retry 3 -o "lab/parts/$archive" \
-  "https://github.com/google/go-containerregistry/releases/download/v0.20.2/$archive"
+# It gets its name once all of it is there, as fetch.sh checks the sums of this folder at the same time.
+[ -f "lab/parts/$archive" ] || { curl -fsSL --retry 3 -o "lab/parts/$archive.half" \
+  "https://github.com/google/go-containerregistry/releases/download/v0.20.2/$archive" && mv "lab/parts/$archive.half" "lab/parts/$archive"; }
 (cd lab/parts && grep " $archive\$" ../SHA256SUMS | sha256sum --check --strict)
 tar -C "$work/registry" -xzf "lab/parts/$archive" crane
 crane=$work/registry/crane
