@@ -66,6 +66,8 @@ const LONGEST: Duration = Duration::from_secs(900);
 const LOOK: Duration = Duration::from_secs(1);
 /// How long virtax may be silent when the gate asks whether it can have a first point before it opens.
 const SILENT: Duration = Duration::from_secs(3);
+/// How often virtax is asked once more to shut in the machine that a swap replaced.
+const SHUT_IN: usize = 3;
 /// How soon it looks again after something was wrong that may be over by then.
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long it waits for the requests inside to finish, with every new one waiting behind it: hardly at all while it can
@@ -687,6 +689,18 @@ impl Race {
 enum Stop {
     Broken(Value),
     Failed(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// What a swap came to. The machine it replaced may be one that somebody broke into, so whether that can still send
+/// something out is the first thing to know.
+fn swapped(new: &str, old: &str, open: Option<String>) -> String {
+    match open {
+        None => format!("swapped: {new} answers now; {old} is kept for undo"),
+        Some(e) => format!(
+            "swapped: {new} answers now, but {old}, kept for undo, CAN STILL SEND SOMETHING OUT, for virtax did not shut it \
+             in ({e}). Do that by hand, or run uchron keep when undo is not needed"
+        ),
+    }
 }
 
 fn broken(patch: Value) -> Res<Verdict> {
@@ -1718,11 +1732,18 @@ impl Flow {
             match came? {
                 Last::In => {
                     // It gets no more visitors, but whoever broke into it may still be there.
-                    match self.virt.let_out(&up.id, shut(&ways)).await {
-                        Ok(()) => say(to, format!("{} may send nothing out while it waits", up.name)),
-                        Err(e) => say(to, format!("{} STILL HAS A WAY OUT: {e}", up.name)),
+                    let mut shut_in = self.virt.let_out(&up.id, shut(&ways)).await;
+                    for _ in 0..SHUT_IN {
+                        if shut_in.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        shut_in = self.virt.let_out(&up.id, shut(&ways)).await;
                     }
-                    why = format!("swapped: {} answers now; {} is kept for undo", candidate.name, up.name);
+                    if shut_in.is_ok() {
+                        say(to, format!("{} may send nothing out while it waits", up.name));
+                    }
+                    why = swapped(&candidate.name, &up.name, shut_in.err().map(|e| e.to_string()));
                     return Ok(Verdict { hurried, patch, clear: true, swapped: true, why, held: longest });
                 }
                 Last::No(no) => {

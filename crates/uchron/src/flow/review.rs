@@ -645,6 +645,15 @@ pub(super) async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
     (gate, flow)
 }
 
+/// Whoever broke into the old machine may still be there, and the first line of the report is all that many will read.
+#[test]
+fn a_machine_that_was_not_shut_in_is_named_in_the_first_line() {
+    let fine = swapped("shop-2", "shop", None);
+    assert_eq!(fine, "swapped: shop-2 answers now; shop is kept for undo");
+    let open = swapped("shop-2", "shop", Some("no answer".into()));
+    assert!(open.starts_with("swapped: shop-2 answers now, but shop,") && open.contains("CAN STILL SEND"), "{open}");
+}
+
 /// Somebody who can take no point, or wants none, still gets visitors.
 #[tokio::test]
 async fn a_gate_that_can_have_no_point_opens_all_the_same() {
