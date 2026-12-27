@@ -20,12 +20,12 @@ the end there is one of these:
 | **not known**, and why | the replay cannot be trusted, or the old code still runs, or nobody came | 1 |
 
 It never swaps. The first two end with the command that puts the updates in, and the second one puts them in from before that
-request. With `--updates FOLDER` it takes the `.deb` files that are in there instead. So it can run every night, and a job that only passes on what does not exit with 0 is quiet until there is something
-to read.
+request. With `--updates FOLDER` it takes the `.deb` files that are in there instead. So it can run every night, and a job that
+only passes on what does not exit with 0 is quiet until there is something to read.
 
 ## How it finds what it began with
 
-1. All updates go into one twin. When no answer changes, that is all, and it is what happens most nights.
+1. All updates go into one twin. When no answer changes, that is all.
 2. If some do, the first request that was answered otherwise is taken away from another twin's history. When everything else
    then is as it is with the update, all of it followed from that one.
 3. If not, and there are several updates, they are halved until it is known which one it is. The others are not blamed for it,
@@ -37,7 +37,8 @@ each.
 
 **What a mere restart does is not the update's doing.** Services have to start again for an update to work, and then a page
 may say "open since 14:02" or have forgotten something. So a third twin gets no update and only has its services started
-again, with its clock held at the same moment as that of the updated one. What changes there as well is not held against the update.
+again, with its clock held at the same moment as that of the updated one. What changes there as well is not held against the
+update.
 
 **An update does nothing until what runs the old code is started again.** Until then the new files lie on the disk, and the
 machine answers as if nothing had been done. We tried: 65 updates went into an Ubuntu without a word of complaint, and nginx,
