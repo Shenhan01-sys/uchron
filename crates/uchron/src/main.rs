@@ -65,8 +65,8 @@ Every command takes --data DIR: the machine's journal, control socket and report
 unless given. Every command but watch and report asks the running watch.
 
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
-It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
-the two weeks before that the first of each day. A point taken with uchron point is never let go of.
+Before it lets anybody in it takes a point of a machine that has none, and then one every hour in which somebody came.
+It keeps those of the last day, and of the two weeks before that the first of each day. A point taken with uchron point is never let go of.
 
 An application whose database runs in another machine is watched with --with DATABASE: points are taken of both in the
 same instant, twins are born as pairs on a network of their own, and both are swapped and undone together. The one must
@@ -436,7 +436,10 @@ async fn watch(raw: &[String]) -> Res<()> {
         }
         (Err(_), Ok(_)) => None, // no machine is found without the API
     };
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+    // The place is taken now, and nobody is let in there before the gate opens.
+    let socket = if listen.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(listen)?;
     control::listen(gate.clone(), flow.clone(), &dir.join("control.sock"))?;
     eprintln!(
         "uchron {}: watching {name} at {addr}{}, gate on {listen}, journal {}, its clock {skew:+.3} s from ours{}",
@@ -445,12 +448,20 @@ async fn watch(raw: &[String]) -> Res<()> {
         gate.journal_path().display(),
         if flow.is_some() { format!(", each twin on a network of its own, {twins_net}-…") } else { String::new() }
     );
+    let (first, opens) = tokio::sync::oneshot::channel();
     if let Some(flow) = flow.clone() {
         tokio::spawn(flow.clear_leftovers());
-        tokio::spawn(async move { flow.keep_points(plan).await });
+        tokio::spawn(async move { flow.keep_points(plan, first).await });
+    } else {
+        drop(first);
     }
+    let open = async {
+        let _ = opens.await;
+        gate.clone().serve(socket.listen(1024)?).await;
+        Ok::<(), std::io::Error>(())
+    };
     tokio::select! {
-        () = gate.clone().serve(listener) => {}
+        shut = open => shut?,
         () = stop_signal() => {
             // A machine that is gone answers nobody, and must not keep the gate from stopping: the journal can do
             // without those answers.

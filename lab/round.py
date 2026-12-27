@@ -7,6 +7,7 @@
                         must undo what the intruder did and keep everything the visitors did
 
 Every check is printed, and the round's result is added to results.jsonl. The twins are never touched, only read."""
+import contextlib
 import json
 import os
 import re
@@ -52,10 +53,12 @@ def open_gate(*flags):
     """`uchron watch` in front of the shop, answering on PORT."""
     gate = subprocess.Popen([str(UCHRON), "watch", SHOP, "--listen", f"127.0.0.1:{PORT}", "--data", str(DATA),
                              "--twins-net", TWINS_NET, *flags], stderr=(DATA / "watch.log").open("a"))
-    wait_port("127.0.0.1", PORT)
-    if gate.poll() is not None:
-        raise RuntimeError("the gate did not start: " + (DATA / "watch.log").read_text()[-300:])
-    return gate
+    until = time.time() + 300  # it opens when the machine has a first point, and that takes seconds for each gigabyte
+    while gate.poll() is None and time.time() < until:
+        with contextlib.suppress(RuntimeError):
+            wait_port("127.0.0.1", PORT, 1)
+            return gate
+    raise RuntimeError("the gate did not open: " + (DATA / "watch.log").read_text()[-300:])
 
 
 def close_gate(gate):

@@ -115,6 +115,45 @@ async fn codes_that_two_copies_of_a_program_draw_alike_are_not_held_against_a_go
     assert_eq!((against.len(), replays), (0, 1), "{against:?}");
 }
 
+/// A second turned over a later receipt, so the witness made another one there. That does not excuse the patch for one that
+/// everybody else made alike, on a page where the attack left something as well.
+#[tokio::test]
+async fn a_spoiled_receipt_is_blamed_though_a_second_turned_over_a_later_one() {
+    fn whose(shop: &mut Shop, req: &Request, closed: bool, salt: &str) -> Response {
+        let mut answer = sells(shop, req, closed, salt);
+        answer.body.extend_from_slice(format!("<p>account: <b>{}</b></p>", shop.account).as_bytes());
+        answer
+    }
+    let sold: Rules = |shop, req| whose(shop, req, false, "");
+    let spoils: Rules = |shop, req| whose(shop, req, true, "spoilt");
+    let day = Day::new("spoilt-before");
+    let mut machine = Shop { now: TURN as i64 - 1, ..Shop::default() };
+    let mut seen = |no: u64, at: f64, until: f64, target: &str, body: &str| {
+        day.asks_at(no, at, target, body, target == "/steal");
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        day.journal.answer(no, Some(until), 0.0, &sold(&mut machine, &request(method, target)), None);
+    };
+    seen(0, TURN - 0.6, TURN - 0.59, "/order", "x");
+    seen(1, TURN - 0.5, TURN - 0.49, "/steal", "x");
+    seen(2, TURN - 0.4, TURN - 0.39, "/", "");
+    seen(3, TURN - 0.02, TURN + 0.03, "/order", "x");
+    let (until, ask, shown) = (day.whole().await, ask("none"), Shown::from(0));
+    let shops = [open(sold).await, open(sold).await, open(spoils).await];
+    let twin =
+        |role, shop: &Open| Twin::new(role, role.into(), String::new(), shop.addr, shop.clock, 0).going_by(&shown);
+    let without = twin("without", &shops[1]).sparing(ask.spared());
+    let window = day.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(twin("control", &shops[0]), Some(without), window);
+    let mut candidate = twin("candidate", &shops[2]);
+    unpatched.catch_up(&day.tail, until).await.unwrap();
+    candidate.catch_up(&day.tail, until).await.unwrap();
+    unpatched.teach(&mut candidate);
+    let judged = verdict(&ask, &unpatched, &candidate);
+    assert!(shown.how_far().0 >= until && unpatched.control.changed.is_empty(), "{:?}", told(&unpatched.control));
+    let blamed: Vec<u64> = judged.unexpected.into_keys().collect();
+    assert!(blamed.contains(&2), "the page with the attack and the spoiled receipt goes unnoticed: {blamed:?}");
+}
+
 /// Whoever says that receipts may change means all that is told of them, by whatever rule it is said.
 #[tokio::test]
 async fn a_code_on_a_page_that_somebody_accepts_does_not_stop_a_patch() {

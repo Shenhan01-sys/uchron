@@ -49,7 +49,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, MutexGuard, mpsc};
+use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
 
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
@@ -62,6 +62,8 @@ const STRIDE: u64 = 500;
 const LONGEST: Duration = Duration::from_secs(900);
 /// How often the keeper of points looks whether one is due.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long virtax may be silent when the gate asks whether it can have a first point before it opens.
+const SILENT: Duration = Duration::from_secs(3);
 /// How soon it looks again after something was wrong that may be over by then.
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long it waits for the requests inside to finish, with every new one waiting behind it: hardly at all while it can
@@ -574,7 +576,8 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
     }
     let own = candidate.own_names();
     let left = twin::at_once(&open, |(_, c, theirs, mine, _)| {
-        let diffs = candidate.apart_by(&own, c.page().as_deref(), theirs, &names, mine, &unpatched.window, c.turned);
+        let (page, window) = (c.page(), &unpatched.window);
+        let diffs = candidate.apart_by(&own, page.as_deref(), theirs, &names, mine, window, c.turned, &c.diffs);
         sways.left(&c.target, diffs)
     });
     drop(own);
@@ -890,25 +893,37 @@ impl Flow {
         self.virt.warm_up(&up.id, &self.name_for("warming")?).await
     }
 
-    /// Before the first point of a machine: has virtax write out all of its memory while the gate is open. Then nobody waits
-    /// for more than what the machine wrote since. A twin that was swapped in is born from a point, and needs none of that.
+    /// Whether there is none of these points of a machine, and it was not swapped in either: a twin is born from one.
+    fn pointless(&self, up: &Upstream, points: &[Point]) -> bool {
+        !points.iter().any(|p| p.of == Some(up.is())) && self.run_of(&up.name).is_none()
+    }
+
+    /// Whether the gate has to wait for the first point of its machine. A virtax that is silent now keeps nobody out, and
+    /// is not even asked when the journal knows a point.
+    async fn has_to_wait(&self, up: &Upstream) -> bool {
+        let known = {
+            let mut t = self.tail.lock().await;
+            t.poll().is_err() || !self.pointless(up, &t.points)
+        };
+        !known && matches!(tokio::time::timeout(SILENT, self.virt.points()).await, Ok(Ok(_)))
+    }
+
+    /// Before the first point of a machine: has virtax write out all of its memory while the gate does not wait for that.
+    /// Then nobody waits for more than what the machine wrote since.
     async fn warm_up(&self) {
         let (up, mut warm) = (self.gate.upstream(), self.warm.lock().await);
         if warm.as_ref() == Some(&up.id) {
             return;
         }
-        let known = match self.points().await {
-            Ok(points) => points.iter().any(|p| p.of == Some(up.is())),
-            Err(_) => return, // whoever takes the point will say why
-        };
+        let Ok(points) = self.points().await else { return }; // whoever takes the point will say why
         if !matches!(self.full().await, Ok(None)) {
             return;
         }
-        if !known && self.run_of(&up.name).is_none() {
+        if self.pointless(&up, &points) {
             let began = Instant::now();
             match self.write_out(&up).await {
                 Ok(()) => eprintln!(
-                    "uchron: the memory of {} was written out for its first point, in {:.1} s; nobody had to wait",
+                    "uchron: the memory of {} was written out for its first point, in {:.1} s",
                     up.name,
                     began.elapsed().as_secs_f64()
                 ),
@@ -1054,7 +1069,17 @@ impl Flow {
     /// Visitors wait while a point is taken, up to half a minute when it fails, so a failed one is not tried again
     /// before the next is due. One that gave way to them is, as soon as virtax has written out what it had to. No flow has
     /// to wait for that either.
-    pub async fn keep_points(&self, plan: Plan) {
+    ///
+    /// The gate opens when `first` is let go of: as soon as a machine that had no point has one, or cannot have it. Then no
+    /// request is older than the first point, and nobody waits for that one.
+    pub async fn keep_points(&self, plan: Plan, first: oneshot::Sender<()>) {
+        let up = self.gate.upstream();
+        let mut first = Some(first);
+        if plan.every.is_some() && self.has_to_wait(&up).await {
+            eprintln!("uchron: the gate opens when the first point of {} is there", up.name);
+        } else {
+            drop(first.take());
+        }
         let every = plan.every.unwrap_or(AGAIN);
         let mut tick = tokio::time::interval(every.min(LOOK));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1072,6 +1097,9 @@ impl Flow {
             let (noisy, gave) = (tries.noisy, tries.gave_way);
             let looked = self.tend(&plan, &mut last, &mut tries).await;
             drop(still);
+            if tries.gave_way <= gave {
+                drop(first.take());
+            }
             if let Some(name) = tries.unfinished.take() {
                 self.virt.discard(&name).await;
                 if tries.gave_way > gave {

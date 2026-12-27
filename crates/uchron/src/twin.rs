@@ -376,14 +376,17 @@ impl Shown {
         self.made.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn: on this
-    /// kind of page, or on so many that it is so on all of them.
+    /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn.
     fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
-        let (made, drawn) = (self.made(), self.drawn.lock().unwrap_or_else(|e| e.into_inner()));
-        let is_drawn = |m: &Made| {
-            drawn.get(&m.label).is_some_and(|on| on.len() >= EVERYWHERE || on.contains(&report::kind(&m.target)))
-        };
-        made.iter().filter(|(_, m)| m.by_both && !is_drawn(m)).filter_map(|(was, m)| wanted(was, m)).collect()
+        let of_a_second = |m: &Made| m.by_both && !self.is_drawn(&m.label, &report::kind(&m.target));
+        self.made().iter().filter(|(_, m)| of_a_second(m)).filter_map(|(was, m)| wanted(was, m)).collect()
+    }
+
+    /// Whether the codes behind this label are drawn, and not made of a second: on this kind of page, or on so many that it
+    /// is so on all of them.
+    fn is_drawn(&self, label: &[u8], page: &str) -> bool {
+        let drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        drawn.get(label).is_some_and(|on| on.len() >= EVERYWHERE || on.contains(page))
     }
 
     fn has(all: &Slot<HashSet<Vec<u8>>>, one: &[u8]) -> bool {
@@ -1241,7 +1244,8 @@ impl Twin {
                 drop(turn);
                 window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
                 let mine = self.send(request).await;
-                let mut diffs = self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0);
+                let mut diffs =
+                    self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0, self.known(*no));
                 diffs.retain(|d| !self.accepted(*no, d, accept));
                 let diffs = sways.left(&request.target, diffs);
                 if diffs.is_empty() {
@@ -1259,6 +1263,11 @@ impl Twin {
             }
         }
         Ok(same)
+    }
+
+    /// What it told there otherwise than the original.
+    fn known(&self, no: u64) -> &[Diff] {
+        self.changed.get(&no).map_or(&[], |c| &c.diffs)
     }
 
     fn accepted(&self, no: u64, d: &Diff, accept: &[Rule]) -> bool {
@@ -1312,7 +1321,8 @@ impl Twin {
 
     /// What differs between another machine's answer and this twin's, but for what is made anew for every answer.
     /// `names` are the other machine's for things, and the original's for the same. Both were made in one of the seconds of
-    /// a request in which the second turned so many times.
+    /// a request in which the second turned so many times. `known` is what one of the two told otherwise than the original.
+    #[allow(clippy::too_many_arguments)]
     pub fn apart(
         &self,
         page: Option<&str>,
@@ -1321,8 +1331,9 @@ impl Twin {
         mine: &Response,
         window: &Window,
         turned: f64,
+        known: &[Diff],
     ) -> Vec<Diff> {
-        self.apart_by(&self.own_names(), page, theirs, names, mine, window, turned)
+        self.apart_by(&self.own_names(), page, theirs, names, mine, window, turned, known)
     }
 
     /// What this twin calls things, for as long as nobody else has to know.
@@ -1341,6 +1352,7 @@ impl Twin {
         mine: &Response,
         window: &Window,
         turned: f64,
+        known: &[Diff],
     ) -> Vec<Diff> {
         let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
@@ -1351,7 +1363,15 @@ impl Twin {
             self.shown.as_ref().is_none_or(|s| c.label.as_ref().is_some_and(|label| Shown::has(&s.labels, label)))
         };
         let wrote = |c: &Code| self.wrote(own, &c.was) || self.wrote(own, &c.now);
-        let differs = |c: &&Code| other_thing(c) || !drawn(c) || wrote(c);
+        // The witness told this one as the original did, or it would not be known as a difference. Another code behind the
+        // same label came out otherwise later, but it may be that a second turned there: no reason to think this one drawn.
+        let told_by_all = |c: &Code| {
+            let is_it = |d: &&Diff| d.code.is_some() && [&c.was, &c.now].iter().any(|code| d.was.as_bytes() == **code);
+            let label = c.label.as_deref().unwrap_or_default();
+            known.iter().any(|d| is_it(&d))
+                && !self.shown.as_ref().is_some_and(|s| s.is_drawn(label, page.unwrap_or_default()))
+        };
+        let differs = |c: &&Code| other_thing(c) || !drawn(c) || wrote(c) || told_by_all(c);
         let codes: Vec<Diff> = out.codes.iter().filter(differs).map(Diff::of_code).collect();
         let mut diffs = out.diffs;
         diffs.retain(|d| !compare::shortened(d.was.as_bytes(), d.now.as_bytes(), &short));
@@ -1376,9 +1396,11 @@ impl Twin {
     ) -> bool {
         let (kind, theirs) = (report::kind(target), told.as_ref().and_then(|c| c.response.as_deref()));
         let mut left = match (told, theirs) {
-            (Some(_), Some(theirs)) => self.apart(Some(&kind), theirs, names, mine, &self.hearing.window, turned),
+            (Some(c), Some(theirs)) => {
+                self.apart(Some(&kind), theirs, names, mine, &self.hearing.window, turned, &c.diffs)
+            }
             (Some(_), None) => return false,
-            (None, _) => self.apart(Some(&kind), original, &Tokens::new(), mine, &self.hearing.window, turned),
+            (None, _) => self.apart(Some(&kind), original, &Tokens::new(), mine, &self.hearing.window, turned, &[]),
         };
         // Held against each other the other way round, what the patch may change goes from new to old.
         let back = |d: &Diff| Diff { was: d.now.clone(), now: d.was.clone(), ..d.clone() };
@@ -1456,7 +1478,7 @@ impl Twin {
             };
             let left = match (&told.response, &c.response) {
                 (Some(theirs), Some(mine)) => {
-                    let mut left = self.apart(c.page().as_deref(), theirs, names, mine, window, c.turned);
+                    let mut left = self.apart(c.page().as_deref(), theirs, names, mine, window, c.turned, &c.diffs);
                     left.retain(|d| !theirs_alone(d));
                     left
                 }
@@ -1589,7 +1611,7 @@ impl Twin {
         let Some((_, theirs)) = all.into_iter().find(|(behind, _)| *behind == self.behind) else { return Ok(told) };
         let page = report::kind(&rec.request.target);
         let differs = |twin: &Self, told: &mut Told| {
-            told.out.diffs = twin.apart(Some(&page), &theirs, &Tokens::new(), &told.res, window, rec.turned());
+            told.out.diffs = twin.apart(Some(&page), &theirs, &Tokens::new(), &told.res, window, rec.turned(), &[]);
             !twin.fits(rec, told)
         };
         let mut wrong = differs(self, &mut told);
@@ -1634,7 +1656,7 @@ impl Twin {
         let mine = joined(theirs.iter().filter_map(|(behind, _)| at(*behind)));
         let response = joined(theirs.iter().map(|(_, told)| told));
         let page = report::kind(&rec.request.target);
-        let diffs = self.apart(Some(&page), &response, &Tokens::new(), &mine, window, rec.turned());
+        let diffs = self.apart(Some(&page), &response, &Tokens::new(), &mine, window, rec.turned(), &[]);
         // Whoever reads what is said of it finds what an unpatched twin tells there, and not half a page.
         let rec = Record { response, ..rec };
         if self.hearing.told.contains_key(&rec.no) {
@@ -3145,7 +3167,7 @@ mod tests {
         let twin = Twin::new("candidate", "c".into(), String::new(), at, 1, 0);
         let page = |now: u64, seats: u8| Response::own(200, "OK", &cookies(now, now, now, seats));
         let apart = |mine: &Response, turned: f64| {
-            twin.apart(Some("/"), &page(s, 4), &Tokens::new(), mine, &window, turned).len()
+            twin.apart(Some("/"), &page(s, 4), &Tokens::new(), mine, &window, turned, &[]).len()
         };
         assert_eq!((apart(&page(s + 1, 4), 1.0), apart(&page(s + 1, 4), 0.0)), (0, 2));
         assert_eq!((apart(&page(s + 1, 3), 1.0), apart(&page(s + 2, 4), 1.0)), (1, 2), "seats, and a second too many");

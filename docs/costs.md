@@ -30,8 +30,9 @@ machines: with one layer less, touching a page of memory cost a sixth or less of
 we found out what by measuring:
 
 - With the first point of a machine virtax writes out all the memory it uses: 6.5 seconds for 1 GiB on GitHub's servers,
-  and 20.6 for 4. So before the first one uchron takes another with the gate open, and lets go of it. At 2 GiB the first
-  point that visitors waited for then took 0.09 seconds.
+  and 20.6 for 4. So `uchron watch` takes that point before it lets anybody in, and opens the gate behind it. Nobody waits,
+  and no request is older than the first point. When you ask for points only by hand, the memory is written out with the
+  gate open, before the point that visitors wait for: that one then took 0.09 seconds at 2 GiB.
 - Every thirty-odd points virtax merges the layers of memory that they left, and writes the result out. A point that is
   asked for in the meantime waits until that is done: 9.9 seconds at 2 GiB. So a point that is not ready after 4 seconds
   gives way. Visitors go on, virtax finishes its work, and the point is taken once more. Only when that happens twice in a

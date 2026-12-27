@@ -92,6 +92,7 @@ def play(seed):
         for watcher, args in ((watch_nets, (seen, stop, ("search",))), (count_twins, ())):
             threading.Thread(target=watcher, args=args, daemon=True).start()
         before = uchron("status")
+        oldest = min(p["next"] for p in uchron("points", "--json")["points"])
         told["shows"] = blame("--shows", RENAMED)
         told["lacks"] = blame("--lacks", FIRST, "--page", BOARD)
         told["twice"] = blame("--shows", AGAIN, "--page", QUIET)
@@ -129,6 +130,7 @@ def play(seed):
             and left == [] and not disks_left and not nets_left,
         "C7 the numbers are good for the patch": right["exit"] == 0 and right.get("swapped") is True and first == FIRST,
         "C7 every promise is kept, once": whole(kept),
+        "no request is older than the first point": oldest <= 1,
         "C8 what nobody was shown is not found": told["never"]["exit"] == 1 and "nobody was ever shown" in told["never"].get("error", ""),
         "C8 for what was there before the oldest point nobody is blamed": told["always"]["exit"] == 1 and numbers(told["always"]) == []
             and "before" in told["always"].get("error", ""),

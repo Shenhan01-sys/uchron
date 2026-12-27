@@ -639,6 +639,25 @@ async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
     (gate, flow)
 }
 
+/// Somebody who can take no point, or wants none, still gets visitors.
+#[tokio::test]
+async fn a_gate_that_can_have_no_point_opens_all_the_same() {
+    let dir = std::env::temp_dir().join(format!("uchron-review-{}-opens", std::process::id()));
+    let shop = open(plain).await;
+    let (_gate, flow) = watched(&shop, &dir).await;
+    for every in [Some(Duration::from_secs(3600)), None] {
+        let (first, opens) = oneshot::channel();
+        let plan = Plan { every, all: Duration::ZERO, daily: Duration::ZERO };
+        let opened = tokio::select! {
+            () = flow.keep_points(plan, first) => false,
+            _ = opens => true,
+            () = tokio::time::sleep(Duration::from_secs(5)) => false,
+        };
+        assert!(opened, "nobody is let in, with a point every {every:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The patched machine stops answering at the last moment. A question at that moment may take no longer than the last
 /// look, for everybody waits outside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
