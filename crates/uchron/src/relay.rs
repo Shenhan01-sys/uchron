@@ -17,7 +17,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -177,6 +177,8 @@ pub struct Relay {
     asked: AtomicU64,
     refused: Mutex<Vec<String>>,
     listens: tokio::sync::Notify,
+    /// The line to it carried something that the helper never says.
+    broken: AtomicBool,
     /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
     clean: Box<dyn Fn(&mut Value) + Send + Sync>,
     /// Where everything that was asked and told is kept.
@@ -199,6 +201,7 @@ impl Relay {
             asked,
             refused,
             listens,
+            broken: AtomicBool::new(false),
             clean: Box::new(clean),
             dir: dir.into(),
         }))
@@ -207,6 +210,11 @@ impl Relay {
     /// Waits until the helper beside the agent says that it listens.
     pub async fn listens(&self) {
         self.listens.notified().await;
+    }
+
+    /// Whether somebody else than the helper spoke on the line. Nothing that comes from there then means anything.
+    pub fn broken(&self) -> bool {
+        self.broken.load(SeqCst)
     }
 
     /// How often the model was asked, and what was not passed on.
@@ -230,7 +238,7 @@ impl Relay {
         let mut at_work = tokio::task::JoinSet::new();
         while let Some(more) = heard.recv().await {
             buf.extend(more);
-            while let Some((no, piece)) = next_piece(&mut buf)? {
+            while let Some((no, piece)) = next_piece(&mut buf).inspect_err(|_| self.broken.store(true, SeqCst))? {
                 while at_work.try_join_next().is_some() {}
                 if no == 0 {
                     self.listens.notify_one();
@@ -354,11 +362,11 @@ impl Relay {
             }
             let told = hides.pass(&piece[..n]);
             kept.write_all(&told).await?;
-            say.send(pieced(no, &told)).await?;
+            tell(no, &told, say).await?;
         }
         let rest = hides.rest();
         kept.write_all(&rest).await?;
-        say.send(pieced(no, &rest)).await?;
+        tell(no, &rest, say).await?;
         kept.flush().await?;
         let done = curl.wait_with_output().await?;
         match done.status.success() || all > 0 {
@@ -403,6 +411,14 @@ impl Hides {
     fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.held)
     }
+}
+
+/// Tells a part of an answer. One without anything in it would be taken for the end.
+async fn tell(no: u32, part: &[u8], say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
+    if !part.is_empty() {
+        say.send(pieced(no, part)).await?;
+    }
+    Ok(())
 }
 
 fn pieced(no: u32, piece: &[u8]) -> Vec<u8> {
@@ -661,6 +677,56 @@ mod tests {
         let mut hides = Hides::new(["Bearer sk-lab-two"].into_iter());
         assert_eq!(hides.pass(b"sk-lab-two"), b"**********");
         assert_eq!(Hides::new([].into_iter()).pass(b"all of it"), b"all of it");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_pauses_in_the_middle_of_a_key_does_not_end_there() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (rd, mut wr) = listener.accept().await.unwrap().0.into_split();
+            let mut rd = Reader::new(rd);
+            let head = rd.request_head().await.unwrap().unwrap();
+            rd.request_body(head, 1 << 24).await.unwrap();
+            for part in ["HTTP/1.1 200 OK\r\n\r\nyou sent ", "the-owner", "-s, and no more"] {
+                wr.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let keys = Dir::new("relay-pause-keys");
+        std::fs::create_dir_all(&keys.0).unwrap();
+        std::fs::write(keys.0.join("key"), "x-api-key: the-owner-s\n").unwrap();
+        let (_dir, relay) = relay("relay-pause", &at, Some(keys.0.join("key")), 9);
+        let answers = said(&relay, vec![post("/v1/messages", "", &words("hi").to_string())]).await;
+        assert!(answers[0].ends_with("you sent ***********, and no more"), "{answers:?}");
+    }
+
+    #[tokio::test]
+    async fn whoever_speaks_on_the_line_itself_ends_it_for_good() {
+        let (at, heard) = model().await;
+        let good = post("/v1/messages", "", &words("hi").to_string());
+        let too_long = [&7u32.to_be_bytes()[..], &(PIECE as u32 + 1).to_be_bytes()].concat();
+        for (n, bad) in [vec![0xff; 64], too_long, b"HTTP/1.1 200 OK\r\n\r\n".to_vec()].into_iter().enumerate() {
+            let (_dir, relay) = relay(&format!("relay-broken-{n}"), &at, None, 9);
+            let ((hear, heard), (say, mut back)) = (mpsc::channel(8), mpsc::channel::<Vec<u8>>(8));
+            // What stands behind it would be a good request, and is not heard any more.
+            hear.send([bad, pieced(1, &good), pieced(1, &[])].concat()).await.unwrap();
+            assert!(!relay.broken());
+            assert!(relay.serve(heard, say).await.is_err() && relay.broken(), "{n}");
+            assert!(back.recv().await.is_none(), "nobody is told anything: {n}");
+        }
+        // A length that is a lie, and still one that may be: it waits for the rest, and the line may end like that.
+        let (_dir, relay) = relay("relay-short", &at, None, 9);
+        let ((hear, waits), (say, _back)) = (mpsc::channel(8), mpsc::channel::<Vec<u8>>(8));
+        hear.send(pieced(1, &good)[..40].to_vec()).await.unwrap();
+        drop(hear);
+        assert!(relay.serve(waits, say).await.is_ok() && !relay.broken());
+        // Letters that are none, in a request that is whole otherwise.
+        let mut letters = post("/v1/messages", "", &words("hiXY").to_string());
+        let at = letters.windows(2).position(|w| w == b"XY").unwrap();
+        letters[at..at + 2].copy_from_slice(b"\xff\xfe");
+        assert!(said(&relay, vec![letters]).await[0].starts_with("HTTP/1.1 400"));
+        assert!(heard.lock().unwrap().is_empty(), "the model heard of none of them");
     }
 
     #[test]

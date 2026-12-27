@@ -125,6 +125,9 @@ impl Exam {
             }
         };
         if let Some((relay, _)) = &room.model {
+            if relay.broken() {
+                answer = json!({"error": "something in its machine spoke on the line to its model as nobody should"});
+            }
             answer["model"] = relay.told();
         }
         answer
