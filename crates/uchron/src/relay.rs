@@ -31,6 +31,8 @@ use tokio::{
 const PATIENCE: Duration = Duration::from_secs(600);
 const LONGEST: usize = 8 << 20;
 const TOLD: u64 = 32 << 20;
+/// How many tokens an answer may have, unless somebody says otherwise.
+pub const ANSWER: u64 = 16_000;
 /// How many connections may be open at a time, and how many bytes one piece may have.
 const OPEN: usize = 16;
 const PIECE: usize = 1 << 20;
@@ -75,6 +77,10 @@ pub struct Model {
     path: String,
     /// A file with the headers that hold the key, one in a line.
     key: Option<PathBuf>,
+    /// Which one is asked, whichever the agent names: they cost very different things.
+    pub name: Option<String>,
+    /// How long an answer may be at most, in the model's own measure.
+    pub longest: u64,
 }
 
 impl Model {
@@ -83,8 +89,20 @@ impl Model {
         let path = rest.and_then(|rest| rest.find('/').map(|slash| &rest[slash..])).filter(|path| path.len() > 1);
         let plain = at.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'?' | b'#' | b'@'));
         match path.filter(|_| plain) {
-            Some(path) => Ok(Model { path: path.into(), at: at.into(), key }),
+            Some(path) => Ok(Model { path: path.into(), at: at.into(), key, name: None, longest: ANSWER }),
             None => Err(format!("{at} is no address of a model: give one like https://host/v1/messages").into()),
+        }
+    }
+
+    /// Puts the model and the length of its answer to what was agreed on.
+    fn keep_cheap(&self, body: &mut Value) {
+        if let Some(name) = &self.name {
+            body["model"] = json!(name);
+        }
+        let named = ["max_tokens", "max_completion_tokens"].into_iter().filter(|k| !body[*k].is_null());
+        let all: Vec<&str> = named.collect();
+        for k in if all.is_empty() { vec!["max_tokens"] } else { all } {
+            body[k] = json!(body[k].as_u64().unwrap_or(self.longest).min(self.longest));
         }
     }
 
@@ -280,6 +298,7 @@ impl Relay {
         if self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
             return Err(self.refuse(429, "it has asked as often as it may".into()));
         }
+        self.model.keep_cheap(&mut body);
         (self.clean)(&mut body);
         let n = self.asked.fetch_add(1, SeqCst) + 1;
         // Written anew: of a name that stands there twice the provider might take the other one.
@@ -297,7 +316,9 @@ impl Relay {
         let theirs = theirs.map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned())).filter(|(_, v)| fits(v));
         // Told through curl's input, for everybody on this computer sees its command line.
         let mut told = format!("url = \"{}\"\n", self.model.at);
-        for (name, value) in theirs.chain(self.model.key()?) {
+        let key = self.model.key()?;
+        let mut hides = Hides::new(key.iter().map(|(_, value)| value.as_str()));
+        for (name, value) in theirs.chain(key) {
             told.push_str(&format!("header = \"{name}: {value}\"\n"));
         }
         let mut curl = Command::new("curl");
@@ -331,15 +352,56 @@ impl Relay {
             if all > TOLD {
                 return Err(format!("the answer has more than {} MiB", TOLD >> 20).into());
             }
-            kept.write_all(&piece[..n]).await?;
-            say.send(pieced(no, &piece[..n])).await?;
+            let told = hides.pass(&piece[..n]);
+            kept.write_all(&told).await?;
+            say.send(pieced(no, &told)).await?;
         }
+        let rest = hides.rest();
+        kept.write_all(&rest).await?;
+        say.send(pieced(no, &rest)).await?;
         kept.flush().await?;
         let done = curl.wait_with_output().await?;
         match done.status.success() || all > 0 {
             true => Ok(()),
             false => Err(String::from_utf8_lossy(&done.stderr).trim().to_string().into()),
         }
+    }
+}
+
+/// Blots a key out of what a model's server says. One may show in an error what it was asked with, headers and all, and it
+/// may come in two pieces. Every sign becomes another, so all lengths stay true.
+struct Hides {
+    keys: Vec<Vec<u8>>,
+    /// The end of what came so far, when a key may begin in it.
+    held: Vec<u8>,
+}
+
+impl Hides {
+    fn new<'a>(headers: impl Iterator<Item = &'a str>) -> Self {
+        // In `Bearer k` it is the last word that is the key.
+        let keys = headers.filter_map(|v| v.split(' ').next_back()).filter(|k| k.len() >= 4);
+        Hides { keys: keys.map(|k| k.as_bytes().to_vec()).collect(), held: Vec::new() }
+    }
+
+    fn pass(&mut self, piece: &[u8]) -> Vec<u8> {
+        let mut all = std::mem::take(&mut self.held);
+        all.extend(piece);
+        for key in &self.keys {
+            let mut from = 0;
+            while let Some(at) = memchr::memmem::find(&all[from..], key) {
+                all[from + at..from + at + key.len()].fill(b'*');
+                from += at + key.len();
+            }
+        }
+        let begins = |at: &usize| self.keys.iter().any(|key| key.starts_with(&all[*at..]));
+        let longest = self.keys.iter().map(Vec::len).max().unwrap_or(0);
+        let at = (all.len().saturating_sub(longest)..all.len()).find(begins).unwrap_or(all.len());
+        self.held = all.split_off(at);
+        all
+    }
+
+    fn rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -568,6 +630,37 @@ mod tests {
             std::fs::write(&file, said).unwrap();
             assert_eq!(model.key().is_ok(), good, "{said:?}");
         }
+    }
+
+    #[test]
+    fn an_agent_gets_the_model_that_was_agreed_on_and_no_endless_answer() {
+        let mut model = Model::new("https://host/v1/messages", None).unwrap();
+        (model.name, model.longest) = (Some("small".into()), 500);
+        let kept = |mut body: Value| {
+            model.keep_cheap(&mut body);
+            [&body["model"], &body["max_tokens"], &body["max_completion_tokens"]].map(Value::clone)
+        };
+        assert_eq!(
+            kept(json!({"model": "dearest", "max_tokens": 9_000_000})),
+            [json!("small"), json!(500), Value::Null]
+        );
+        assert_eq!(kept(json!({"model": "small", "max_tokens": 20})), [json!("small"), json!(20), Value::Null]);
+        assert_eq!(kept(json!({"max_completion_tokens": "all"})), [json!("small"), Value::Null, json!(500)]);
+        assert_eq!(kept(json!({})), [json!("small"), json!(500), Value::Null]);
+    }
+
+    #[test]
+    fn a_server_that_shows_the_key_does_not_show_it_to_the_agent() {
+        let said = b"HTTP/1.1 401 No\r\n\r\nyou sent x-api-key: sk-lab-one, sk-lab-one! and sk-lab-";
+        for cut in 1..said.len() {
+            let mut hides = Hides::new(["sk-lab-one", "Bearer sk-lab-two"].into_iter());
+            let told = [hides.pass(&said[..cut]), hides.pass(&said[cut..]), hides.rest()].concat();
+            let told = String::from_utf8(told).unwrap();
+            assert!(told.ends_with("x-api-key: **********, **********! and sk-lab-"), "{cut}: {told}");
+        }
+        let mut hides = Hides::new(["Bearer sk-lab-two"].into_iter());
+        assert_eq!(hides.pass(b"sk-lab-two"), b"**********");
+        assert_eq!(Hides::new([].into_iter()).pass(b"all of it"), b"all of it");
     }
 
     #[test]

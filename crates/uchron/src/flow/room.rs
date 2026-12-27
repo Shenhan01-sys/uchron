@@ -5,7 +5,7 @@
 use super::exam::Exam;
 use crate::{
     Res,
-    relay::{Model, Relay},
+    relay::{ANSWER, Model, Relay},
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -35,7 +35,11 @@ pub struct Plan {
 impl Plan {
     pub fn read(v: &Value) -> Res<Self> {
         let word = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
-        let model = word("model").map(|at| Model::new(&at, word("key").map(PathBuf::from))).transpose()?;
+        let mut model = word("model").map(|at| Model::new(&at, word("key").map(PathBuf::from))).transpose()?;
+        if let Some(model) = &mut model {
+            model.name = word("model_name");
+            model.longest = v["longest"].as_u64().unwrap_or(ANSWER);
+        }
         Ok(Plan {
             image: word("image").ok_or("a room needs an image")?,
             agent: word("agent").ok_or("a room needs somebody to live in it")?,

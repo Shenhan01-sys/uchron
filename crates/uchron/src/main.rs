@@ -127,10 +127,11 @@ touches the machine, it is told no password that came through the gate, and mend
 with the command by which a person puts it in.
 
 ROOM is for an agent that you do not trust: --agent-image IMAGE [--agent-with FILE]... [--model-at URL
-[--model-key-file FILE] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
+[--model-key-file FILE] [--model NAME] [--answer-tokens 16000] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
 device, and COMMAND runs there beside the files. What it asks http://127.0.0.1:8080, which is $UCHRON_MODEL and
 $ANTHROPIC_BASE_URL in there, uchron passes on to URL when it is a question to a model and nothing else, so many times at
-most, with the headers in the key file, such as \"x-api-key: ...\". The agent never sees them.
+most, with the headers in the key file, such as \"x-api-key: ...\". The agent never sees them. Whoever runs that model
+reads what the agent does: pages of the copy, and what stands on its disk.
 
 audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
 since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
@@ -190,13 +191,15 @@ const WATCHING: [&str; 13] = [
     "keep-daily",
 ];
 const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
-const MENDING: [&str; 15] = [
+const MENDING: [&str; 17] = [
     "attack",
     "agent",
     "agent-image",
     "agent-with",
     "model-at",
     "model-key-file",
+    "model",
+    "answer-tokens",
     "asks",
     "from",
     "accept",
@@ -778,7 +781,9 @@ async fn patch(raw: &[String]) -> Res<()> {
 fn living(a: &Args, agent: &str) -> Res<mend::Agent> {
     let command = agent.to_string();
     let Some(image) = a.flag("agent-image") else {
-        let needs = ["agent-with", "model-at", "model-key-file", "asks"].into_iter().find(|f| a.flag(f).is_some());
+        let needs = ["agent-with", "model-at", "model-key-file", "model", "answer-tokens", "asks"]
+            .into_iter()
+            .find(|f| a.flag(f).is_some());
         return match needs {
             Some(flag) => {
                 Err(format!("--{flag} is for an agent in a machine of its own: give --agent-image as well").into())
@@ -795,7 +800,9 @@ fn living(a: &Args, agent: &str) -> Res<mend::Agent> {
         return Err("--model-key-file needs --model-at, the address it is for".into());
     }
     let asks = a.flag("asks").map_or(Ok(200), str::parse::<u64>)?;
-    let room = json!({"image": image, "with": with, "model": a.flag("model-at"), "key": key, "asks": asks});
+    let longest = a.flag("answer-tokens").map(str::parse::<u64>).transpose()?;
+    let room = json!({"image": image, "with": with, "model": a.flag("model-at"), "key": key, "asks": asks,
+        "model_name": a.flag("model"), "longest": longest});
     Ok(mend::Agent { command, room: Some(room) })
 }
 
@@ -841,12 +848,20 @@ async fn mend(raw: &[String]) -> Res<()> {
         put_in.push_str(&format!(" --with {}", quoted(file)));
     }
     put_in.push_str(&format!(" --swap -- 'sh {name}'"));
+    let patch = std::fs::read_to_string(script)?;
+    let unseen = mend::unseen(&patch);
     if a.flag("json").is_some() {
-        println!("{}", json!({"fine": true, "script": script, "told": told, "put_in": put_in, "run": r["run"]}));
+        println!(
+            "{}",
+            json!({"fine": true, "script": script, "told": told, "put_in": put_in, "run": r["run"], "unseen": unseen})
+        );
     } else {
         println!("\n{}\n", r["report"].as_str().unwrap_or_default());
+        println!("The patch, which nobody has read yet:\n\n{}", mend::plainly(&patch));
+        unseen.iter().for_each(|what| println!("LOOK TWICE: {what}"));
         println!(
-            "Read the patch, {script}, and what the agent was told and said, in {told}. It goes in with:\n\n  {put_in}"
+            "\nIt changes no answer that anybody got so far, and a door that nobody knocked at yet would not show. So read it \
+             first: {script}. What the agent was told and said is in {told}. The patch goes in with:\n\n  {put_in}"
         );
     }
     Ok(())
@@ -887,6 +902,8 @@ async fn audit(raw: &[String]) -> Res<()> {
         "agent-with",
         "model-at",
         "model-key-file",
+        "model",
+        "answer-tokens",
         "asks",
         "looks",
         "in",

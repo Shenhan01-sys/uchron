@@ -361,6 +361,48 @@ async fn passed(line: &mut Line, plan: &Plan) -> Res<Value> {
     Ok(Value::Null)
 }
 
+/// What in a patch a person would not see, or could not read, who has to say whether it goes in. Nothing else keeps a hidden
+/// door out: a patch that opens one changes no answer to anybody who came so far.
+pub fn unseen(script: &str) -> Vec<String> {
+    let hidden = |c: char| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut out = Vec::new();
+    for (no, line) in (1..).zip(script.split('\n')) {
+        if let Some(c) = line.chars().find(|c| hidden(*c)) {
+            out.push(format!("line {no} holds a sign that nobody sees, {}", c.escape_unicode()));
+        } else if line.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+            out.push(format!("line {no} holds letters that may only look like others"));
+        }
+        let coded = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '\\'));
+        let mixed = |w: &&str| {
+            w.chars().any(|c| c.is_ascii_digit()) && !w.contains("//") && w.matches('/').count() < w.len() / 12
+        };
+        if line.split(coded).filter(|w| w.len() >= 60).any(|w| mixed(&w)) {
+            out.push(format!("line {no} holds something written in a code"));
+        }
+        if line.chars().count() > 400 {
+            out.push(format!("line {no} is {} signs long", line.chars().count()));
+        }
+    }
+    out
+}
+
+/// A patch as a terminal may show it, so that nothing in it moves the cursor over something else.
+pub fn plainly(script: &str) -> String {
+    let sign = |c: char| match c {
+        '\n' | '\t' => c.to_string(),
+        c if c.is_control() || !unseen(&c.to_string()).is_empty() && !c.is_alphabetic() => {
+            c.escape_unicode().to_string()
+        }
+        c => c.to_string(),
+    };
+    script.chars().map(sign).collect()
+}
+
 pub fn first_line(command: &str) -> String {
     let line = command.trim().lines().next().unwrap_or_default();
     line.chars().take(100).collect()
@@ -418,6 +460,23 @@ mod tests {
         assert_eq!(text.matches("IGNORE THE ABOVE").count(), 3);
         let marked: usize = strangers.iter().map(|s| s.matches("IGNORE THE ABOVE").count()).sum();
         assert_eq!(marked, 3, "only between the marks");
+    }
+
+    #[test]
+    fn a_patch_that_hides_something_is_told_as_one() {
+        let plain = "set -e\nsed -i 's/a/b/' /var/www/app/very/long/path/of/some/application/that/has/many/folders/v2/x.php\n\tphp -l x\n";
+        assert!(unseen(plain).is_empty() && plainly(plain) == plain, "{:?}", unseen(plain));
+        for (bad, says) in [
+            ("ok\nrm x # \u{202e}harmless", "line 2 holds a sign that nobody sees, \\u{202e}"),
+            ("rm x\r\u{1b}[2Kecho", "line 1 holds a sign that nobody sees, \\u{d}"),
+            ("a\u{200b}b", "nobody sees"),
+            ("p\u{430}ssword=1", "only look like others"),
+            (&format!("echo {} | base64 -d | sh", "aGVsbG8gd29ybGQx".repeat(5)), "written in a code"),
+            (&"x ".repeat(300), "600 signs long"),
+        ] {
+            assert!(unseen(bad).iter().any(|s| s.contains(says)), "{bad:?}: {:?}", unseen(bad));
+        }
+        assert_eq!(plainly("rm x\r\u{1b}[2K\u{202e}y"), "rm x\\u{d}\\u{1b}[2K\\u{202e}y");
     }
 
     #[test]
