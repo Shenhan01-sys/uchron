@@ -50,11 +50,18 @@ const STRANGERS: usize = 32;
 const LEAP: f64 = 1.0;
 /// How long ago such a step may have been to come from the machine's birth.
 const JUST_NOW: Duration = Duration::from_secs(20);
-/// How long everybody in the machine has to come to rest, before the clock goes back and after it.
+/// How long everybody in the machine has to come to rest before the clock goes back.
 const REST: Duration = Duration::from_millis(3);
-const CIRCLES: Duration = Duration::from_millis(20);
-/// How often the clock shows today once more to let somebody out who runs in circles. Who is at work even so has work.
-const OUT: usize = 3;
+/// How long somebody may be at work after it did, before they are taken to run in circles: in a machine that was just
+/// born there is much to do for a moment, and in one that waits for the next request there is not.
+const BORN_BUSY: Duration = Duration::from_millis(300);
+const BUSY: Duration = Duration::from_millis(20);
+/// How often, and how long at most, the clock shows the later time once more to let them out. A machine with other work to
+/// do may be slow to give them their turn. Who is at work even so has work.
+const OUT: usize = 5;
+const TURN: Duration = Duration::from_millis(30);
+/// The least step back, in seconds, that is worth all this. Holding the clock makes smaller ones all the time.
+const STEP: f64 = 0.2;
 /// How long a machine that was just born waits for the gate with its clock held.
 pub const BIRTH: Duration = Duration::from_secs(60);
 
@@ -177,18 +184,19 @@ impl Clock {
         }
     }
 
-    /// Puts the clock back to where it was before it leapt, with nobody left behind in today.
-    fn put_back(&self, leap: Leap) {
+    /// Puts the clock back to where it was before it leapt, with nobody left behind who saw the later time.
+    fn put_back(&self, leap: Leap, busy: Duration) -> io::Result<()> {
         self.rest(REST);
-        let _ = (self.set)(leap.before);
+        (self.set)(leap.before)?;
         for _ in 0..OUT {
-            if self.rest(CIRCLES) {
+            if self.rest(busy) {
                 break;
             }
-            let _ = (self.set)(leap.after + leap.at.elapsed().as_secs_f64());
-            self.rest(REST);
-            let _ = (self.set)(leap.before);
+            (self.set)(leap.after + leap.at.elapsed().as_secs_f64())?;
+            self.rest(TURN);
+            (self.set)(leap.before)?;
         }
+        Ok(())
     }
 
     /// Waits until nobody else is at work, so long at most, and tells whether that came. Who hands work to another is
@@ -222,7 +230,7 @@ impl Clock {
         if let Some(secs) = held.at {
             match now - secs > LEAP {
                 // A twin of a twin: it was held already when it was born.
-                true => self.put_back(Leap { before: secs, after: now, at: Instant::now() }),
+                true => _ = self.put_back(Leap { before: secs, after: now, at: Instant::now() }, BORN_BUSY),
                 false => _ = (self.set)(secs),
             }
             held.seen = Some((secs, at));
@@ -236,7 +244,7 @@ impl Clock {
                 // Born from the point that was just being taken, most likely as one of the gate's. That is told in a moment,
                 // and until then nothing in here shall see today.
                 held.back(leap, at + WHOSE);
-                self.put_back(leap);
+                let _ = self.put_back(leap, BORN_BUSY);
                 held.seen = Some((leap.before, at));
                 return;
             }
@@ -259,7 +267,7 @@ impl Clock {
             *until = leap.at + BIRTH;
         } else if let Some(leap) = held.leap.take().filter(recent).filter(|_| held.at.is_none()) {
             held.back(leap, leap.at + BIRTH);
-            self.put_back(leap);
+            let _ = self.put_back(leap, BORN_BUSY);
         }
     }
 
@@ -326,8 +334,14 @@ impl Clock {
                 (Some(how @ ("T" | "L")), Some(Ok(secs))) => {
                     let mut held = self.lock();
                     (held.at, held.until, held.leap, held.point) = ((how == "T").then_some(secs), None, None, None);
+                    let now = (self.now)();
+                    let set = match now - secs > STEP {
+                        // The gate asks something again as of a moment ago.
+                        true => self.put_back(Leap { before: secs, after: now, at: Instant::now() }, BUSY),
+                        false => (self.set)(secs),
+                    };
                     held.seen = Some((secs, Instant::now()));
-                    match (self.set)(secs) {
+                    match set {
                         Ok(()) => "ok\n".to_string(),
                         Err(e) => format!("error {e}\n"),
                     }
@@ -514,7 +528,7 @@ mod tests {
     #[test]
     fn nobody_who_looked_at_todays_clock_is_left_running_in_circles() {
         // At rest when the clock leaps, at work for a moment, for longer than the clock waits, and in a twin of a twin.
-        for (works, held, late) in [(0, false, false), (1, false, false), (10, false, true), (10, true, true)] {
+        for (works, held, late) in [(0, false, false), (1, false, false), (20, false, true), (20, true, true)] {
             WALL.take();
             let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
             wall(500.0);
@@ -529,6 +543,13 @@ mod tests {
             let shown_again = set.iter().any(|secs| *secs >= 900_000.0);
             assert_eq!(shown_again, late, "{works}: today is shown again only when it has to be: {set:?}");
         }
+        // The gate asks something again as of a second ago, right when a timer was due.
+        WALL.take();
+        let (clock, start) = (Clock { busy: timers, ..walled() }, Instant::now());
+        assert_eq!(says_here(&clock, "T 502\n"), "ok\n");
+        WORKS.set((Some(start + Duration::from_millis(10)), 502.0));
+        assert_eq!(says_here(&clock, "T 501\n"), "ok\n");
+        assert_eq!((WALL.with_borrow(|wall| wall.0), timers()), (501.0, Some(0)));
         // Somebody who has work to do is let do it.
         WALL.take();
         let (clock, start) = (Clock { busy: || Some(1), ..walled() }, Instant::now());
@@ -538,7 +559,7 @@ mod tests {
         wall(900_000.0);
         clock.tick(start + WATCH_EVERY);
         assert_eq!(WALL.with_borrow(|wall| wall.0), 500.0);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 
     #[test]

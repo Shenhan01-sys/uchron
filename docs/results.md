@@ -3,10 +3,25 @@
 [Uchron](../README.md)
 
 <!--series-->
-SERIES
+The [x86-64 workflow](../.github/workflows/x86-64.yml) builds everything from nothing on clean servers of GitHub's,
+every round on a new one. On 27 December it ran each of 15 kinds of rounds three times, every time with other visitors:
+**all 45 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52051857722) is public, with
+the log of each, and what each said at its end is in [`results/`](../results). The code is that of
+[`15637b3`](https://github.com/Shenhan01-sys/uchron/commit/15637b3), on virtax 0.1.22.
+
+The applications had promised to keep 2,697 tasks, issues and commits. None was lost and none doubled, while 54 machines
+were swapped underneath them. In each of their 93 tries to patch, the unpatched twin showed that the replay could be
+trusted.
 <!--/series-->
 
 <!--waits-->
+| What visitors waited for | How often | Fastest | Middle | Slowest |
+|---|---|---|---|---|
+| a point of the shop being taken | 97 | 0.051 s | 0.12 s | 0.36 s |
+| the same, eighty in a row and three times over | 248 | 0.13 s | 0.20 s | 0.37 s |
+| a point of Gitea being taken | 12 | 0.10 s | 0.45 s | 2.89 s |
+| the patched shop taking over | 48 | 0.006 s | 0.019 s | 0.19 s |
+| the patched Gitea taking over | 6 | 0.003 s | 0.073 s | 0.89 s |
 <!--/waits-->
 
 These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
