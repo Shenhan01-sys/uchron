@@ -221,15 +221,18 @@ async fn who_did_the_same_to_a_page_that_more_people_open_is_not_taken_for_the_o
 
 #[tokio::test]
 async fn a_twin_is_never_asked_what_nobody_needs_of_it() {
-    let story = [("/", ""), ("/x", ""), ("/news", ""), ("/note", "x"), ("/", ""), ("/x", ""), ("/note", "x")];
-    let day = day_of("idle", plain, &story).await;
-    let shop = open(plain).await;
-    let until = day.whole().await;
-    let idle = Arc::new(BTreeSet::from([0, 2, 4, 5]));
+    // All in one second, so that a twin would ask the reads side by side.
+    let day = Day::new("idle");
+    for (no, body) in ["", "", "", "x", "", "", "", "x"].iter().enumerate() {
+        day.asks(no as u64, if body.is_empty() { "/" } else { "/note" }, body, false);
+        day.saved(no as u64, None);
+    }
+    let (shop, until) = (open(plain).await, day.whole().await);
+    let idle = Arc::new(BTreeSet::from([0, 2, 5]));
     let twin = Twin::new("search", "s".into(), String::new(), shop.addr, shop.clock, 0).at_once(4);
     let mut twin = twin.passing_on(true).without(&idle);
     twin.catch_up(&day.tail, until).await.unwrap();
-    assert_eq!((twin.next, twin.replayed), (7, 3), "a read that stands between two of those is asked all the same");
+    assert_eq!((twin.next, twin.replayed), (8, 5), "a read that stands between two of those is asked all the same");
 }
 
 #[tokio::test]
