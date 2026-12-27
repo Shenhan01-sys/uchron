@@ -4,7 +4,7 @@ look around, fill a cart and pay, all at once.
 
     store.py build                    the store every round starts from, kept as a virtax point
     store.py load SHOPPERS SECONDS    how much of that the store takes, straight and through the gate
-    store.py rush SEED [SHOPPERS [PAUSE]]
+    store.py rush SEED [SHOPPERS [PAUSE [WARM]]]
                                       somebody sets the prices of the best things to 1.00 in the middle of the rush, people go
                                       on buying, and then the patch goes in from before that, while they still do"""
 import json
@@ -176,7 +176,8 @@ def pace(took, every=10):
     return first, [steps.get(n, [0, 0, 0]) for n in range(max(steps) + 1)]
 
 
-def rush(seed, shoppers=300, pause=20):
+def rush(seed, shoppers=300, pause=20, warm=0):
+    """`warm`: so many seconds more before anything happens. The first orders come three minutes after the first visitors."""
     shop, ip = begin(lambda: open_shop(STORE))
     fair, bargains = dict(store_says(shop)["prices"]), [f"LAB-{n:04d}" for n in range(300)]
     ledger, gun_ledger = Ledger(), Ledger()
@@ -187,7 +188,7 @@ def rush(seed, shoppers=300, pause=20):
         leave = threading.Event()
         gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), book, leave, 4.0, seed) for n, book in ((900, gun_ledger), (901, Ledger())))
         gun.start()
-        time.sleep(pause * 4 + 20)
+        time.sleep(pause * 4 + 20 + warm)
         point, before, moments = uchron("point"), ordered(), {"the point": time.time()}
         time.sleep(20)
         moments["prices set to 1.00"] = time.time()
