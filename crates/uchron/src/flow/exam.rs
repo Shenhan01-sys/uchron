@@ -5,8 +5,8 @@
 //! Everything it tells has been through [`Secrets`].
 
 use super::{
-    AGAIN_IN_STEP, AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Start, UNTRUSTED, Unpatched, broken, hurried,
-    last_chars, refused, say,
+    AGAIN_IN_STEP, AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
+    hurried, last_chars, refused, say,
 };
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
@@ -116,7 +116,7 @@ impl Flow {
         loop {
             let (birth, mut twins) = {
                 let _points = self.points.lock().await;
-                let birth = self.prepare(&ask, in_step, &doubts, to).await?;
+                let birth = self.prepare(&ask, in_step, &doubts, &Seconds::default(), to).await?;
                 *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(birth.point.clone());
                 say(to, format!("three twins are born from {}, each shut in by itself", birth.point));
                 let twins = self.bear(&birth, run, &["control", "without", "workbench"]).await?;

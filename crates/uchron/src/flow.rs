@@ -13,6 +13,7 @@ mod exam;
 mod needed;
 #[cfg(test)]
 mod review;
+mod seconds;
 
 pub use blame::{BlameAsk, Page, Sign};
 pub use exam::Exam;
@@ -35,6 +36,7 @@ use crate::{
 };
 use doubts::Doubts;
 use futures_util::future::join_all;
+use seconds::Seconds;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -439,6 +441,8 @@ struct Birth {
     largest: usize,
     /// Writes that are taken never to have reached the machine.
     left_out: Arc<BTreeSet<u64>>,
+    /// Where the clock is held for writes in the middle of which a second turned.
+    seconds: Arc<BTreeMap<u64, f64>>,
 }
 
 impl Birth {
@@ -451,6 +455,7 @@ impl Birth {
             .at_once(self.at_once)
             .reading(self.largest)
             .leaving_out(&self.left_out)
+            .writing_at(&self.seconds)
             .not_counting(&self.units);
         if role == "search" {
             return twin.sharing(&self.late, self.in_step); // it is alone, and nobody shows it anything
@@ -480,7 +485,28 @@ fn hurried(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Vec<u64> 
     }
 }
 
+/// The first requests whose answers told a code that both unpatched twins made alike, and nobody else: the machine told
+/// another, and the patched twin a third. Without those that somebody accepts.
+fn odd(ask: &PatchAsk, candidate: &Twin) -> BTreeSet<u64> {
+    let mut odd = candidate.odd();
+    odd.retain(|no| !ask.accept.iter().any(|r| r.names(*no, "", &[])));
+    odd
+}
+
 fn verdict(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
+    let (mut judged, odd) = (held_against(ask, unpatched, candidate), odd(ask, candidate));
+    if !odd.is_empty() {
+        judged.against.push(format!(
+            "the patched twin made another code than both unpatched ones in the answer to {}. The machine told a third, for a \
+             second turned while it was at a write, so nobody can tell which is right. If that does no harm, --accept it by \
+             its number",
+            numbers(&odd)
+        ));
+    }
+    judged
+}
+
+fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judged {
     let sways = unpatched.swayed();
     // What the witness tells one way as well as another says nothing, whoever told it.
     let still = |all: &BTreeMap<u64, Change>| -> BTreeMap<u64, Change> {
@@ -1027,9 +1053,9 @@ impl Flow {
         self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
         let started = Instant::now();
         let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
-        let (mut doubts, mut in_haste) = (self.doubts(), Vec::new());
+        let (mut doubts, mut seconds, mut in_haste) = (self.doubts(), Seconds::default(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
-            let birth = self.prepare(&ask, in_step, &doubts, to).await?;
+            let birth = self.prepare(&ask, in_step, &doubts, &seconds, to).await?;
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
             if !ask.attack.is_empty() {
@@ -1056,7 +1082,11 @@ impl Flow {
                 true => self.doubt_arrival(&mut doubts, &birth, &unpatched.control).await,
                 false => None,
             };
-            let mut again = without.or_else(|| (in_step == 0 && early).then(|| AGAIN_SLOWLY.to_string()));
+            let turned = match &ran {
+                Ok(v) if !untrusted && !v.swapped => self.other_second(&mut seconds, &ask, &birth, &candidate).await,
+                _ => None,
+            };
+            let mut again = without.or(turned).or_else(|| (in_step == 0 && early).then(|| AGAIN_SLOWLY.to_string()));
             if again.is_none() && in_step == 0 && matches!(&ran, Ok(v) if !untrusted && !v.clear && !v.swapped) {
                 in_haste = hurried(&ask, &unpatched, &candidate);
                 again = (!in_haste.is_empty()).then(|| AGAIN_IN_STEP.to_string());
@@ -1118,6 +1148,25 @@ impl Flow {
         ))
     }
 
+    /// Why it may be worth to replay once more, when only the unpatched twins agree on a code: a second turned while the
+    /// machine was at a write, and they did it in the wrong one.
+    async fn other_second(
+        &self,
+        seconds: &mut Seconds,
+        ask: &PatchAsk,
+        birth: &Birth,
+        patched: &Twin,
+    ) -> Option<String> {
+        let odd = *odd(ask, patched).first()?;
+        let turned = self.tail.lock().await.turned(birth.next, odd);
+        let no = seconds.next(odd, &turned)?;
+        Some(format!(
+            "a second turned while {} was at request {no}, and a code in the answer to request {odd} shows that the twins did \
+             it in the wrong one: once more, in the other",
+            birth.up.name
+        ))
+    }
+
     fn next_run(&self) -> u64 {
         self.runs.fetch_add(1, SeqCst) + 1
     }
@@ -1136,7 +1185,7 @@ impl Flow {
     }
 
     /// Everything that must hold before a twin is born for a patch, and what the twins are born with.
-    async fn prepare(&self, ask: &PatchAsk, in_step: u64, doubts: &Doubts, to: &Say) -> Res<Birth> {
+    async fn prepare(&self, ask: &PatchAsk, in_step: u64, doubts: &Doubts, seconds: &Seconds, to: &Say) -> Res<Birth> {
         let up = self.gate.upstream();
         // Visitors may still carry tokens from the machine before the one the point holds.
         let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
@@ -1163,7 +1212,23 @@ impl Flow {
         let (accept, shown) = (ask.accept.clone(), Shown::from(next));
         let (at_once, late) = (ask.at_once, self.late.clone());
         let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));
-        Ok(Birth { point, at, next, up, tokens, at_once, late, units, accept, shown, in_step, largest, left_out })
+        let seconds = Arc::new(seconds.held.clone());
+        Ok(Birth {
+            point,
+            at,
+            next,
+            up,
+            tokens,
+            at_once,
+            late,
+            units,
+            accept,
+            shown,
+            in_step,
+            largest,
+            left_out,
+            seconds,
+        })
     }
 
     /// What is told of a patch, whatever came of it.
@@ -1186,6 +1251,7 @@ impl Flow {
             "accept": ask.accepting, "swap_asked": ask.swap, "control": unpatched.control.summary(),
             "candidate": candidate.summary(), "without": without, "against": judged.against,
             "left_out": birth.left_out.range(birth.next..candidate.next.max(birth.next)).collect::<Vec<_>>(),
+            "other_second": birth.seconds.keys().collect::<Vec<_>>(),
         });
         report["candidate"]["groups"] = json!(report::judged(&judged));
         if unpatched.without.is_some() {

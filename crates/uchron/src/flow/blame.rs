@@ -7,7 +7,7 @@
 //! first of those writes a twin gets the writes, and of the reads only those that somebody needed later. When that way is
 //! long all the same, the first twin becomes a point itself there, and the others are born from that.
 
-use super::{Birth, Flow, PatchAsk, Say, Start, needed, say};
+use super::{Birth, Flow, PatchAsk, Say, Seconds, Start, needed, say};
 use crate::{
     Res,
     http1::{Request, Response},
@@ -237,7 +237,7 @@ impl Cradle for Twins<'_> {
     async fn twin(&mut self, point: &Point) -> Res<Twin> {
         if !self.births.contains_key(&point.id) {
             let ask = looking(point.id.clone(), self.at_once);
-            let birth = self.flow.prepare(&ask, 0, &self.flow.doubts(), self.to).await?;
+            let birth = self.flow.prepare(&ask, 0, &self.flow.doubts(), &Seconds::default(), self.to).await?;
             self.births.insert(point.id.clone(), birth);
         }
         let birth = self.births.get(&point.id).ok_or("no twin can be born")?;

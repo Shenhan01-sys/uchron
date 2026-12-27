@@ -23,7 +23,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex as Slot,
+    sync::{Mutex as Slot, atomic::AtomicBool},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -37,6 +37,8 @@ const FRAME: &str = "X-Frame-Options: DENY";
 const LEADS: &str = "leads to ";
 /// How a line begins that tells the receipt of a thing.
 const RECEIPT: &str = "receipt of ";
+/// How long an answer is under way from a crowded server, when a second turns behind the work.
+const CROWDED: Duration = Duration::from_millis(30);
 /// How long a held clock runs on before it is set back, as `uchron-clock` does it.
 const KEPT: f64 = 0.04;
 /// How long a patched shop takes to start again, behind a web server that is there already.
@@ -329,7 +331,19 @@ struct Shop {
     did: Option<Did>,
 }
 
-type Did = Arc<Slot<Vec<String>>>;
+/// What the shop did, and whether the answer to the next new thing takes its time.
+#[derive(Clone, Default)]
+struct Did {
+    all: Arc<Slot<Vec<String>>>,
+    crowded: Arc<AtomicBool>,
+}
+
+impl Did {
+    fn push(&self, one: String) {
+        self.all.lock().unwrap().push(one);
+    }
+}
+
 /// How the second half of a page is written down that was read in two.
 const THEN: &str = "then ";
 
@@ -388,7 +402,7 @@ impl Shop {
             let mut shop = shop.lock().unwrap();
             let halves = shop.did.is_some() && req.method == "GET" && req.target == "/" && shop.dice.roll(2) == 0;
             halves.then(|| {
-                shop.did.iter().for_each(|did| did.lock().unwrap().push(known_by(&req)));
+                shop.did.iter().for_each(|did| did.push(known_by(&req)));
                 (shop.things.clone(), 1 + shop.dice.roll(12) as u64)
             })
         };
@@ -399,7 +413,7 @@ impl Shop {
             let mut shop = shop.lock().unwrap();
             if let Some(did) = &shop.did {
                 let half = if begun.is_some() { THEN } else { "" };
-                did.lock().unwrap().push(format!("{half}{}", known_by(&req)));
+                did.push(format!("{half}{}", known_by(&req)));
             }
             shop.begun = begun.map(|(things, _)| things);
             let alone = shop.inside < 2;
@@ -409,6 +423,10 @@ impl Shop {
                 false => Response { status: 503, reason: "No".into(), headers: vec![], body: b"too many".to_vec() },
             }
         };
+        let crowded = shop.lock().unwrap().did.as_ref().map(|did| did.crowded.clone());
+        if req.target == "/add" && crowded.is_some_and(|c| c.swap(false, SeqCst)) {
+            tokio::time::sleep(CROWDED).await;
+        }
         let _ = wr.write_all(&answer.encode(false, true)).await;
     }
 
@@ -568,8 +586,14 @@ fn drawn(dice: &mut Dice) -> Vec<(usize, Act)> {
 }
 
 /// Does what was drawn at the gate, as browsers do: with the cookie they were given, and the slip of the last page. Not
-/// everybody waits until the others are done. Tells by what each request is known.
-async fn visited(gate: &Arc<Gate>, acts: &[(usize, Act)], dice: &mut Dice) -> Vec<String> {
+/// everybody waits until the others are done. A second may turn right behind the work of one of them, and before its
+/// answer. Tells by what each request is known.
+async fn visited(
+    gate: &Arc<Gate>,
+    acts: &[(usize, Act)],
+    dice: &mut Dice,
+    turns: Option<(usize, f64, &AtomicBool)>,
+) -> Vec<String> {
     let mut held: HashMap<usize, (String, String)> = HashMap::new();
     let mut inside: HashMap<usize, tokio::task::JoinHandle<Response>> = HashMap::new();
     let mut known = Vec::with_capacity(acts.len());
@@ -607,6 +631,10 @@ async fn visited(gate: &Arc<Gate>, acts: &[(usize, Act)], dice: &mut Dice) -> Ve
         if matches!(act, Act::News) {
             tokio::time::sleep(THINKS).await;
         }
+        if let Some((_, at, crowded)) = turns.filter(|(turns, ..)| *turns == no) {
+            tokio::time::sleep(Duration::from_secs_f64((1.0 + at - gate::now().fract()).fract())).await;
+            crowded.store(true, SeqCst);
+        }
         let framed = method == "POST";
         let req = Request { method: method.into(), target, version: 1, headers, body: body.into_bytes(), framed };
         known.push(known_by(&req));
@@ -626,6 +654,8 @@ struct Outcome {
     /// Whether another unpatched twin had to be heard, and whether the patched one got a second try after that.
     heard: bool,
     slowly: bool,
+    /// How often it was all done once more with a write in another second.
+    moved: usize,
     /// How many pages were read while somebody wrote, how many came after a write and saw nothing of it, and how many
     /// came before one and saw it.
     beside: [usize; 3],
@@ -652,11 +682,16 @@ async fn history(seed: u64) -> Outcome {
     // In some of these shops a write waits until nobody reads any more.
     let mut at_the_gate = Dice::of(seed ^ 0xf6);
     let gate = Arc::new(Gate::new(up(), journal, 0, 1 << 20).beside(at_the_gate.roll(4) > 0));
-    let known = visited(&gate, &acts, &mut at_the_gate).await;
+    // And in some a second turns while the shop is at a new thing, which has a receipt made of the second.
+    let mut turning = Dice::of(seed ^ 0x2e);
+    let new: Vec<usize> = (0..acts.len()).filter(|i| matches!(acts[*i].1, Act::Add(_))).collect();
+    let turns = (turning.roll(3) == 0).then(|| (new[turning.roll(new.len())], 0.98 + turning.roll(20) as f64 / 1e3));
+    let turns = turns.map(|(no, at)| (no, at, &*did.crowded));
+    let known = visited(&gate, &acts, &mut at_the_gate, turns).await;
     let tail = Mutex::new(Tail::open(gate.journal_path()).unwrap());
     tail.lock().await.poll().unwrap();
     // The key. The shop did what was asked in this order, which uchron does not know.
-    let did = std::mem::take(&mut *did.lock().unwrap());
+    let did = std::mem::take(&mut *did.all.lock().unwrap());
     let mut left: Vec<Option<String>> = known.into_iter().map(Some).collect();
     let mut halves: HashMap<String, usize> = HashMap::new();
     let mut order: Vec<usize> = Vec::new();
@@ -722,7 +757,7 @@ async fn history(seed: u64) -> Outcome {
         at_once: 4,
         anew: false,
     };
-    let (late, shown, shops) = (Arc::<Late>::default(), Shown::from(0), Slot::new(BTreeMap::new()));
+    let (late, shops) = (Arc::<Late>::default(), Slot::new(BTreeMap::new()));
     // Often the twins stop now and then, wherever a replay may, as they do when visitors still come.
     let mut pauses = Dice::of(seed ^ 0x57);
     let often = pauses.roll(2) == 0;
@@ -732,53 +767,64 @@ async fn history(seed: u64) -> Outcome {
         let as_far = if often { from + 1 + pauses.roll(9) as u64 } else { until };
         stops.push(tail.lock().await.cut(from, as_far.min(until)));
     }
-    let twin = async |role, n: u64, patch| {
-        let drawn = if alike && role != "candidate" { 0xa1 } else { n };
-        let (addr, clock, shop) = Shop::open(seed ^ drawn, patch, None).await;
-        shops.lock().unwrap().insert(role, shop);
-        Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0).at_once(4).going_by(&shown)
-    };
-    let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, 0);
-    let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, 0).sparing(ask.spared());
     let window = tail.lock().await.window.clone();
-    let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
-    let (mut heard, mut slowly, mut early) = (false, false, Vec::new());
-    let (candidate, judged) = loop {
-        let mut candidate =
-            twin("candidate", 0xd4, patch).await.sharing(&late, if slowly { until } else { 0 }).expecting(&ask.accept);
-        for &stop in &stops {
-            tokio::try_join!(unpatched.catch_up(&tail, stop), candidate.catch_up(&tail, stop)).unwrap();
-        }
-        unpatched.teach(&mut candidate);
-        unpatched.know_itself().await;
-        let sways = unpatched.swayed();
-        let agreed = unpatched.control.ask_both(&up(), Some(&gate), &window, &sways).await.unwrap();
-        early.extend(
-            agreed.iter().map(|(no, c)| {
+    let (mut heard, mut slowly, mut early, mut seconds, mut moved) = (false, false, Vec::new(), Seconds::default(), 0);
+    let (unpatched, candidate, judged) = loop {
+        let (shown, held) = (Shown::from(0), Arc::new(seconds.held.clone()));
+        let twin = async |role, n: u64, patch| {
+            let drawn = if alike && role != "candidate" { 0xa1 } else { n };
+            let (addr, clock, shop) = Shop::open(seed ^ drawn, patch, None).await;
+            shops.lock().unwrap().insert(role, shop);
+            let twin = Twin::new(role, n.to_string(), String::new(), addr, clock.port(), 0);
+            twin.at_once(4).going_by(&shown).writing_at(&held)
+        };
+        let control = twin("control", 0xb2, Patch::Nothing).await.sharing(&late, 0);
+        let spared = twin("without", 0xc3, Patch::Nothing).await.sharing(&late, 0).sparing(ask.spared());
+        let mut unpatched = Unpatched::new(control, Some(spared), window.clone());
+        let (candidate, judged) = loop {
+            let mut candidate = twin("candidate", 0xd4, patch)
+                .await
+                .sharing(&late, if slowly { until } else { 0 })
+                .expecting(&ask.accept);
+            for &stop in &stops {
+                tokio::try_join!(unpatched.catch_up(&tail, stop), candidate.catch_up(&tail, stop)).unwrap();
+            }
+            unpatched.teach(&mut candidate);
+            unpatched.know_itself().await;
+            let sways = unpatched.swayed();
+            let agreed = unpatched.control.ask_both(&up(), Some(&gate), &window, &sways).await.unwrap();
+            early.extend(agreed.iter().map(|(no, c)| {
                 format!("{no} {:?} beside {:?}: {:?}", acts[*no as usize], crowd[*no as usize], c.diffs)
-            }),
-        );
-        unpatched.know(&ask, &mut candidate).await;
-        let doubt = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
-        if let Some(doubt) = &doubt {
-            let second = twin("second", 0xe5, Patch::Nothing).await;
-            let mut second = unpatched.listening(&ask, &candidate, doubt, second);
-            second.catch_up(&tail, doubt.until).await.unwrap();
-            unpatched.agree(&ask, &mut candidate, &doubt.told, &second.heard());
-            unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
-            heard = true;
+            }));
+            unpatched.know(&ask, &mut candidate).await;
+            let doubt = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
+            if let Some(doubt) = &doubt {
+                let second = twin("second", 0xe5, Patch::Nothing).await;
+                let mut second = unpatched.listening(&ask, &candidate, doubt, second);
+                second.catch_up(&tail, doubt.until).await.unwrap();
+                unpatched.agree(&ask, &mut candidate, &doubt.told, &second.heard());
+                unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
+                heard = true;
+            }
+            let judged = verdict(&ask, &unpatched, &candidate);
+            let known = doubt.is_some() && late.unpatched();
+            if slowly || judged.against.is_empty() || !known && hurried(&ask, &unpatched, &candidate).is_empty() {
+                break (candidate, judged);
+            }
+            slowly = true;
+        };
+        // A flow moves one of the writes that a second turned in, and does it all once more.
+        let odd = odd(&ask, &candidate).first().copied();
+        let turned = tail.lock().await.turned(0, odd.unwrap_or(0));
+        if odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
+            break (unpatched, candidate, judged);
         }
-        let judged = verdict(&ask, &unpatched, &candidate);
-        let known = doubt.is_some() && late.unpatched();
-        if slowly || judged.against.is_empty() || !known && hurried(&ask, &unpatched, &candidate).is_empty() {
-            break (candidate, judged);
-        }
-        slowly = true;
+        moved += 1;
     };
     let blamed: BTreeSet<u64> = judged.unexpected.keys().chain(&judged.shows).copied().collect();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let mut out = Outcome { patch, fine, heard, slowly, beside, wrong: Vec::new() };
+    let mut out = Outcome { patch, fine, heard, slowly, moved, beside, wrong: Vec::new() };
     if !early.is_empty() {
         out.wrong
             .push(format!("every visitor gave the shop its time, and the witness differed for a moment: {early:?}"));
@@ -845,18 +891,20 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
         })
     });
     let (mut kinds, mut wrong, mut heard) = (BTreeMap::<String, [usize; 2]>::new(), Vec::new(), [0; 2]);
-    let mut beside = [0; 3];
+    let (mut beside, mut moved) = ([0; 3], [0; 2]);
     for run in join_all(runs).await {
         let (seed, o) = run.unwrap();
         kinds.entry(format!("{:?}", o.patch)).or_default()[usize::from(o.fine)] += 1;
         heard[0] += usize::from(o.heard);
         heard[1] += usize::from(o.slowly);
+        moved[usize::from(o.fine)] += o.moved;
         beside.iter_mut().zip(o.beside).for_each(|(all, one)| *all += one);
         wrong.extend(o.wrong.iter().map(|w| format!("history {seed}, {:?}: {w}", o.patch)));
     }
     let took = began.elapsed().as_secs_f64();
     println!(
-        "{} histories in {took:.0} s, {heard:?} with a second witness and a second try, {beside:?} pages read beside a \
+        "{} histories in {took:.0} s, {heard:?} with a second witness and a second try, {moved:?} times once more in another \
+         second for bad patches and for good ones, {beside:?} pages read beside a \
          write, before it although they came later, and behind it although they came earlier; [refused, fine]: {kinds:?}",
         seeds.len()
     );

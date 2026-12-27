@@ -555,6 +555,15 @@ impl Tail {
         (no.max(self.first)..until.min(self.complete)).filter(open).collect()
     }
 
+    /// The writes from `no` up to and with `last` that a second turned in: when each came, and when it was answered.
+    pub fn turned(&self, no: u64, last: u64) -> Vec<(u64, f64, f64)> {
+        let turned = |no: u64| {
+            let e = self.entry(no).filter(|e| e.writes && e.fate == Fate::Answered && e.t1.floor() > e.t0.floor())?;
+            Some((no, e.t0, e.t1))
+        };
+        (no.max(self.first)..(last + 1).min(self.complete)).filter_map(turned).collect()
+    }
+
     /// What may be replayed next: the request numbered `no`, and when it only reads, the reads right after it as well,
     /// up to the next write and never into another second. The gate let such reads run side by side, so each of them
     /// saw the same data whatever their order, and one second of a held clock is right for all of them.
