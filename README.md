@@ -56,8 +56,8 @@ uchron: virtax starts the clock helper in shop, which answers nobody but this ga
 ```
 
 `watch` asks virtax to run it in the machine, with a key that it draws, and nobody who cannot say the key hears a word from
-it. virtax starts it again should it end, and nothing in the machine sees it, not even root. A twin is born with it and
-its key. For virtax sets the clock of a machine that carries on from a point to today, and the helper sets it back
+it. It does not stand among the machine's processes, and virtax starts it again should it end. (Somebody who is root in
+the machine can set its clock without any helper.) A twin is born with it and its key. For virtax sets the clock of a machine that carries on from a point to today, and the helper sets it back
 within 5 ms: so no job in a twin of last Tuesday ever finds that a week has gone by.
 
 Without that, or in an `efi` machine, which takes no guest services, put it in by hand:
