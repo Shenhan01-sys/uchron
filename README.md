@@ -297,7 +297,7 @@ that hold data yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)
 hour. Hours in which nobody came cost nothing.
 
 After a point the machine's memory is mapped anew as it is read, and copied as it is written to. In the store with its 300
-shoppers, pages took up to 4 seconds for some seconds after one. Most of that is there without uchron as well, and our
+shoppers, pages took up to 5 seconds for some seconds after one. Most of that is there without uchron as well, and our
 machines are three deep: one layer less, and touching a page of memory cost a sixth or less of the time.
 
 ## What it cannot do
