@@ -11,6 +11,7 @@ look around, fill a cart and pay, all at once.
                                       the same prices, set by one request somewhere behind that many others, and uchron is
                                       told no more than that things cost $1.00"""
 import json
+import os
 import re
 import sys
 import threading
@@ -306,7 +307,8 @@ def build():
         return
     parts = [LAB / "parts/opencart-4.1.0.4.zip", *[LAB / "machine" / n for n in ("store.conf", "price.php", "pictures.php", "catalogue.py", "store_dump.py")],
              *(LAB / "machine/pictures").iterdir()]
-    parent, ip = new_machine(parts, "store.sh", 80, cpus=8, memory="3G")
+    # A twin is as large as the store, and has to find room beside it.
+    parent, ip = new_machine(parts, "store.sh", 80, cpus=max(1, min(8, os.cpu_count() // 2)), memory="3G")
     ledger = Ledger()
     crowd((ip, 80), 12, 0.2, 0, ledger)
     time.sleep(60)
