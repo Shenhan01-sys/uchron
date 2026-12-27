@@ -91,12 +91,16 @@ type. For a machine of yours: [setup](docs/setup.md).
 
 ## What is new, and what is not
 
-**The idea is not.** Brown and Patterson [rewound, repaired and replayed](https://www.usenix.org/legacy/event/usenix03/tech/brown/brown_html/index.html)
-a mail server in 2003, and had to teach their tool what every mail command means. [Warp](https://people.csail.mit.edu/nickolai/papers/chandra-warp.pdf)
-patched a web application's past in 2011, and had to change PHP, the database and the browser for it. In this hackathon
-alone, [Rhod](https://github.com/Mahrez-cmd/rhod) names the request that broke a server, with a health check of yours, tries
-fixes on forks, and can save several machines in one moment; [MITOSIS](https://github.com/zalana28/mitosis) replays a history
-without its harmful request; and [Hotfix](https://github.com/Oluwatimothy/hotfix) patches running kernels, from now on.
+**The idea is not.** Brown and Patterson [rewound, repaired and
+replayed](https://www.usenix.org/legacy/event/usenix03/tech/brown/brown_html/index.html) a mail server in 2003, and had
+to teach their tool what every mail command means. [Warp](https://people.csail.mit.edu/nickolai/papers/chandra-warp.pdf)
+patched a web application's past in 2011, and had to change PHP, the database and the browser for it. Two more papers
+from the same lab, [Retroactive Auditing](https://apsys11.ucsd.edu/papers/apsys11-wang.pdf) in 2011 and
+[Poirot](https://pdos.csail.mit.edu/papers/poirot%3Aosdi12.pdf) in 2012, ran old requests with a patch and without it,
+to find out whether somebody had used its hole. In this hackathon alone, [Rhod](https://github.com/Mahrez-cmd/rhod)
+names the request that broke a server, with a health check of yours, tries fixes on forks, and can save several machines
+in one moment; [MITOSIS](https://github.com/zalana28/mitosis) replays a history without its harmful request; and
+[Hotfix](https://github.com/Oluwatimothy/hotfix) patches running kernels, from now on.
 
 **New, as far as we know:** a patch goes into the past of a server that nobody prepared for it, and what comes out takes the
 server's place while visitors keep coming. Nothing in the application is changed, and uchron has no code made for any one of
