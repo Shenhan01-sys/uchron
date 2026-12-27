@@ -66,7 +66,13 @@ working in it:
 - a receipt that the shop makes right before a second is over, and hands out right behind that: a patch that spoils only
   receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
-- the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
+- security updates held against the hours before: one that closes a hole nobody came through, the one Ubuntu pulled back, one
+  that works, and one with nobody to start the server again. `uchron audit` must blame nobody, name the one that breaks
+  pages, recommend the third, and have no verdict on the last. Then an intruder comes through the hole: now it must name
+  that one request, and its last line must put the update in;
+- what the shop lacks by its own package manager, and `uchron updates` must come to just that; with one letter changed on the
+  way from the archive, or with another archive written into the shop's sources, it must refuse;
+- a patch from a time instead of a point, on points nobody asked for, eighty of them in a row;
 - a shop with 1 GiB in memory that nobody ever took a point of, and then a point every two seconds: the first must be there
   before anybody comes in, one that takes long must give way, and none may get lost or be left over;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;

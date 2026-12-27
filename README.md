@@ -67,6 +67,10 @@ twin does as well is the application's way, and what only the patched one does i
   tells when the page was last clean. A twin then lives through the few requests after that, and another one without the
   suspect must never come to show it. In the store one request was found among 50,108 in 36 seconds, and no twin had to hear
   more than 768 of them again.
+- **[`uchron audit`](docs/audit.md) asks the security updates about the past.** It finds out which ones the machine lacks, puts
+  them into a twin of yesterday, and sends yesterday's requests again. In the morning you know whether they change any answer,
+  which one breaks a page, and whose request would have been told something else. That may have been a thief, or the only
+  one who uses that page: uchron cannot tell, and you can. The line that puts them in is at the end of the report.
 - **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** What it asks for is done on copies, never on the server
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and

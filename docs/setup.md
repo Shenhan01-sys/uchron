@@ -26,7 +26,7 @@ the machine can set its clock without any helper.) A twin is born with it and it
 clock of a new twin to today. The helper is woken by that and sets it back, before a job in a twin of last Tuesday can find
 that a week has gone by. Should one have seen it all the same and wait for today to come again, it is let out.
 
-Without that, or in an `efi` machine, which takes no guest services, put it in by hand:
+Without that, put it in by hand:
 
 ```console
 $ cargo build --release                                   # uchron and uchron-clock, in target/release

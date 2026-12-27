@@ -8,10 +8,14 @@
 - **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
   somebody else's server for part of its answers will answer differently there, and where a visitor asked for such a page
   since the point, uchron refuses to swap.
+- **Patch an `efi` machine.** Nothing of virtax's runs in one, so no command can be run in its twins: neither a patch nor
+  the clock helper gets in. It takes an `oci` machine, which is one made from an image.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
-- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
-  or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A
+  page nobody asked for since, broken by the patch or by the intruder, is not noticed. So read a patch before you put it
+  in, an agent's above all. That holds for the intruder's work too: a patch that says no and does it all the same goes
+  in when no answer shows that.
 - **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
