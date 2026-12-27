@@ -259,18 +259,18 @@ publish no way into the real store.) People go on buying. Then, while they do:
 - the right patch goes in from before the prices were changed. Afterwards every price is what it was, and every order that
   anybody was promised is there, once, with the things they bought, at the price it would have had.
 
-| Requests, and a second | Orders promised | Replayed into each twin | Taken for the patch, all in all | Visitors waited for the swap | Slowest answer of the day |
+| Requests, and a second | Orders promised | Replayed into each twin | Taken for the patch, all in all | Visitors waited for the swap | Slowest answer |
 |---|---|---|---|---|---|
 | 56,718, 116 | 51 | 44,156 | 4 min 18 s | 0.55 s | 3.0 s |
 | 77,422, 117 | 67 | 64,638 | 5 min 45 s | 0.44 s | 4.0 s |
 | 53,535, 115 | 55 | 40,746 | 3 min 55 s | 0.37 s | 2.8 s |
 
-These are three such days in a row, on 27 December, in a machine of [boxd](https://boxd.sh)'s with 16 processors. Of 173
-orders none was lost and none doubled, and no request failed. Going back to a backup from the same moment would have lost
-40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. On the second day the
-witness told other prices than the store on nine pages: it had put a list away for the next visitor a moment earlier. Asked
-again, the two agreed, and nobody had to wait for that. Several such days had failed before, and what each failure taught
-is in the commits.
+These are three runs in a row, of 8 to 11 minutes each, all on 27 December, in a machine of [boxd](https://boxd.sh)'s with
+16 processors. Of 173 orders none was lost and none doubled, and no request failed. Going back to a backup from the same
+moment would have lost 40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. In
+the second run the witness told other prices than the store on nine pages: it had put a list away for the next visitor a
+moment earlier. Asked again, the two agreed, and nobody had to wait for that. Several such runs had failed before, and
+what each failure taught is in the commits.
 
 What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
 the history that goes on nobody ever changed it. The journal knows who they are.
