@@ -20,9 +20,24 @@ fail() {
   exit 1
 }
 
-# Every process that runs a file which is not there any more: its number, its name, its service, and the file.
+# What a process is to the kernel: its parent, or the terminal it belongs to, 0 for none.
+parent() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $2 }'; }
+terminal() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $5 }'; }
+
+# The shells that wait for this script to end. They began before the update and end with it, so they run nothing old for long.
+waiting=" $$ "
+p=$PPID
+while [ "${p:-0}" -gt 1 ]; do
+  case $(cat "/proc/$p/comm" 2>/dev/null) in
+    sh | dash | bash | env | timeout | sudo) waiting="$waiting$p " p=$(parent "$p") ;;
+    *) break ;;
+  esac
+done
+
+# Every process that runs a file which is not there any more: its number, its name, its service, its terminal, and the file.
 old() {
   for p in /proc/[0-9]*; do
+    case $waiting in *" ${p#/proc/} "*) continue ;; esac
     file=$(readlink "$p/exe" 2>/dev/null) || continue # the kernel's own, or gone by now
     case $file in
       *' (deleted)') ;;
@@ -30,15 +45,16 @@ old() {
     esac
     [ -n "$file" ] || continue
     unit=$(sed -n 's/.*\/\([^/]*\.service\)$/\1/p' "$p/cgroup" 2>/dev/null | head -n 1)
-    echo "${p#/proc/} $(tr ' ' _ <"$p/comm" 2>/dev/null) ${unit:--} ${file%% *}"
+    echo "${p#/proc/} $(tr ' ' _ <"$p/comm" 2>/dev/null) ${unit:--} $(terminal "${p#/proc/}") ${file%% *}"
   done
 }
 
 # Who is better left alone, and named in the end: the first process, the bus the services meet on, uchron's own clock, and
-# whoever is logged in. Of sshd only the service itself is started again, which no session notices.
+# whoever is logged in, with the shell that waits for them to type. Of sshd only the service itself is started again, which
+# no session notices.
 others() {
-  awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|su|sudo|uchron-clock)$/ \
-    && !($2 ~ /^sshd/ && $3 !~ /^sshd?\.service$/)'
+  awk '$1 != 1 && $2 !~ /^(systemd|systemd-logind|\(sd-pam\)|dbus-daemon|dbus-broker|dbus-broker-lau|agetty|login|su|sudo|screen|tmux.*|uchron-clock)$/ \
+    && !($2 ~ /^(sh|dash|bash|zsh|fish)$/ && $4 > 0) && !($2 ~ /^sshd/ && $3 !~ /^sshd?\.service$/)'
 }
 names() { awk '{ print $2 }' | sort -u | tr '\n' ' '; }
 
