@@ -21,6 +21,7 @@ $ python3 lab/round.py broken # nginx 7.16, which Ubuntu pulled back: uchron mus
 $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in, and undo must swap back
 $ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
 $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, one that breaks pages, and the right one
+$ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
 $ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed, twice: the journal must survive
@@ -50,6 +51,7 @@ $ lab/fetch.sh store                                # OpenCart 4.1.0.4
 $ POOL_SIZE=40GiB lab/install-virtax.sh
 $ python3 lab/store.py build                        # with MariaDB and a catalogue of 1,200 things
 $ python3 lab/store.py rush 1                       # somebody sets 300 prices to 1.00, and people go on buying
+$ python3 lab/store.py blame 1                      # why do things cost 1.00? One request did it, behind 50,000 others
 $ python3 lab/store.py load 300 40                  # what the store gets through, straight and through the gate
 ```
 

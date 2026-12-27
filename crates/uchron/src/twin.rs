@@ -137,7 +137,7 @@ fn page(req: &Request) -> Option<String> {
 }
 
 /// Whether an answer is a page, or data, and no part of how pages look.
-fn tells_things(res: &Response) -> bool {
+pub fn tells_things(res: &Response) -> bool {
     let kind = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"));
     let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).to_ascii_lowercase()).unwrap_or_default();
     let looks = ["image/", "font/", "video/", "audio/", "text/css", "javascript", "octet-stream"];
@@ -605,7 +605,7 @@ fn gives_as_cookie(res: &Response, code: &[u8]) -> bool {
 }
 
 /// Whose request it is, as far as the request tells: the same cookie and credentials mean the same visitor.
-fn visitor(req: &Request) -> Vec<&[u8]> {
+pub fn visitor(req: &Request) -> Vec<&[u8]> {
     let named = |k: &str| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization");
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
 }
@@ -734,6 +734,22 @@ impl Twin {
     pub fn passing_on(mut self, anyway: bool) -> Self {
         self.passes_on = Some(anyway);
         self
+    }
+
+    /// The same from now on, whatever becomes of the writes: nobody will ever visit this one.
+    pub fn pass_on_from_here(&mut self) {
+        self.passes_on = Some(true);
+    }
+
+    /// What it tells somebody who asks at the time of a request. When it is given time, it has as much of it to finish
+    /// its work as the original had before that.
+    pub async fn tells(&mut self, question: &Request, at: &Record, in_time: bool) -> io::Result<Response> {
+        if let Some((mine, theirs)) = self.wrote.filter(|_| in_time) {
+            let gap = Duration::try_from_secs_f64(at.t0 - theirs).unwrap_or_default();
+            tokio::time::sleep(gap.min(DEEP_BREATH).saturating_sub(mine.elapsed())).await;
+        }
+        self.set_clock(held(at)).await?;
+        Ok(self.send(question).await)
     }
 
     pub fn leaving_out(mut self, writes: &Arc<BTreeSet<u64>>) -> Self {

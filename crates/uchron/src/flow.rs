@@ -5,6 +5,7 @@
 //! does not, the replay itself cannot be trusted, and uchron refuses to swap whatever the candidate says. When the
 //! operator tells which requests were the attack, a third twin lives through the history in which they never came.
 
+mod blame;
 #[cfg(test)]
 mod chance;
 mod doubts;
@@ -12,6 +13,7 @@ mod exam;
 #[cfg(test)]
 mod review;
 
+pub use blame::{BlameAsk, Page, Sign};
 pub use exam::Exam;
 
 use crate::{
@@ -67,7 +69,7 @@ const SHY: u32 = 5;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What the twins of an exam can be.
-const ROLES: [&str; 5] = ["control", "without", "workbench", "candidate", "second"];
+const ROLES: [&str; 6] = ["control", "without", "workbench", "candidate", "second", "search"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
@@ -444,8 +446,11 @@ impl Birth {
             .at_once(self.at_once)
             .reading(self.largest)
             .leaving_out(&self.left_out)
-            .not_counting(&self.units)
-            .going_by(&self.shown);
+            .not_counting(&self.units);
+        if role == "search" {
+            return twin.sharing(&self.late, self.in_step); // it is alone, and nobody shows it anything
+        }
+        let twin = twin.going_by(&self.shown);
         match role {
             // One that shall answer as early as the patched one did is given no more time than that had at first.
             "second" => twin,

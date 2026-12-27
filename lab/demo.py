@@ -66,11 +66,16 @@ def story(agent, pace, stay):
         scanner.start()
         time.sleep(12)
         typed(f"uchron points {SHOP}")
+        owner = Visitor(6, ("127.0.0.1", PORT), ledger, leave)
+        owner.log_in(), owner.board(1)
         struck = time.time()
         say("Somebody without a login finds the scanner's page, and leaves a note on everybody's board, for an AI agent to read:")
         print(f"  {NOTE}\n  (the shop said {strike(NOTE)})")
         time.sleep(8)
-        say("Which requests used that page? The scanner sends its key. One of them did not.")
+        owner.board(1)
+        say("The owner sees that on the board. Which request put it there? Uchron is told no more than the text.")
+        found, _ = typed(f"uchron blame {SHOP} --shows '{NOTE.split(':')[0]}'")
+        say("Who else uses that page? The scanner, and it sends its key. One request did not.")
         typed(f"uchron requests {SHOP} --only path:{HOLE}")
         attack = next(no for no, q in journal()[0].items() if q["u"] == HOLE and not any(k == "X-Key" for k, _ in q["h"]))
         say("An agent writes the patch. It never gets near the shop: it writes, and uchron tries what it wrote on forks\n"
@@ -100,7 +105,7 @@ def story(agent, pace, stay):
         if stay:
             say(f"The shop is at http://127.0.0.1:{PORT} (person0, lab-only). Try `{UCHRON} undo {SHOP}`. Enter closes it.")
             input()
-        return code == 0 and (back, honest) == (403, 200) and board != NOTE and whole(kept) and not ledger.failed
+        return code == 0 and f"--attack {attack} " in found and (back, honest) == (403, 200) and board != NOTE and whole(kept) and not ledger.failed
     finally:
         close_gate(gate)
         clear()

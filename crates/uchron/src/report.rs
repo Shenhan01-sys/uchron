@@ -294,6 +294,41 @@ pub fn requests(r: &Value) -> String {
     out.join("\n")
 }
 
+/// Which requests made a page what it is, as somebody reads it.
+pub fn blamed(r: &Value) -> String {
+    let word = |v: &Value| v.as_str().unwrap_or("?").to_string();
+    let when = |v: &Value| format!("request {}, at {}", v["no"], shown(v["at"].as_f64().unwrap_or(0.0)));
+    let since = match r["clean"].is_null() {
+        true => ", the first answer for it that is known".to_string(),
+        false => format!(". In {} not yet", when(&r["clean"])),
+    };
+    let page = short(&word(&r["page"]), WIDE);
+    let mut out = vec![format!("GET {page} {} in {}{since}.", word(&r["sign"]), when(&r["seen"])), String::new()];
+    let all = r["blamed"].as_array().cloned().unwrap_or_default();
+    out.extend(all.iter().map(|b| {
+        let (at, target) = (shown(b["at"].as_f64().unwrap_or(0.0)), short(&word(&b["target"]), WIDE));
+        format!("{:>8}  {at}  {}  {} {target}", b["no"], b["status"], word(&b["method"]))
+    }));
+    let (who, them) = match all.len() {
+        1 => ("This request did it", "it"),
+        _ => ("Each of these did it by itself", "them"),
+    };
+    let rest = match r["more"] == true {
+        true => format!("and there may be more, for a twin that got everything but {them} shows the same"),
+        false => format!("and a twin that got everything but {them} never came to that"),
+    };
+    let of = count(r["suspects"].as_u64().unwrap_or(0), "request");
+    out.extend([String::new(), format!("{who}, of {of} that may write, {rest}.")]);
+    if r["alone"] == true {
+        out.push("Nobody saw that page both with and without it, so it may be so for this one visitor alone.".into());
+    }
+    for left in r["left_behind"].as_array().into_iter().flatten() {
+        out.push(format!("Still there: {}", word(left)));
+    }
+    out.push(format!("If it was a break-in, a patch goes in from before it with:\n\n  {}", word(&r["patch"])));
+    out.join("\n")
+}
+
 /// A report as somebody reads it.
 pub fn text(r: &Value) -> String {
     let word = |v: &Value| v.as_str().unwrap_or("?").to_string();

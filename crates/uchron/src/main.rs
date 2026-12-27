@@ -47,6 +47,7 @@ usage:
   uchron points <machine> [--json]
   uchron point <machine>
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
+  uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
                          [--with FILE]... [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
@@ -72,6 +73,13 @@ server. With SQLite, a reader can make a writer fail.
 
 --from takes a time as GNU date does, such as 'yesterday 14:00' or 'last tuesday', and starts from the newest point
 from before it. uchron points shows them all.
+
+blame finds the request that made a page show a text that should not be there, or lack one that should. It reads in the
+journal when an answer had that first. Then a twin lives through the requests before that one after the other, and is
+asked for the page after each that may write; and another one, which is spared the request that did it, has to come
+through without. When several did it, each by itself, all of them are found, up to five. --page says which page it is
+about, by its target or by the number of a request that was shown it: without it, any page counts. What nobody was ever
+shown cannot be found, and what did not come through the gate has no number.
 
 patch runs COMMAND inside a twin born from the point, then replays every request since the point into it and
 into a twin left as it was. A twin has no way out, so what COMMAND needs is given with --with, and COMMAND
@@ -243,6 +251,7 @@ async fn main() {
         Some("report") => report(rest),
         Some("points") => list(rest).await,
         Some("requests") => requests(rest).await,
+        Some("blame") => blame(rest).await,
         Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
         Some("version" | "--version") => {
             println!("uchron {}", env!("CARGO_PKG_VERSION"));
@@ -463,6 +472,38 @@ async fn requests(raw: &[String]) -> Res<()> {
         return Err(e.into());
     }
     println!("{}", if a.flag("json").is_some() { r.to_string() } else { report::requests(&r) });
+    Ok(())
+}
+
+/// Which requests made a page show something, or lack it.
+async fn blame(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &["shows", "lacks", "page", "since", "at-once", "json"], 1, false)?;
+    let machine = a.word(0, "machine")?;
+    let text = |flag: &str| a.flag(flag).filter(|text| !text.is_empty());
+    let (shows, lacks) = (text("shows"), text("lacks"));
+    if shows.is_some() == lacks.is_some() {
+        return Err("blame needs a text that a page --shows and should not, or one that it --lacks".into());
+    }
+    let page = a.flag("page").map(|page| page.parse::<u64>().map_or(json!(page), |no| json!(no)));
+    let since = a.flag("since").map(|at| points::moment(at, gate::now())).transpose()?;
+    let at_once = a.flag("at-once").map(str::parse::<u64>).transpose()?;
+    let ask = json!({"shows": shows, "lacks": lacks, "page": page, "since": since, "at_once": at_once});
+    let mut r = asked(&a.data(machine), &format!("blame {ask}")).await?;
+    let numbers: Vec<String> = r["blamed"].as_array().into_iter().flatten().map(|b| b["no"].to_string()).collect();
+    let data = a.flag("data").map(|data| format!(" --data {}", quoted(data))).unwrap_or_default();
+    if !numbers.is_empty() {
+        let (from, attack) = (r["point"].as_str().unwrap_or("?"), numbers.join(","));
+        r["patch"] = json!(format!("uchron patch {machine}{data} --from {from} --attack {attack} -- COMMAND"));
+    }
+    if a.flag("json").is_some() {
+        println!("{r}");
+    }
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        return Err(e.into());
+    }
+    if a.flag("json").is_none() {
+        println!("\n{}", report::blamed(&r));
+    }
     Ok(())
 }
 

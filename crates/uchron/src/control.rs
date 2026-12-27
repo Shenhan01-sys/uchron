@@ -4,7 +4,7 @@
 
 use crate::{
     Res,
-    flow::{AT_ONCE, Exam, Flow, PatchAsk, Say, Start},
+    flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Start},
     gate::Gate,
     rules::Rule,
 };
@@ -66,7 +66,7 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "exam" | "undo" | "keep", None) => json!({"error":
+            ("point" | "points" | "requests" | "patch" | "blame" | "exam" | "undo" | "keep", None) => json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"}),
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
@@ -74,7 +74,9 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },
-            ("point" | "patch" | "undo" | "keep", Some(flow)) => long(flow.clone(), word, rest, &mut wr).await,
+            ("point" | "patch" | "blame" | "undo" | "keep", Some(flow)) => {
+                long(flow.clone(), word, rest, &mut wr).await
+            }
             _ => json!({"error": format!("unknown command {line:?}")}),
         };
         send(&mut wr, &reply).await?;
@@ -114,9 +116,32 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         with: v["with"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into).collect(),
         accepting,
         anew: v["anew"] == true,
-        at_once: v["at_once"].as_u64().map_or(AT_ONCE, |n| n.clamp(1, 64) as usize),
+        at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })
+}
+
+fn blame_ask(text: &str) -> Res<BlameAsk> {
+    let v: Value = serde_json::from_str(text)?;
+    let sign = match (v["shows"].as_str(), v["lacks"].as_str()) {
+        (Some(text), None) => Sign::new(true, text),
+        (None, Some(text)) => Sign::new(false, text),
+        _ => return Err("blame takes a text that a page --shows, or one that it --lacks".into()),
+    };
+    Ok(BlameAsk {
+        sign,
+        page: match (v["page"].as_u64(), v["page"].as_str()) {
+            (Some(no), _) => Page::Of(no),
+            (None, Some(target)) => Page::Target(target.to_string()),
+            _ => Page::Any,
+        },
+        since: v["since"].as_f64().unwrap_or(0.0),
+        at_once: at_once(&v),
+    })
+}
+
+fn at_once(v: &Value) -> usize {
+    v["at_once"].as_u64().map_or(AT_ONCE, |n| n.clamp(1, 64) as usize)
 }
 
 type Lines = tokio::io::Lines<BufReader<OwnedReadHalf>>;
@@ -186,22 +211,32 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
     Ok(())
 }
 
+/// What a command that takes a while is asked for, when that is more than a word.
+enum Ask {
+    Patch(PatchAsk),
+    Blame(BlameAsk),
+    Nothing,
+}
+
 /// A command that takes a while. It runs on its own, so a client that goes away does not stop it halfway, and what it
 /// says on the way is passed on as it comes.
 async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) -> Value {
     let ask = match word {
-        "patch" => match patch_ask(rest) {
-            Ok(ask) => Some(ask),
-            Err(e) => return json!({"error": e.to_string()}),
-        },
-        _ => None,
+        "patch" => patch_ask(rest).map(Ask::Patch),
+        "blame" => blame_ask(rest).map(Ask::Blame),
+        _ => Ok(Ask::Nothing),
+    };
+    let ask = match ask {
+        Ok(ask) => ask,
+        Err(e) => return json!({"error": e.to_string()}),
     };
     let (word, anyway) = (word.to_string(), rest.trim() == "anyway");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let job = aside(async move {
         let to = Say::new(tx);
         match (word.as_str(), ask) {
-            ("patch", Some(ask)) => flow.patch(ask, &to).await,
+            (_, Ask::Patch(ask)) => flow.patch(ask, &to).await,
+            (_, Ask::Blame(ask)) => flow.blame(ask, &to).await,
             ("point", _) => flow.point(false, &to).await,
             ("undo", _) => flow.undo(anyway, &to).await,
             _ => flow.keep(&to).await,

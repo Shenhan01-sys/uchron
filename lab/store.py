@@ -6,7 +6,10 @@ look around, fill a cart and pay, all at once.
     store.py load SHOPPERS SECONDS    how much of that the store takes, straight and through the gate
     store.py rush SEED [SHOPPERS [PAUSE [WARM]]]
                                       somebody sets the prices of the best things to 1.00 in the middle of the rush, people go
-                                      on buying, and then the patch goes in from before that, while they still do"""
+                                      on buying, and then the patch goes in from before that, while they still do
+    store.py blame SEED [SHOPPERS [REQUESTS]]
+                                      the same prices, set by one request somewhere behind that many others, and uchron is
+                                      told no more than that things cost $1.00"""
 import json
 import re
 import sys
@@ -248,6 +251,53 @@ def rush(seed, shoppers=300, pause=20, warm=0):
                                 | {"control": r.get("control"), "groups": ((r.get("candidate") or {}).get("groups") or [])[:6]} for name, r in reports.items()}}
 
 
+def blame(seed, shoppers=300, enough=50_000, pause=20):
+    """Somebody sees a price of $1.00 in the shop, and has no idea since when, or whose doing it is."""
+    shop, _ = begin(lambda: open_shop(STORE))
+    ledger, gun_ledger = Ledger(), Ledger()
+    gate = open_gate("--every", "never", "--writes", WRITES, "--beside")
+    twins = lambda: [m["name"] for m in machines() if m["name"].startswith(f"{SHOP}-")]
+    try:
+        go_home = crowd(("127.0.0.1", PORT), shoppers, pause, seed, ledger)
+        leave = threading.Event()
+        gun, intruder = (PriceGun(n, ("127.0.0.1", PORT), book, leave, 4.0, seed) for n, book in ((900, gun_ledger), (901, Ledger())))
+        gun.start()
+        time.sleep(20)
+        uchron("point")
+        first = uchron("status")["requests"]
+        while uchron("status")["requests"] < first + enough:
+            time.sleep(2)
+        intruder.set_price("LAB-0%", 1)
+        time.sleep(10)
+        asked = lambda rules: {q["no"] for q in uchron("requests", "--json", "--only", rules).get("requests", [])}
+        did = sorted(asked(f"path:{HOLE}") - asked("header:x-key"))
+        before, n, began = uchron("status"), len(ledger.took), time.time()
+        told = uchron("blame", "--json", "--shows", "$1.00")
+        after, ended = uchron("status"), time.time()
+        busy = [t for t in ledger.took[n:] if t[1] < ended]
+        left = twins()
+        go_home(), leave.set(), gun.join(30)
+        orders = kept(ledger.promised, shop)
+    finally:
+        close_gate(gate)
+        clear()
+    seconds = ended - began
+    per_second, slowest = round(len(busy) / seconds, 1), max(t[0] for t in busy)
+    log(f"request {told.get('blamed')} by {told.get('twins')} twins in {seconds:.1f} s, {per_second} requests a second meanwhile")
+    checks = {
+        "C9 three hundred shoppers, and so many requests behind the point": shoppers >= 300 and before["requests"] - first >= enough,
+        "C9 the one request is found": len(did) == 1 and [b["no"] for b in told.get("blamed") or []] == did,
+        "C9 in three minutes": seconds <= 180,
+        "C9 no request failed, and none waited longer than four seconds": not ledger.failed and not gun_ledger.failed and slowest <= 4,
+        "C6 the gate stayed open, and nothing was swapped": all(before[k] == after[k] for k in ("holds", "machine")),
+        "C6 no twin is left": left == [],
+        "every order is there, once": orders["promised"] > 0 and orders["missing"] == orders["doubled"] == orders["other"] == 0,
+    }
+    return checks, {"kind": "store-blame", "seed": seed, "shoppers": shoppers, "requests": len(ledger.took), "behind_the_point": before["requests"] - first,
+                    "seconds": round(seconds, 1), "per_second": per_second, "slowest": round(slowest, 2), "orders": orders, "did": did, "failed": ledger.failed[:5],
+                    "told": told}
+
+
 def build():
     if there(STORE):
         return
@@ -292,4 +342,4 @@ def load(shoppers, seconds, pause=3.0):
 
 if __name__ == "__main__":
     {"build": build, "load": lambda: load(int(sys.argv[2]), int(sys.argv[3]), *map(float, sys.argv[4:])),
-     "rush": lambda: finish(*rush(*map(int, sys.argv[2:])))}[sys.argv[1]]()
+     "rush": lambda: finish(*rush(*map(int, sys.argv[2:]))), "blame": lambda: finish(*blame(*map(int, sys.argv[2:])))}[sys.argv[1]]()

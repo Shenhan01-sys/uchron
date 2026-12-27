@@ -32,6 +32,7 @@ struct Shop {
     cancelled: String,
     /// The page as somebody read it, put away for the next one.
     kept: Option<String>,
+    kept_at: i64,
     /// Whether it takes requests and answers none.
     hangs: bool,
     /// How long it takes for an answer, in milliseconds, and how many more it does the work for and then gives none.
@@ -707,6 +708,7 @@ async fn an_undo_that_goes_on_after_a_lost_answer_does_nothing_twice() {
     assert_eq!(old.shop.lock().unwrap().changes, 1, "the visitor wrote one note");
 }
 
+mod blame;
 mod held;
 mod last;
 mod numbers;

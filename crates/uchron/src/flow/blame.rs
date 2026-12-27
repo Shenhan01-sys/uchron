@@ -1,0 +1,531 @@
+//! Which request is to blame for what a page shows. The journal holds every answer that anybody was given, so when the
+//! page told it first, and when it did not yet, is read there, and no twin is needed for that. A twin then lives through
+//! the few writes in between, and is asked for the page after each of them. What it finds is believed only when another
+//! twin, which is spared that request, does not come to show it.
+//!
+//! The gate stays open all the while, one twin lives at a time, and nothing here can swap.
+
+use super::{Birth, Flow, PatchAsk, Say, Start, say};
+use crate::{
+    Res,
+    http1::{Request, Response},
+    record::{Point, Record, Tail},
+    rules::Rule,
+    twin::{self, Twin},
+};
+use memchr::memmem::Finder;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+/// How many requests that each do it by themselves are looked for.
+const MANY: usize = 5;
+/// How long a twin that does not have the sign in the end is given before it is asked once more.
+const AGAIN: Duration = Duration::from_millis(100);
+
+/// What somebody sees that should not be there, or misses.
+pub struct Sign {
+    shows: bool,
+    text: String,
+    spelt: Vec<Finder<'static>>,
+}
+
+impl Sign {
+    pub fn new(shows: bool, text: &str) -> Self {
+        let spelt = spellings(text).iter().map(|s| Finder::new(s).into_owned()).collect();
+        Sign { shows, text: text.to_string(), spelt }
+    }
+
+    /// Whether an answer has it. Of one that is no page and does not have the text, nobody can say.
+    pub(super) fn on(&self, res: &Response) -> Option<bool> {
+        if !twin::tells_things(res) {
+            return None;
+        }
+        let page = res.plain();
+        let there = self.spelt.iter().any(|text| text.find(&page).is_some());
+        (there || res.status == 200).then_some(there == self.shows)
+    }
+}
+
+impl std::fmt::Display for Sign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {:?}", if self.shows { "shows" } else { "lacks" }, self.text)
+    }
+}
+
+/// A text as it is, and as pages write it: every program spells the quotes in its own way.
+fn spellings(text: &str) -> BTreeSet<Vec<u8>> {
+    let html = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut all = BTreeSet::from([text.as_bytes().to_vec(), html.as_bytes().to_vec()]);
+    for (double, single) in [("&quot;", "&#039;"), ("&quot;", "&#39;"), ("&quot;", "&apos;"), ("&#34;", "&#39;")] {
+        all.insert(html.replace('"', double).replace('\'', single).into_bytes());
+    }
+    let quoted = Value::from(text).to_string();
+    all.insert(quoted.as_bytes()[1..quoted.len() - 1].to_vec());
+    all.insert(quoted[1..quoted.len() - 1].replace('/', "\\/").into_bytes());
+    all
+}
+
+/// Which page it is about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Page {
+    /// Whichever came to have the sign first.
+    Any,
+    Target(String),
+    /// What this request was answered, and nobody else.
+    Of(u64),
+}
+
+pub struct BlameAsk {
+    pub sign: Sign,
+    pub page: Page,
+    /// Only answers given since then count.
+    pub since: f64,
+    pub at_once: usize,
+}
+
+/// A read that somebody was answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Look {
+    pub(super) no: u64,
+    /// The first write it may not have seen, and the first that it has not.
+    pub(super) from: u64,
+    pub(super) to: u64,
+}
+
+impl Look {
+    fn of(r: &Record) -> Self {
+        let (from, to) = r.beside.unwrap_or((r.no, r.no));
+        Look { no: r.no, from: from.min(r.no), to: to.max(r.no) }
+    }
+}
+
+/// An answer that has the sign, and what is known from before it.
+#[derive(Debug, PartialEq)]
+pub(super) struct Gap {
+    pub(super) seen: Look,
+    /// The last answer to anybody that did not have it yet, and the last one to the same visitor.
+    pub(super) clean: Option<Look>,
+    pub(super) own: Option<Look>,
+}
+
+/// One way to look for it: whose question is asked, and from which write on.
+struct Way {
+    question: u64,
+    from: Option<u64>,
+    /// Whether nobody saw the page without the sign and with it, so that it may be on this visitor's page alone.
+    alone: bool,
+}
+
+impl Gap {
+    /// Whoever saw both is asked for. When nobody did, the one who saw it last without: of somebody who came later, the
+    /// login would seem to have done it.
+    fn ways(&self) -> Vec<Way> {
+        let seen = |from, alone| Way { question: self.seen.no, from, alone };
+        match (&self.own, &self.clean) {
+            (Some(_), Some(last)) => vec![seen(Some(last.from), false)],
+            (None, Some(last)) => {
+                vec![Way { question: last.no, from: Some(last.from), alone: false }, seen(Some(last.from), true)]
+            }
+            _ => vec![seen(None, true)],
+        }
+    }
+}
+
+/// Reads in the journal where a page came to have the sign: the first time, or the last. A page that had it from the
+/// first answer on counts only when there is no other.
+pub(super) fn gap(
+    reads: impl Iterator<Item = io::Result<Record>>,
+    sign: &Sign,
+    last: bool,
+    counts: impl Fn(&Record) -> bool,
+) -> io::Result<Option<Gap>> {
+    let mut clean: HashMap<String, Look> = HashMap::new();
+    let mut own: HashMap<(String, Vec<Vec<u8>>), Look> = HashMap::new();
+    let (mut came, mut always) = (None, None);
+    for r in reads {
+        let r = r?;
+        if r.request.method != "GET" || !counts(&r) {
+            continue;
+        }
+        let Some(has) = sign.on(&r.response) else { continue };
+        let (page, look) = (r.request.target.clone(), Look::of(&r));
+        let who = (page.clone(), twin::visitor(&r.request).into_iter().map(<[u8]>::to_vec).collect());
+        if !has {
+            clean.insert(page, look);
+            own.insert(who, look);
+            continue;
+        }
+        let found = Gap { seen: look, own: own.remove(&who), clean: clean.remove(&page) };
+        if found.clean.is_none() {
+            always.get_or_insert(found);
+            continue;
+        }
+        came = Some(found);
+        if !last {
+            break;
+        }
+    }
+    Ok(came.or(always))
+}
+
+/// What became of a twin that was asked for the page.
+#[derive(Debug, PartialEq)]
+pub(super) enum Walked {
+    /// It had the sign before the first of the writes.
+    There,
+    /// It has it since this write.
+    Since(u64),
+    /// It had it in the end, and was not asked before that or did not have it then.
+    End,
+    Never,
+    /// It gave no page in the end, but this status.
+    Silent(u16),
+}
+
+/// Where twins come from, and go to.
+pub(super) trait Cradle {
+    async fn twin(&mut self, point: &Point) -> Res<Twin>;
+    async fn clear(&mut self, twin: &Twin);
+}
+
+struct Twins<'a> {
+    flow: &'a Flow,
+    to: &'a Say,
+    at_once: usize,
+    birth: Option<Birth>,
+    left_behind: Vec<String>,
+}
+
+impl Cradle for Twins<'_> {
+    async fn twin(&mut self, point: &Point) -> Res<Twin> {
+        if self.birth.as_ref().is_none_or(|b| b.point != point.id) {
+            let ask = looking(point.id.clone(), self.at_once);
+            self.birth = Some(self.flow.prepare(&ask, 0, &self.flow.doubts(), self.to).await?);
+        }
+        let birth = self.birth.as_ref().ok_or("no twin can be born")?;
+        Ok(self.flow.bear(birth, self.flow.next_run(), &["search"]).await?.pop().ok_or("a twin was not born")?)
+    }
+
+    async fn clear(&mut self, twin: &Twin) {
+        self.left_behind.extend(self.flow.remove(&twin.id).await);
+    }
+}
+
+/// What a twin is born with that only looks.
+fn looking(point: String, at_once: usize) -> PatchAsk {
+    let none = || "none".to_string();
+    PatchAsk {
+        from: Start::Id(point),
+        swap: false,
+        accept: Vec::new(),
+        attack: Vec::new(),
+        accepting: none(),
+        attacking: none(),
+        command: String::new(),
+        with: Vec::new(),
+        at_once,
+        anew: false,
+    }
+}
+
+pub(super) struct Found {
+    pub(super) blamed: BTreeSet<u64>,
+    /// Whether there may be still others.
+    pub(super) more: bool,
+    pub(super) point: Point,
+    pub(super) from: u64,
+    pub(super) question: Request,
+    pub(super) alone: bool,
+}
+
+pub(super) struct Search<'a, C> {
+    pub(super) tail: &'a Mutex<Tail>,
+    pub(super) sign: &'a Sign,
+    pub(super) seen: Look,
+    pub(super) to: &'a Say,
+    pub(super) cradle: C,
+    pub(super) twins: usize,
+}
+
+/// A history to live through again and again: from this point, with this question asked from this write on.
+struct Path {
+    point: Point,
+    question: Request,
+    from: u64,
+}
+
+impl<C: Cradle> Search<'_, C> {
+    async fn record(&self, no: u64) -> Res<Record> {
+        Ok(self.tail.lock().await.record(no)?.ok_or_else(|| format!("request {no} is not in the journal"))?)
+    }
+
+    /// The writes that may have done it.
+    async fn suspects(&self, from: u64) -> Vec<u64> {
+        self.tail.lock().await.writes(from, self.seen.to)
+    }
+
+    pub(super) async fn search(&mut self, gap: &Gap, points: &[Point]) -> Res<Found> {
+        let mut last = None;
+        for way in gap.ways() {
+            let question = plainly(self.record(way.question).await?.request);
+            let Some((path, walked)) = self.begin(&way, question, points).await? else {
+                return Err(self.older(points).into());
+            };
+            if let Walked::Since(_) | Walked::End = walked {
+                let (blamed, more) = self.prove(&path, walked).await?;
+                let Path { point, question, from } = path;
+                return Ok(Found { blamed, more, point, from, question, alone: way.alone });
+            }
+            last = Some(walked);
+        }
+        let (sign, seen) = (self.sign, self.seen.no);
+        Err(match last {
+            Some(Walked::Silent(status)) => {
+                format!("a twin that got the same requests gave no page to look at, but a {status}: nobody is blamed")
+            }
+            _ => format!(
+                "a twin that got every request up to {seen} never {sign}. So it did not come through the gate: look for a \
+                 job that runs in the machine, or for somebody who has a shell there"
+            ),
+        }
+        .into())
+    }
+
+    fn older(&self, points: &[Point]) -> String {
+        match points.iter().filter(|p| p.next <= self.seen.to).min_by_key(|p| p.next) {
+            Some(p) => format!(
+                "the page already {} at {}, the oldest point that there is, from {}. Whatever did it came before that",
+                self.sign,
+                p.id,
+                crate::points::shown(p.at)
+            ),
+            None => format!("no point is as old as request {}, so no twin can live through it", self.seen.no),
+        }
+    }
+
+    /// The first twin, from the newest point that is old enough. Where the page has the sign from the start, a longer
+    /// stretch is gone through, and then an older point. Nothing when there is none.
+    async fn begin(&mut self, way: &Way, question: Request, points: &[Point]) -> Res<Option<(Path, Walked)>> {
+        let mut points: Vec<&Point> = points.iter().filter(|p| p.next <= way.from.unwrap_or(self.seen.to)).collect();
+        points.sort_by_key(|p| p.next);
+        let (mut path, mut from) = (None, way.from);
+        while let Some(point) = points.last() {
+            let first = from.take().unwrap_or(point.next);
+            let look = path.insert(Path { point: Point::clone(point), question: question.clone(), from: first });
+            say(self.to, format!("a twin from {} is asked for the page after each request that may write", point.id));
+            match self.walk(look, &BTreeSet::new(), true).await? {
+                Walked::There if first > point.next => {} // the same point again, and every request since
+                Walked::There => _ = points.pop(),
+                walked => return Ok(path.map(|path| (path, walked))),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The requests without which the page is without the sign. A twin that is spared them has to say so, and each of them
+    /// did it by itself: what came before it was not enough.
+    async fn prove(&mut self, path: &Path, mut walked: Walked) -> Res<(BTreeSet<u64>, bool)> {
+        let suspects = self.suspects(path.from).await;
+        let mut blamed = BTreeSet::new();
+        loop {
+            let (no, sure) = match walked {
+                Walked::Since(no) => (no, false),
+                // It came late: an application may work on after it answered, or put pages away for a while.
+                _ => (self.least(path, &blamed, suspects.last().copied()).await?, true),
+            };
+            say(self.to, format!("the page {} after request {no}: now without it", self.sign));
+            let without = blamed.iter().copied().chain([no]).collect();
+            walked = self.walk(path, &without, true).await?;
+            match walked {
+                Walked::Never => return Ok((without, false)),
+                Walked::Silent(status) => {
+                    return Err(format!(
+                        "the page {} after request {no}, but without that a twin gives no page, only a {status}. So \
+                         {no} is what lets that visitor see it, and what did it may have come before: nobody is blamed",
+                        self.sign
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+            // Then there is another one that does it, or this one came right behind the one that did.
+            let first = if sure { no } else { self.least(path, &blamed, Some(no)).await? };
+            if first == no {
+                blamed = without;
+                if blamed.len() == MANY {
+                    return Ok((blamed, true));
+                }
+            } else {
+                walked = Walked::Since(first);
+            }
+        }
+    }
+
+    /// The first of the suspects, up to `last`, that is enough together with those before it: the page has the sign in the
+    /// end, though nothing else was written.
+    async fn least(&mut self, path: &Path, spared: &BTreeSet<u64>, last: Option<u64>) -> Res<u64> {
+        let mut all = self.suspects(path.from).await;
+        all.retain(|no| !spared.contains(no));
+        // So many of them are not enough, and so many are. It is one of the last most of the time.
+        let mut enough = all.iter().take_while(|no| last.is_some_and(|last| **no <= last)).count();
+        let (mut not, mut step) = (None, 1);
+        loop {
+            let many = match not {
+                Some(not) if not + 1 >= enough => break,
+                Some(not) => usize::midpoint(not, enough),
+                None if enough == 0 => {
+                    return Err(format!(
+                        "no request made the page what it is: a twin {} by request {} without any of them, only because \
+                         time went on",
+                        self.sign, self.seen.no
+                    )
+                    .into());
+                }
+                None => enough.saturating_sub(step),
+            };
+            let without = all[many..].iter().chain(spared).copied().collect();
+            match self.walk(path, &without, false).await? {
+                Walked::End => (enough, step) = (many, step * 2),
+                _ => not = Some(many),
+            }
+        }
+        Ok(all[enough - 1])
+    }
+
+    /// A twin lives through the requests up to the answer that had the sign, but for some, and is asked for the page:
+    /// after every write from `from` on, or only in the end.
+    async fn walk(&mut self, path: &Path, spared: &BTreeSet<u64>, every: bool) -> Res<Walked> {
+        self.twins += 1;
+        let mut twin = self.cradle.twin(&path.point).await?.sparing(spared.iter().map(|no| Rule::No(*no)).collect());
+        let walked = self.steps(&mut twin, path, spared, every).await;
+        self.cradle.clear(&twin).await;
+        walked
+    }
+
+    async fn steps(&self, twin: &mut Twin, path: &Path, spared: &BTreeSet<u64>, every: bool) -> Res<Walked> {
+        let Path { point, question, from } = path;
+        twin.ready().await?;
+        // As fast as any twin at first, and then one after the other, for only so can it stop behind each of them.
+        let near = self.tail.lock().await.cut(point.next, *from);
+        if near <= *from {
+            twin.catch_up(self.tail, near).await?;
+        }
+        twin.pass_on_from_here();
+        twin.catch_up(self.tail, *from).await?;
+        let last = self.record(self.seen.no).await?;
+        if every {
+            let at = if *from > point.next { self.record(from - 1).await?.t0 } else { point.at };
+            let before = Record { t0: at, t1: at, ..last.clone() };
+            if self.sign.on(&twin.tells(question, &before, false).await?) == Some(true) {
+                return Ok(Walked::There);
+            }
+            for no in self.suspects(*from).await.into_iter().filter(|no| !spared.contains(no)) {
+                twin.catch_up(self.tail, no + 1).await?;
+                let at = self.record(no).await?;
+                if self.sign.on(&twin.tells(question, &at, false).await?) == Some(true) {
+                    return Ok(Walked::Since(no));
+                }
+            }
+        }
+        twin.catch_up(self.tail, self.seen.to).await?;
+        // Many a page is the one of the time before for the first who asks, and made anew behind their back.
+        let mut answer = twin.tells(question, &last, true).await?;
+        if self.sign.on(&answer) != Some(true) {
+            tokio::time::sleep(AGAIN).await;
+            answer = twin.tells(question, &last, true).await?;
+        }
+        Ok(match self.sign.on(&answer) {
+            Some(true) => Walked::End,
+            Some(false) => Walked::Never,
+            None => Walked::Silent(answer.status),
+        })
+    }
+}
+
+/// The question without what a browser adds that has the page already: it wants to see it.
+fn plainly(mut req: Request) -> Request {
+    let has = ["if-none-match", "if-modified-since", "range", "if-range"];
+    req.headers.retain(|(k, _)| !has.contains(&k.to_ascii_lowercase().as_str()));
+    req
+}
+
+impl Flow {
+    /// Reads in the journal where the sign came up.
+    async fn came_up(&self, ask: &BlameAsk) -> Res<Gap> {
+        let (tail, sign) = (self.tail.lock().await, &ask.sign);
+        let found = match &ask.page {
+            Page::Any => gap(tail.reads(ask.since, u64::MAX), sign, false, |_| true)?,
+            Page::Target(page) => gap(tail.reads(ask.since, u64::MAX), sign, false, |r| r.request.target == *page)?,
+            Page::Of(no) => {
+                let that = tail.record(*no)?.ok_or_else(|| format!("request {no} is not in the journal"))?;
+                if that.writes || sign.on(&that.response) != Some(true) {
+                    return Err(format!("the answer to request {no} is no page that {sign}").into());
+                }
+                let same = |r: &Record| r.request.target == that.request.target;
+                let own = |r: &Record| same(r) && twin::visitor(&r.request) == twin::visitor(&that.request);
+                let found = gap(tail.reads(ask.since, no + 1), sign, true, own)?;
+                match found.as_ref().is_some_and(|g| g.clean.is_some()) {
+                    true => found,
+                    false => gap(tail.reads(ask.since, no + 1), sign, true, same)?,
+                }
+            }
+        };
+        // Most pages lack most texts, so that one does from the first answer on tells nothing, unless somebody asks for it.
+        let tells = |g: &Gap| g.clean.is_some() || ask.page != Page::Any || sign.shows;
+        Ok(found.filter(tells).ok_or_else(|| match sign.shows {
+            true => format!("no answer in the journal shows {:?}: nobody was ever shown that", sign.text),
+            false => format!("no page in the journal had {:?} first and lacked it later", sign.text),
+        })?)
+    }
+
+    /// Finds the requests that made a page show or lack something, each of them by itself.
+    pub async fn blame(&self, ask: BlameAsk, to: &Say) -> Res<Value> {
+        let _turn = self.turn().await?;
+        let started = Instant::now();
+        self.complete().await?;
+        let gap = self.came_up(&ask).await?;
+        let read = started.elapsed().as_secs_f64();
+        let points = self.points().await?;
+        let one = async |no: u64| -> Res<(String, Value)> {
+            let r = self.tail.lock().await.record(no)?.ok_or_else(|| format!("request {no} is gone"))?;
+            let told = json!({"no": no, "at": r.t0, "method": r.request.method, "target": r.request.target,
+                              "status": r.response.status, "headers": twin::marks(&r.request)});
+            Ok((r.request.target, told))
+        };
+        let ((page, seen), mut clean) = (one(gap.seen.no).await?, Value::Null);
+        if let Some(look) = &gap.clean {
+            clean = one(look.no).await?.1;
+        }
+        say(
+            to,
+            match &gap.clean {
+                Some(c) => {
+                    format!("GET {page} {} in request {}, and in request {} not yet", ask.sign, gap.seen.no, c.no)
+                }
+                None => format!("GET {page} {} in the first answer that is known, request {}", ask.sign, gap.seen.no),
+            },
+        );
+        let cradle = Twins { flow: self, to, at_once: ask.at_once, birth: None, left_behind: Vec::new() };
+        let mut search = Search { tail: &self.tail, sign: &ask.sign, seen: gap.seen, to, cradle, twins: 0 };
+        let found = search.search(&gap, &points).await;
+        let (twins, left_behind) = (search.twins, search.cradle.left_behind);
+        let found = found?;
+        let mut blamed = Vec::new();
+        for no in &found.blamed {
+            blamed.push(one(*no).await?.1);
+        }
+        let suspects = self.tail.lock().await.writes(found.from, gap.seen.to).len();
+        say(to, format!("{twins} twins were asked, and all of them are cleared away"));
+        Ok(json!({
+            "machine": self.name, "sign": ask.sign.to_string(), "page": found.question.target, "seen": seen,
+            "clean": clean, "blamed": blamed, "more": found.more, "alone": found.alone, "suspects": suspects,
+            "point": found.point.id, "point_at": found.point.at, "twins": twins, "left_behind": left_behind,
+            "read_seconds": read, "seconds": started.elapsed().as_secs_f64(), "steps": to.steps(),
+        }))
+    }
+}

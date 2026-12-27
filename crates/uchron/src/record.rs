@@ -523,6 +523,20 @@ impl Tail {
         later.filter_map(|no| self.record(no).transpose())
     }
 
+    /// The reads before `until` that somebody was answered, but for those that came before `at` and those of which it is
+    /// not sure yet what they saw.
+    pub fn reads(&self, at: f64, until: u64) -> impl Iterator<Item = io::Result<Record>> {
+        let read = move |e: &Entry| !e.writes && e.fate == Fate::Answered && e.t0 >= at;
+        let reads = (self.first..self.clean.min(until)).filter(move |no| self.entry(*no).is_some_and(read));
+        reads.filter_map(|no| self.record(no).transpose())
+    }
+
+    /// The writes from `no` on and before `until` that may have reached the machine.
+    pub fn writes(&self, no: u64, until: u64) -> Vec<u64> {
+        let write = |no: &u64| self.whether(*no, |writes, fate| writes && fate != Fate::Never);
+        (no.max(self.first)..until.min(self.complete)).filter(write).collect()
+    }
+
     /// The writes from `no` up to `until` whose answer never came, though they may have reached the machine.
     pub fn doubtful(&self, no: u64, until: u64) -> Vec<u64> {
         let open = |no: &u64| self.entry(*no).is_some_and(|e| e.writes && e.fate == Fate::Unknown);
