@@ -201,7 +201,9 @@ fn counted_address(d: &Diff) -> bool {
         Some(of) => !of.ends_with(|c: char| c.is_ascii_alphanumeric()),
         None => ["Id", "ID", "number", "Number"].iter().any(|name| key.ends_with(name)),
     };
-    label.ends_with(['/', '=']) || key.is_some_and(names)
+    // `Max-Age=` is a time, and `<td colspan=` a measure.
+    let asked = label.ends_with('=') && !label.to_ascii_lowercase().ends_with("max-age=");
+    label.ends_with('/') || asked && (!label.starts_with('<') || label.contains('?')) || key.is_some_and(names)
 }
 
 #[cfg(test)]
@@ -398,11 +400,12 @@ pub mod tests {
         };
         assert!(judged(b"order/", false, "none")[0].contains("request 5 would have been sent elsewhere"));
         assert!(judged(b"order/", false, "none")[0].contains("(12 is 11)"));
-        for label in [&b"id="[..], b"id\":", b"order_id\": ", b"orderId\":\"", b"number\":"] {
+        for label in [&b"id="[..], b"<a href=\"/order?id=", b"id\":", b"order_id\": ", b"orderId\":\"", b"number\":"] {
             assert_eq!(judged(label, false, "none").len(), 1, "{label:?}");
         }
         assert_eq!(judged(b"order/", false, "5"), Vec::<String>::new(), "somebody has looked, and it does no harm");
-        let counts = [&b"cart: "[..], b"page #/", b"paid\":", b"items\":", b"id: "].map(|label| (label, false));
+        let counts = [&b"Max-Age="[..], b"<td colspan=", b"cart: ", b"page #/", b"paid\":", b"items\":", b"id: "]
+            .map(|label| (label, false));
         for (label, read) in counts.into_iter().chain([(&b"order/"[..], true)]) {
             assert_eq!(judged(label, read, "none"), Vec::<String>::new(), "{label:?}");
         }

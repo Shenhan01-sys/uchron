@@ -998,9 +998,9 @@ impl Twin {
         }
         if rec.writes {
             // A write is asked only once, so where the original took seconds for it, nobody knows in which of them it did
-            // its work. A cookie tells that by when it runs out.
-            let before = out.diffs.len();
-            out.diffs.retain(|d| !compare::as_time_goes(d, rec.t1.floor() - rec.t0.floor()));
+            // its work. A cookie tells that by when it runs out, and by how long that is from then.
+            let (before, turned) = (out.diffs.len(), rec.t1.floor() - rec.t0.floor());
+            out.diffs.retain(|d| !compare::as_time_goes(d, turned) && !compare::as_time_runs_out(d, turned));
             out.times += (before - out.diffs.len()) as u64;
         }
         let raw = out.diffs.clone();
@@ -2921,12 +2921,12 @@ mod tests {
     }
 
     /// What is held against a twin whose page is `cookies`, all of one second, when the original's was `body`.
-    async fn held_against(body: String, t0: f64, t1: f64) -> Vec<(String, String)> {
+    async fn held_against(method: &str, body: String, t0: f64, t1: f64) -> Vec<(String, String)> {
         let (into, clock) = by_the_clock(|now| cookies(now, now, now, 4)).await;
         let mut twin = Twin::new("control", "c".into(), String::new(), into, clock.port(), 0);
         let response = Response { status: 200, reason: "OK".into(), headers: vec![], body: body.into_bytes() };
-        let request = ask("GET", "/");
-        let rec = Record { no: 0, t0, t1, request, response, fate: Fate::Answered, writes: false, beside: None };
+        let (request, writes) = (ask(method, "/"), method == "POST");
+        let rec = Record { no: 0, t0, t1, request, response, fate: Fate::Answered, writes, beside: None };
         let window = Window::default();
         window.add(rec.t0, rec.t1);
         twin.replay(&[rec], &window).await.unwrap();
@@ -2938,9 +2938,17 @@ mod tests {
         let s = 1_798_226_086;
         let (t0, t1) = (s as f64 + 0.98, s as f64 + 1.05);
         let nothing: Vec<(String, String)> = vec![];
-        assert_eq!(held_against(cookies(s, s + 1, s + 1, 4), t0, t1).await, nothing, "one cookie in each second");
-        assert_eq!(held_against(cookies(s, s, s + 1, 4), t0, t1).await, nothing, "a second lost before it was said");
-        let told = held_against(cookies(s, s + 1, s + 1, 3), t0, t1).await;
+        assert_eq!(
+            held_against("GET", cookies(s, s + 1, s + 1, 4), t0, t1).await,
+            nothing,
+            "one cookie in each second"
+        );
+        assert_eq!(
+            held_against("GET", cookies(s, s, s + 1, 4), t0, t1).await,
+            nothing,
+            "a second lost before it was said"
+        );
+        let told = held_against("GET", cookies(s, s + 1, s + 1, 3), t0, t1).await;
         assert_eq!(told, [("3".to_string(), "4".to_string())], "what is no time is held against it as ever");
     }
 
@@ -2948,11 +2956,38 @@ mod tests {
     async fn a_time_that_is_off_is_no_turn_of_a_second_where_none_turned() {
         let s = 1_798_226_086;
         let (t0, t1) = (s as f64 + 0.3, s as f64 + 0.6);
-        assert_eq!(held_against(cookies(s, s, s, 4), t0, t1).await.len(), 0);
-        assert_eq!(held_against(cookies(s, s + 1, s + 1, 4), t0, t1).await.len(), 1, "the cookie of the next second");
-        assert_eq!(held_against(cookies(s, s, s + 1, 4), t0, t1).await.len(), 1, "a month that lacks a second");
+        assert_eq!(held_against("GET", cookies(s, s, s, 4), t0, t1).await.len(), 0);
+        assert_eq!(
+            held_against("GET", cookies(s, s + 1, s + 1, 4), t0, t1).await.len(),
+            1,
+            "the cookie of the next second"
+        );
+        assert_eq!(held_against("GET", cookies(s, s, s + 1, 4), t0, t1).await.len(), 1, "a month that lacks a second");
         // And where one did, a time that neither of the two seconds gives.
-        assert_eq!(held_against(cookies(s, s + 3, s + 3, 4), t0, s as f64 + 1.1).await.len(), 1);
+        assert_eq!(held_against("GET", cookies(s, s + 3, s + 3, 4), t0, s as f64 + 1.1).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_written_as_the_second_turned_is_asked_once_and_right_all_the_same() {
+        let s = 1_798_226_086;
+        let (t0, t1) = (s as f64 + 0.98, s as f64 + 1.03);
+        let nothing: Vec<(String, String)> = vec![];
+        assert_eq!(
+            held_against("POST", cookies(s, s + 1, s + 1, 4), t0, t1).await,
+            nothing,
+            "one cookie in each second"
+        );
+        assert_eq!(
+            held_against("POST", cookies(s, s, s + 1, 4), t0, t1).await,
+            nothing,
+            "a second lost before it was said"
+        );
+        assert_eq!(held_against("POST", cookies(s, s, s + 1, 3), t0, t1).await.len(), 1, "the seats are no time");
+        assert_eq!(
+            held_against("POST", cookies(s, s, s + 1, 4), t0 - 0.5, t1 - 0.5).await.len(),
+            1,
+            "no second turned"
+        );
     }
 
     #[tokio::test]

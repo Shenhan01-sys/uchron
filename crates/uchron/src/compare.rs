@@ -486,7 +486,10 @@ pub fn as_time_goes(d: &Diff, secs: f64) -> bool {
 /// application that settles until when a cookie is good, and then says for how long, has lost one when the second turned
 /// between the two.
 pub fn as_time_runs_out(d: &Diff, secs: f64) -> bool {
-    let lasts = |(label, _): &Habit| label.to_ascii_lowercase().windows(7).any(|w| w == b"max-age");
+    let lasts = |(label, _): &Habit| {
+        let label = label.to_ascii_lowercase();
+        label.windows(7).any(|w| matches!(w, b"max-age" | b"expires"))
+    };
     let left = d.was.parse::<u64>().ok().zip(d.now.parse::<u64>().ok());
     d.habit.as_ref().is_some_and(lasts) && left.is_some_and(|(was, now)| was < now && (now - was) as f64 <= secs)
 }
