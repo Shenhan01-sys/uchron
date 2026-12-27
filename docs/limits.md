@@ -27,10 +27,11 @@
   shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
-- **Keep secrets from an agent that wants them.** What looks like a secret is hidden so that it stands in no prompt and
-  no log. An agent that means harm is root on a copy of the machine and can have anything printed in disguise. The pages
-  it is shown may hold customers' names, too. Give `mend` a model of your own when they must not leave the house, and an
-  agent that has a shell a user of its own: the journal is a file that only its owner may read.
+- **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
+  reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
+  of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give
+  `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its own: the
+  journal is a file that only its owner may read.
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
