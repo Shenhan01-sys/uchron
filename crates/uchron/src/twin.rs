@@ -1071,7 +1071,9 @@ impl Twin {
                 let cookie = gives_as_cookie(&res, now);
                 if trial || unsure && !cookie {
                     match names.would_learn(was, now, rec.no) {
-                        Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
+                        Err(other) => {
+                            others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
+                        }
                         Ok(false) => {}
                         Ok(true) => {
                             short.extend(compare::beginnings(was, now));
@@ -1090,7 +1092,9 @@ impl Twin {
                 }
                 let new = names.mine().get(was) != Some(now);
                 match names.learn(was.clone(), now.clone(), rec.no) {
-                    Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
+                    Err(other) => {
+                        others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
+                    }
                     Ok(()) => {
                         if new {
                             self.made(&code, rec);
@@ -1974,9 +1978,14 @@ impl Twin {
             s.told.out.diffs.extend(told.iter().map(Diff::of_code));
             s.told.names = names;
         }
-        // Two names that seem to have changed places may as well be a page read half here and half there, when each of
-        // them was told where it stands in some other place.
-        let halves = |s: &Said| s.order && s.told.out.diffs.iter().all(|d| said.iter().any(|o| !tells_too(o, d)));
+        // Two names that seem to have changed places may as well be a page read half here and half there. Then each was
+        // told where it stands in some other place, and no other place told both: one that did has the other order.
+        let halves = |s: &Said| {
+            let right = |o: &Said| s.told.out.diffs.iter().filter(|d| !tells_too(o, d)).count();
+            let somewhere = |d: &Diff| said.iter().any(|o| !tells_too(o, d));
+            let all = s.told.out.diffs.len();
+            s.order && s.told.out.diffs.iter().all(somewhere) && said.iter().all(|o| right(o) < all)
+        };
         // It stood where the fewest names have to be made up for it, and there as early as may be.
         let places = said.iter().enumerate().filter(|(_, s)| s.fits && !halves(s));
         let place = places.min_by_key(|(_, s)| (s.names, s.order, s.behind)).map(|(i, _)| i);

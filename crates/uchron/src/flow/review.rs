@@ -281,6 +281,31 @@ async fn half_a_page_is_right_in_two_places_though_a_word_stands_in_both() {
     assert!(witness.changed.is_empty(), "{:?}", told(&witness));
 }
 
+/// And where both lines tell the same code: it is known of each where it stood.
+#[tokio::test]
+async fn half_a_page_is_right_in_two_places_though_one_code_stands_in_both() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>{first}, by Ana</p><p>{second}, by Bob</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists(ANA, EVE),
+        "/" if shop.changes == 1 => lists("now 8boc8", EVE),
+        "/" => lists("now 8boc8", ANA),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("codes");
+    day.asks(0, "/note", "x", false);
+    day.asks(1, "/", "", false);
+    day.saved(0, Some((1, 2)));
+    day.asks(2, "/note", "x", false);
+    day.told(1, &lists(ANA, ANA), Some((0, 3)));
+    day.saved(2, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
 /// The same where two names seem to have changed places. That is no other order, for the page never told them so.
 #[tokio::test]
 async fn half_a_page_is_no_page_in_another_order() {
@@ -732,6 +757,33 @@ async fn a_patched_machine_that_hangs_at_the_last_moment_does_not_keep_the_gate_
     let ended = tokio::time::timeout(LAST_LOOK + Duration::from_secs(2), last).await;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ended.is_ok(), "visitors still wait after {} s", LAST_LOOK.as_secs() + 2);
+}
+
+/// Rehearsals are held against each other, so each ends at the request it is told to, however slow the patched machine is
+/// and whoever came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witness_that_waits_for_the_patched_one_goes_no_further_than_the_end() {
+    let dir = std::env::temp_dir().join(format!("uchron-review-{}-end", std::process::id()));
+    let (shop, honest, slow) = (open(plain).await, open(plain).await, open(plain).await);
+    slow.shop.lock().unwrap().slow = 50;
+    let (gate, flow) = watched(&shop, &dir).await;
+    for _ in 0..6 {
+        gate.pass(&request("POST", "/note")).await;
+        gate.pass(&request("GET", "/")).await;
+    }
+    let shown = Shown::from(0);
+    let twin = |role: &'static str, at: &Open| {
+        Twin::new(role, role.into(), String::new(), at.addr, at.clock, 0).at_once(4).going_by(&shown)
+    };
+    assert_eq!(flow.complete().await.unwrap(), 12);
+    let window = flow.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(twin("control", &honest), None, window);
+    let mut candidate = twin("candidate", &slow);
+    let race = Race::of(false, 6, &[0, u64::MAX, 0]);
+    race.go();
+    tokio::try_join!(flow.both_keep_up(&mut unpatched, &race), flow.keep_up(&mut candidate, &race, PATCHED)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((unpatched.last(), candidate.next), (6, 6));
 }
 
 /// The same in an undo: the old machine stops answering when it gets the last request, which was inside when the gate was

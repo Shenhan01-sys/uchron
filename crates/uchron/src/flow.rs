@@ -1876,6 +1876,8 @@ impl Flow {
         loop {
             let live = self.end_of(race).await?;
             let until = match lane {
+                // At the end it waits for the others: the next cut would be one behind it.
+                WITNESS if twin.next >= live => twin.next,
                 WITNESS => self.tail.lock().await.cut(twin.next, live.min(twin.next + STRIDE)),
                 _ => race.at[WITNESS].load(SeqCst),
             };

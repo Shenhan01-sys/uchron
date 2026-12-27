@@ -55,7 +55,9 @@ const LAG: Duration = Duration::from_millis(120);
 /// others a page that is always of the time before was right for whoever asked, a rare order stood in the answer to a
 /// login, and a read was replayed before the write that it had come after. In 8715 a page may show the intruder's work or
 /// that of somebody who did the same after them, and in 12723 one that was read in two halves looked like another order.
-const ONCE_WRONG: [u64; 9] = [615, 830, 1758, 2888, 7223, 8715, 9411, 10964, 12723];
+/// In 8829 a rare order was taken for two halves, in 22142 two things had one code, and in 19438 and 23584 a bad patch
+/// may or may not be seen by the answers.
+const ONCE_WRONG: [u64; 13] = [615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584];
 
 struct Dice(u64);
 
@@ -765,19 +767,25 @@ async fn history(seed: u64) -> Outcome {
     let (now_there, without_there) = (there(patch, true), there(Patch::Nothing, false));
     maybe.extend(others().filter(|i| now_there[*i] != without_there[*i]).map(|i| i as u64));
     // And it may have stood wherever a page reads as the one they were shown, though the shop made theirs elsewhere: when
-    // somebody does the intruder's work once more, nobody can tell by the page which of the two it shows.
+    // somebody does the intruder's work once more, nobody can tell by the page which of the two it shows. One that was
+    // read in two halves may have stood nowhere, and then the twins are asked for it in every place.
     let once = |i: &usize| acts[*i].1.reads() && company(*i);
+    let mut elsewhere_too = false;
     for i in others().filter(once) {
         let writes: Vec<usize> = order.iter().copied().filter(|o| *o != i && !once(o)).collect();
         let (from, until) = crowd[i].map(|(from, until)| (from as usize, until as usize)).unwrap();
         let may = |at: &usize| writes[..*at].iter().all(|w| *w < until) && writes[*at..].iter().all(|w| *w >= from);
-        for at in (0..=writes.len()).filter(may) {
+        let told = |at: usize, patch, attack| {
             let there = [&writes[..at], &[i], &writes[at..]].concat();
-            let told = |patch, attack| played(&acts, &there, patch, attack, None).0.swap_remove(i);
-            let here = told(Patch::Nothing, true)[0] == shown(&was[i]);
-            if here && told(patch, true) != told(Patch::Nothing, false) {
-                maybe.insert(i as u64);
-            }
+            played(&acts, &there, patch, attack, None).0.swap_remove(i)
+        };
+        let places: Vec<usize> = (0..=writes.len()).filter(may).collect();
+        let (here, elsewhere): (Vec<usize>, Vec<usize>) =
+            places.into_iter().partition(|at| told(*at, Patch::Nothing, true)[0] == shown(&was[i]));
+        let places = if here.is_empty() { elsewhere } else { here };
+        if places.into_iter().any(|at| told(at, patch, true) != told(at, Patch::Nothing, false)) {
+            maybe.insert(i as u64);
+            elsewhere_too = true;
         }
     }
     // Which answers of these are wrong is a matter of luck, but some are.
@@ -906,8 +914,11 @@ async fn history(seed: u64) -> Outcome {
     // These stand out where two came at once, or one right after the other. Elsewhere it is a matter of luck.
     let by_chance = matches!(patch, Patch::Jams | Patch::Lags);
     // And a front page of the time before is right for whoever asks twice in a row. Uchron asks more often than they did.
-    let hidden = by_chance || patch == Patch::Stale;
-    if judged.against.is_empty() != fine && !(hidden && fine) && !(unclear && !lucky) {
+    // The same of one that only says no, when somebody did the intruder's work once more: the page may be from between.
+    let hidden = by_chance || patch == Patch::Stale || elsewhere_too;
+    // When only half a page was of the time before, a twin that is asked for it once tells the right one.
+    let unclear = unclear && (!lucky || patch == Patch::Stale);
+    if judged.against.is_empty() != fine && !(hidden && fine) && !unclear {
         out.wrong.push(format!("the key says fine: {fine}, and uchron says {:?}", judged.against));
     }
     let told = |no: &u64| {
