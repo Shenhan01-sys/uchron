@@ -1065,11 +1065,13 @@ impl Twin {
 
     /// Which of the questions this twin answers now as the other machine does, but for what the rules accept. Both have
     /// seen the same requests, and this one's clock is held where the other's stands. `pauses` are the times it is given.
+    /// Where visitors go on at the other one, `gate` lets the questions in.
     #[allow(clippy::too_many_arguments)]
     pub async fn same_now(
         &mut self,
         pauses: &[Duration],
         other: &Upstream,
+        gate: Option<&gate::Gate>,
         names: &Tokens,
         questions: &[(u64, Request)],
         window: &Window,
@@ -1084,9 +1086,14 @@ impl Twin {
             for question in open {
                 let (no, request) = question;
                 let asked = other.translate(request).unwrap_or_else(|| request.clone());
+                let turn = match gate {
+                    Some(gate) => Some(gate.turn_to_read().await),
+                    None => None,
+                };
                 let t0 = other.clock.read().await?;
                 let theirs = gate::forward(other.addr, &asked, self.largest).await?;
                 let t1 = other.clock.read().await?;
+                drop(turn);
                 window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
                 let mine = self.send(request).await;
                 let mut diffs = self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0);
@@ -1125,16 +1132,22 @@ impl Twin {
         }
     }
 
-    /// The last look, while the gate is held and this twin has seen every request: the machine itself may have answered
-    /// before it had finished its work. Both are asked the same now, and where they agree, the difference was one of a
-    /// moment. Gives what this twin told in those.
-    pub async fn ask_both(&mut self, up: &Upstream, window: &Window, sways: &Sways) -> io::Result<Vec<(u64, Change)>> {
+    /// The machine itself may have answered before it had finished its work. Both are asked the same now, and where they
+    /// agree, the difference was one of a moment. Gives what this twin told in those. While the gate is held this twin has
+    /// seen every request. When it is not, `gate` lets the questions in.
+    pub async fn ask_both(
+        &mut self,
+        up: &Upstream,
+        gate: Option<&gate::Gate>,
+        window: &Window,
+        sways: &Sways,
+    ) -> io::Result<Vec<(u64, Change)>> {
         if self.changed.is_empty() || !self.askable() {
             return Ok(Vec::new());
         }
         let questions: Vec<(u64, Request)> =
             self.changed.iter().filter_map(|(no, c)| Some((*no, c.question.clone()?))).collect();
-        let same = self.same_now(&AT_LAST, up, &Tokens::new(), &questions, window, &[], sways).await?;
+        let same = self.same_now(&AT_LAST, up, gate, &Tokens::new(), &questions, window, &[], sways).await?;
         self.moments += same.len() as u64;
         let same: Vec<(u64, Change)> =
             same.into_iter().filter_map(|no| Some((no, self.changed.remove(&no)?))).collect();
@@ -3150,7 +3163,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(350)).await; // the twin is done before it is asked
             twin.catch_up(&tail, 2).await.unwrap();
             assert_eq!(twin.changed.keys().copied().collect::<Vec<_>>(), [1]);
-            let same = twin.ask_both(&up(clock), &window, &Sways::default()).await.unwrap();
+            let same = twin.ask_both(&up(clock), None, &window, &Sways::default()).await.unwrap();
             assert_eq!((twin.changed.len(), twin.moments), if patched { (1, 0) } else { (0, 1) });
             assert_eq!(
                 twin.agreed.iter().map(|a| a["no"].as_u64()).collect::<Vec<_>>(),

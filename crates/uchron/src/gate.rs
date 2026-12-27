@@ -383,6 +383,12 @@ impl Gate {
         Some(self.held(shut, work).await)
     }
 
+    /// The turn of a read of ours at the machine, which goes to it past the gate. Where reads do not run beside a write, it
+    /// has to wait like anybody's.
+    pub async fn turn_to_read(&self) -> RwLockReadGuard<'_, ()> {
+        self.order.read().await
+    }
+
     /// Closes the gate, however long the requests inside still take.
     pub async fn shut(&self) -> Shut<'_> {
         let asked = Instant::now();

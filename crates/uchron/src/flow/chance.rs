@@ -751,7 +751,7 @@ async fn history(seed: u64) -> Outcome {
         unpatched.teach(&mut candidate);
         unpatched.know_itself().await;
         let sways = unpatched.swayed();
-        let agreed = unpatched.control.ask_both(&up(), &window, &sways).await.unwrap();
+        let agreed = unpatched.control.ask_both(&up(), Some(&gate), &window, &sways).await.unwrap();
         early.extend(
             agreed.iter().map(|(no, c)| {
                 format!("{no} {:?} beside {:?}: {:?}", acts[*no as usize], crowd[*no as usize], c.diffs)

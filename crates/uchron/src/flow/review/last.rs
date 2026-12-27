@@ -71,3 +71,30 @@ async fn an_undo_goes_past_somebody_who_opened_their_first_form_beside_a_write()
     let went = twin.catch_up(&day.tail, until).await;
     assert!(went.is_ok(), "{}", went.unwrap_err());
 }
+
+/// The witness told an older page for a while, as one does that put it away a moment earlier. Now it tells what the machine
+/// does, and to find that out nobody has to wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_stays_open_while_a_page_is_looked_into_that_was_only_late() {
+    let late: Rules = |shop, req| match req.method.as_str() {
+        "GET" if shop.blocked == "late" => page("0.9", &shop.account, shop.changes),
+        _ => plain(shop, req),
+    };
+    let dir = std::env::temp_dir().join(format!("uchron-review-{}-late", std::process::id()));
+    let (shop, other) = (open(plain).await, open(late).await);
+    other.shop.lock().unwrap().blocked = "late".into();
+    let (gate, flow) = watched(&shop, &dir).await;
+    for (method, target) in [("POST", "/note"), ("GET", "/"), ("GET", "/news")] {
+        gate.pass(&request(method, target)).await;
+    }
+    let shown = Shown::from(0);
+    let control = Twin::new("control", "c".into(), String::new(), other.addr, other.clock, 0).going_by(&shown);
+    let window = flow.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(control, None, window);
+    flow.all_to(3, &mut unpatched, None).await.unwrap();
+    assert_eq!(unpatched.control.changed.len(), 2);
+    other.shop.lock().unwrap().blocked.clear();
+    let (doubt, held) = flow.trust(&gate.upstream(), &mut unpatched, None).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((doubt, held.is_none(), gate.status()["holds"].as_u64()), (None, true, Some(0)));
+}

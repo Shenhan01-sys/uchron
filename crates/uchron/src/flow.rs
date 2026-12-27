@@ -353,7 +353,7 @@ impl Unpatched {
             return Ok(None);
         }
         let (up, names, sways) = (other.upstream(), other.theirs(), self.swayed());
-        let same = candidate.same_now(pauses, &up, &names, &questions, &self.window, &ask.accept, &sways).await?;
+        let same = candidate.same_now(pauses, &up, None, &names, &questions, &self.window, &ask.accept, &sways).await?;
         if same.len() < questions.len() {
             return Ok(None); // it still answers otherwise, and an unpatched machine does not
         }
@@ -1392,6 +1392,9 @@ impl Flow {
         let mut held = None;
         unpatched.know_itself().await;
         if !unpatched.control.changed.is_empty() && unpatched.control.askable() {
+            self.look_meanwhile(up, unpatched, candidate.as_deref_mut()).await?;
+        }
+        if !unpatched.control.changed.is_empty() && unpatched.control.askable() {
             let closed = self.shut_behind(unpatched, candidate.as_deref_mut()).await?;
             let (looked, for_it) = self.gate.held(closed, || self.last_look(up, unpatched, candidate)).await;
             held = Some(for_it);
@@ -1424,6 +1427,7 @@ impl Flow {
                 .to_string();
         for _ in 0..LAST_MOMENTS {
             // While the patch was weighed, and another twin heard, people went on.
+            self.look_meanwhile(up, unpatched, Some(candidate)).await?;
             let closed = self.shut_behind(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
             let (came, held) = self.gate.held(closed, || self.last_moment(ask, up, c, k, kept)).await;
@@ -1657,9 +1661,39 @@ impl Flow {
             return Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
         }
         unpatched.know_itself().await;
+        self.ask_the_machine(up, None, unpatched, candidate).await?;
+        Ok(Ok(until))
+    }
+
+    /// Looks into what the witness told otherwise than the machine while visitors still go on: that takes seconds, and they
+    /// would all wait. The twins are only a few requests behind then. What the two do not agree on is left for the last look.
+    async fn look_meanwhile(
+        &self,
+        up: &Upstream,
+        unpatched: &mut Unpatched,
+        mut candidate: Option<&mut Twin>,
+    ) -> Res<()> {
+        self.overtake(unpatched, candidate.as_deref_mut()).await?;
+        unpatched.teach_each_other();
+        if let Some(candidate) = candidate.as_deref_mut() {
+            unpatched.teach(candidate);
+        }
+        unpatched.know_itself().await;
+        self.ask_the_machine(up, Some(&self.gate), unpatched, candidate).await
+    }
+
+    /// Where the witness told something else than the machine, both are asked the same now. What they agree on is nobody's
+    /// doing.
+    async fn ask_the_machine(
+        &self,
+        up: &Upstream,
+        gate: Option<&Gate>,
+        unpatched: &mut Unpatched,
+        candidate: Option<&mut Twin>,
+    ) -> Res<()> {
         let window = self.tail.lock().await.window.clone();
         let sways = unpatched.swayed();
-        let agreed = unpatched.control.ask_both(up, &window, &sways).await?;
+        let agreed = unpatched.control.ask_both(up, gate, &window, &sways).await?;
         for (_, c) in &agreed {
             unpatched.control.learn_moments(&sways.left(&c.target, c.diffs.clone()));
         }
@@ -1670,7 +1704,7 @@ impl Flow {
         if let Some(w) = &mut unpatched.without {
             w.forgive(&agreed, &names, &window);
         }
-        Ok(Ok(until))
+        Ok(())
     }
 
     /// Puts back the machine the last swap replaced, after passing on to it every request it missed, once each. A write
