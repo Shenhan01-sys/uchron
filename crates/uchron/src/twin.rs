@@ -729,16 +729,11 @@ impl Twin {
         self
     }
 
-    /// Only passes requests on, one after the other, and every write once: this is a machine that shall answer visitors
-    /// again, and nothing may be asked of it that nobody asked.
+    /// Only passes requests on, and every write once: this is a machine that shall answer visitors again, and nothing may
+    /// be asked of it that nobody asked. Or one that nobody compares with anything, and then reads may go side by side.
     pub fn passing_on(mut self, anyway: bool) -> Self {
         self.passes_on = Some(anyway);
         self
-    }
-
-    /// The same from now on, whatever becomes of the writes: nobody will ever visit this one.
-    pub fn pass_on_from_here(&mut self) {
-        self.passes_on = Some(true);
     }
 
     /// What it tells somebody who asks at the time of a request. When it is given time, it has as much of it to finish
@@ -2280,11 +2275,24 @@ impl Twin {
                 }
                 self.listen(only).await?;
             }
+            _ if self.passes_on.is_some() => self.pass_all_on(turn, window).await?,
             _ => self.side_by_side(turn, window).await?,
         }
         self.spent.original += turn.iter().map(|r| r.t1 - r.t0).sum::<f64>();
         self.replayed += turn.len() as u64;
         self.busy += began.elapsed();
+        Ok(())
+    }
+
+    /// Passes reads on side by side. One that tells codes, and may have run beside a write, is passed on by itself once
+    /// more, for only then is it known which of them this twin has other ones for.
+    async fn pass_all_on(&mut self, turn: &[Record], window: &Window) -> io::Result<()> {
+        for (rec, told) in turn.iter().zip(self.ask_all(turn.iter().collect(), window).await?) {
+            match told.names.is_empty() {
+                true => self.pass_on(rec, told, true)?,
+                false => self.alone(rec, window, None).await?,
+            }
+        }
         Ok(())
     }
 
