@@ -37,6 +37,13 @@ $ python3 lab/gate.py         # what the gate costs on an ordinary day
 With `LAB_CLOCK=service` before any of these, once the cluster offers the clock helper, virtax runs it in that round as well,
 instead of the one that `setup.sh` puts into the machine by hand.
 
+The shop with its database in a machine of its own, both watched by one gate:
+
+```console
+$ python3 lab/pair.py build   # the same Kanboard, with MariaDB in a second machine
+$ python3 lab/pair.py         # a break-in undone in the database, a patch for the one machine and one for the other, undo
+```
+
 The same for another application, in another language and with another kind of database, that uchron was not made with
 in mind:
 
