@@ -441,7 +441,8 @@ struct Birth {
 impl Birth {
     fn twin(&self, role: &'static str, name: String, born: Born) -> Twin {
         let addr = SocketAddr::new(born.ip, self.up.addr.port());
-        let twin = Twin::new(role, name, born.id, addr, self.up.clock.port(), self.next)
+        let twin = Twin::new(role, name, born.id, addr, 0, self.next)
+            .told_the_time_like(&self.up.clock)
             .knowing(Tokens::clone(&self.tokens))
             .at_once(self.at_once)
             .reading(self.largest)
@@ -794,7 +795,10 @@ impl Flow {
         // Asked only now: a swap may have put another machine there while the gate was still open.
         let (up, next) = (self.gate.upstream(), self.gate.next_number());
         let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
-        let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await?;
+        up.clock.point(true).await;
+        let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await;
+        up.clock.point(false).await;
+        let id = id?;
         if let Err(e) = self.gate.journal().point(&id, next, at, own) {
             let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
             return Err(format!("the point could not be written down: {e}").into());
@@ -1733,7 +1737,8 @@ impl Flow {
             None => return Err("nothing to undo: no swap waits".into()),
         };
         let learned = names_for_undo(&up, &current);
-        let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, up.clock.port(), from)
+        let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, 0, from)
+            .told_the_time_like(&up.clock)
             .knowing(learned)
             .reading(self.gate.max_body())
             .passing_on(anyway);

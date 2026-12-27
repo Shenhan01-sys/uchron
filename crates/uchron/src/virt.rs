@@ -2,6 +2,7 @@
 //! from a point on a network it cannot leave, run a command inside, and clear the twin away.
 
 use crate::Res;
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
     future::IntoFuture,
@@ -12,7 +13,9 @@ use std::{
     time::Duration,
 };
 use tokio_stream::StreamExt;
-use virtax::{Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, Written};
+use virtax::{
+    Arrival, Client, Egress, Ended, Exec, Machine, Net, PointState, RemoveDisks, Typed, UsesService, Written,
+};
 
 /// How long virtax may take over a point, while visitors wait; over a twin; and over clearing a machine away.
 const POINT: Duration = Duration::from_secs(30);
@@ -21,6 +24,9 @@ const CLEAR: Duration = Duration::from_secs(60);
 
 /// The one net a twin has.
 pub const TWIN_NET: &str = "eth0";
+
+/// What the clock helper is called in the cluster's configuration, when its operator offers it.
+pub const CLOCK_SERVICE: &str = "uchron-clock";
 
 /// How much of the beginning and of the end of what a command says is kept, when it says a lot.
 const SAID: usize = 256 << 10;
@@ -122,6 +128,29 @@ impl Virt {
     pub fn remember_in(&mut self, dir: &Path) -> Res<()> {
         self.passing = Passing::at(dir).map_err(|e| format!("{}: {e}", dir.join("twins").display()))?;
         Ok(())
+    }
+
+    /// Whether the cluster offers uchron's clock helper as a guest service, and may put it into this machine.
+    pub async fn offers_clock(&self, machine: &Machine) -> bool {
+        let offered = within(CLEAR, "the list of guest services", self.client.guest_services().list()).await;
+        machine.inside.is_some() && offered.is_ok_and(|all| all.iter().any(|s| s.name == CLOCK_SERVICE))
+    }
+
+    /// Has virtax run the clock helper in this machine, with this configuration, beside the services that it has. Tells
+    /// whether anything had to be changed for that.
+    pub async fn give_clock(&self, machine: &Machine, config: &Value) -> Res<bool> {
+        let has = machine.inside.iter().flat_map(|inside| &inside.services);
+        let (ours, mut all): (Vec<UsesService>, Vec<UsesService>) =
+            has.cloned().partition(|s| s.service == CLOCK_SERVICE);
+        let same =
+            |s: &UsesService| s.config.as_deref().and_then(|c| serde_json::from_str(c).ok()).as_ref() == Some(config);
+        if ours.iter().any(same) {
+            return Ok(false);
+        }
+        all.push(UsesService::new(CLOCK_SERVICE).config(config.to_string()));
+        within(CLEAR, "giving the machine its clock helper", self.client.machine(machine.id.clone()).set_services(all))
+            .await?;
+        Ok(true)
     }
 
     /// The names of the twins that were born and neither cleared away nor kept.

@@ -1,12 +1,16 @@
-//! The server's own clock, asked through the small helper inside the machine (`uchron-clock`, port 9).
+//! The server's own clock, asked through the small helper inside the machine (`uchron-clock`, port 9), which may want a
+//! key before it answers.
 //!
 //! The gate never writes its own clock down as the server's: a virtax capture pauses the machine, and its clock comes
 //! back tens of milliseconds off. Only the machine can say what time it wrote into its data.
 
 use std::{
     io,
-    net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -27,11 +31,23 @@ pub struct Clock {
     addr: SocketAddr,
     lines: Vec<Mutex<Option<BufStream<TcpStream>>>>,
     next: AtomicUsize,
+    key: Option<Arc<str>>,
 }
 
 impl Clock {
     pub fn new(addr: SocketAddr, lines: usize) -> Self {
-        Clock { addr, lines: (0..lines.max(1)).map(|_| Mutex::new(None)).collect(), next: AtomicUsize::new(0) }
+        let lines = (0..lines.max(1)).map(|_| Mutex::new(None)).collect();
+        Clock { addr, lines, next: AtomicUsize::new(0), key: None }
+    }
+
+    pub fn keyed(mut self, key: Option<Arc<str>>) -> Self {
+        self.key = key;
+        self
+    }
+
+    /// The clock of another machine with the same helper in it: a twin has everything the machine had.
+    pub fn like(&self, ip: IpAddr, lines: usize) -> Self {
+        Clock::new(SocketAddr::new(ip, self.addr.port()), lines).keyed(self.key.clone())
     }
 
     /// Seconds since the epoch, by the machine's wall clock.
@@ -39,10 +55,6 @@ impl Clock {
         let answer = self.ask("B 0").await?;
         let secs = answer.trim().parse().ok().filter(|secs: &f64| (0.0..LAST).contains(secs));
         secs.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("the clock said {answer:?}")))
-    }
-
-    pub fn port(&self) -> u16 {
-        self.addr.port()
     }
 
     /// Sets the machine's wall clock; with `hold` it stays there until the next call.
@@ -55,6 +67,12 @@ impl Clock {
         }
     }
 
+    /// Tells the helper that a point of its machine is about to be taken, or that it was. An older one does not know what
+    /// that is, and can do without.
+    pub async fn point(&self, begins: bool) {
+        let _ = self.ask(if begins { "P 1" } else { "P 0" }).await;
+    }
+
     async fn ask(&self, line: &str) -> io::Result<String> {
         let mut slot = self.lines[self.next.fetch_add(1, Ordering::Relaxed) % self.lines.len()].lock().await;
         let mut last = io::Error::from(io::ErrorKind::NotConnected);
@@ -64,7 +82,11 @@ impl Clock {
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                 let _ = s.set_nodelay(true);
-                *slot = Some(BufStream::new(s));
+                let mut s = BufStream::new(s);
+                if let Some(key) = &self.key {
+                    s.write_all(format!("K {key}\n").as_bytes()).await?; // goes out with the first question
+                }
+                *slot = Some(s);
             }
             let Some(s) = slot.as_mut() else { continue };
             match timeout(WAIT, exchange(s, line)).await {
@@ -85,7 +107,7 @@ async fn exchange(s: &mut BufStream<TcpStream>, line: &str) -> io::Result<String
     // Whoever broke into the machine may answer in the helper's place, and go on for ever.
     let mut answer = String::new();
     if s.take(LINE).read_line(&mut answer).await? == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "it hung up: is the key another one?"));
     }
     Ok(answer)
 }

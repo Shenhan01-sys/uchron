@@ -1,0 +1,15 @@
+[package]
+name = "uchron-guest"
+description = "uchron's clock helper as a guest service of virtax: virtax puts it into the machine, starts it, and hands it its key."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+uchron-clock = { path = "../uchron-clock" }

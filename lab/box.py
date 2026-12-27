@@ -191,6 +191,8 @@ def open_shop(parent=PARENT, port=80):
     shop = vx("machine", "create", disk, "--point", point, "--name", SHOP, "--net", f"eth0={network(SHOP_NET)}", "--wait")["id"]
     ip = address(shop)
     wait_port(ip, 9), wait_port(ip, port)
+    if os.environ.get("LAB_CLOCK") == "service":
+        inside(shop, "pkill", "-x", "uchron-clock")  # the cluster offers one with a key, and nobody has to put it in
     return shop, ip
 
 

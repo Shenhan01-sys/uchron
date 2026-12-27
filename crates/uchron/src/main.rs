@@ -30,18 +30,19 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     error::Error,
+    io::{Read, Write},
     net::{IpAddr, SocketAddr},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const USAGE: &str = "\
 usage:
-  uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--clock-port 9] [--address IP]
+  uchron watch <machine> [--listen 127.0.0.1:8080] [--port 80] [--address IP] [--clock-port 9] [--clock-key FILE]
                          [--twins-net uchron-twins] [--max-body MIB] [--writes RULES] [--beside]
                          [--every 1h|never] [--keep-all 1d] [--keep-daily 14d]
   uchron points <machine> [--json]
@@ -65,6 +66,10 @@ unless given. Every command but watch and report asks the running watch.
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
 It takes a point as it starts and then one every hour in which somebody came, keeps those of the last day, and of
 the two weeks before that the first of each day. A point taken with uchron point is never let go of.
+
+The clock helper in the machine answers whoever says its key. When the cluster offers the guest service uchron-clock,
+watch gives it to the machine with a new key, and there is nothing to do. For one that was put there by hand with a key
+of its own, --clock-key names a file with the same.
 
 Requests that may write pass the gate one at a time, and wait until nobody reads. Those are all but GET, HEAD and
 OPTIONS, and whatever --writes names: some applications write when they are only asked for a page. With --beside, reads
@@ -120,16 +125,22 @@ The virtax API is reached as vx reaches it, with VIRTAX_API and VIRTAX_API_KEY."
 /// The exit code of a patch that uchron refused, or would refuse.
 const REFUSED: i32 = 3;
 
+/// The file beside the journal with the key of the clock helper.
+const KEY: &str = "clock-key";
+/// How long a clock helper may take to start that virtax was just given to run: its files may have to be fetched first.
+const STARTS: Duration = Duration::from_secs(60);
+
 /// How long a gate that is asked to stop waits for the requests inside.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
 const SWITCHES: [&str; 5] = ["swap", "json", "anew", "anyway", "beside"];
 
-const WATCHING: [&str; 11] = [
+const WATCHING: [&str; 12] = [
     "listen",
     "port",
     "clock-port",
+    "clock-key",
     "address",
     "twins-net",
     "max-body",
@@ -320,12 +331,23 @@ async fn watch(raw: &[String]) -> Res<()> {
     };
     let (id, name) = found.as_ref().map_or((String::new(), machine.clone()), |m| (m.id.to_string(), m.name.clone()));
     let addr = SocketAddr::new(ip, port);
-    let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4);
-    let skew = clock
-        .read()
-        .await
-        .map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
+    let (key, given) = match (a.flag("clock-key"), &virt, &found) {
+        (Some(file), ..) => (Some(key_in(Path::new(file))?.ok_or(format!("{file} is not there, or empty"))?), false),
+        (None, Ok(v), Ok(m)) => clock_service(v, m, &machine, SocketAddr::new(ip, clock_port), &dir).await?,
+        _ => (key_in(&dir.join(KEY))?, false),
+    };
+    let clock = clock::Clock::new(SocketAddr::new(ip, clock_port), 4).keyed(key.map(Arc::from));
+    // One that virtax has only just been asked to start needs a moment.
+    let until = Instant::now() + if given { STARTS } else { Duration::ZERO };
+    let read = loop {
+        match clock.read().await {
+            Err(_) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(200)).await,
+            read => break read,
+        }
+    };
+    let skew = read.map_err(|e| format!("the clock helper in {machine} does not answer on port {clock_port}: {e}"))?
         - gate::now();
+    let of_old = clock.like(ip, 4);
     let up = gate::Upstream::new(name.clone(), id, addr, clock);
     let (journal, tail) = journal::Journal::open(&dir, &name, &up.is(), &addr.to_string())?;
     if let Ok(v) = &mut virt {
@@ -343,7 +365,7 @@ async fn watch(raw: &[String]) -> Res<()> {
             let from = l.from.filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
             eprintln!("uchron: {} waits for undo or keep", old.name);
             let addr = SocketAddr::new(virt::address(&m)?, port);
-            let clock = clock::Clock::new(SocketAddr::new(addr.ip(), clock_port), 4);
+            let clock = of_old.like(addr.ip(), 4);
             let tokens = old.tokens;
             let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
             *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
@@ -398,6 +420,59 @@ async fn watch(raw: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The key of the clock helper in this file, when there is one.
+fn key_in(file: &Path) -> Res<Option<String>> {
+    match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => {
+            let key = read.map_err(|e| format!("{}: {e}", file.display()))?;
+            Ok(Some(key.trim().to_string()).filter(|key| !key.is_empty()))
+        }
+    }
+}
+
+/// Where the cluster offers the clock helper as a guest service, gives it to the machine: its key, and whether virtax was
+/// only now asked to start it. A twin inherits both. Otherwise somebody put the helper in by hand, and one that answers
+/// without a key stays, for the points that there are have it in them, too.
+async fn clock_service(
+    v: &virt::Virt,
+    m: &virtax::Machine,
+    name: &str,
+    at: SocketAddr,
+    dir: &Path,
+) -> Res<(Option<String>, bool)> {
+    let (file, has) = (dir.join(KEY), key_in(&dir.join(KEY))?);
+    if !v.offers_clock(m).await {
+        return Ok((has, false));
+    }
+    if has.is_none() && clock::Clock::new(at, 1).read().await.is_ok() {
+        eprintln!(
+            "uchron: the clock helper in {} was put there by hand, and whoever reaches port {} can set the machine's \
+             clock. This cluster offers one with a key: stop that one and start this gate again, and it is used",
+            m.name,
+            at.port()
+        );
+        return Ok((None, false));
+    }
+    let key = match has {
+        Some(key) => key,
+        None => {
+            let mut drawn = [0u8; 24];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut drawn)?;
+            let key: String = drawn.iter().map(|b| format!("{b:02x}")).collect();
+            std::fs::create_dir_all(dir)?;
+            let mut to = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
+            to.write_all(key.as_bytes())?;
+            key
+        }
+    };
+    let given = v.give_clock(m, &json!({"port": at.port(), "key": key, "twins": name})).await?;
+    if given {
+        eprintln!("uchron: virtax starts the clock helper in {}, which answers nobody but this gate", m.name);
+    }
+    Ok((Some(key), given))
 }
 
 async fn stop_signal() {

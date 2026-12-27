@@ -717,6 +717,12 @@ impl Twin {
         }
     }
 
+    /// Asks its clock as this one is asked, of a machine with the same helper in it.
+    pub fn told_the_time_like(mut self, clock: &Clock) -> Self {
+        self.clock = clock.like(self.addr.ip(), 1);
+        self
+    }
+
     /// Twins of one machine learn from each other that its application works on after it answered.
     pub fn sharing(mut self, late: &Arc<Late>, in_step: u64) -> Self {
         self.late = late.clone();
@@ -2454,7 +2460,7 @@ impl Twin {
 
     /// The machine as the gate's upstream, with the tokens it gave in place of the earlier machine's.
     pub fn upstream(&self) -> Arc<Upstream> {
-        let clock = Clock::new(SocketAddr::new(self.addr.ip(), self.clock.port()), 4);
+        let clock = self.clock.like(self.addr.ip(), 4);
         let up = Upstream::new(self.name.clone(), self.id.clone(), self.addr, clock);
         *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = self.tokens();
         Arc::new(up)

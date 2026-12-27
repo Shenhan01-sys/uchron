@@ -5,6 +5,7 @@ set -euo pipefail
 releases=https://storage.googleapis.com/virtax-releases
 version=${VIRTAX_VERSION:-0.1.22}
 work=${LAB_DIR:-$HOME/virtax-lab}
+here=$(cd "$(dirname "$0")" && pwd)
 arch=$(uname -m)
 
 pool=${POOL_SIZE:-12GiB}
@@ -55,6 +56,7 @@ if [ ! -f cluster.toml ]; then
   sed -i -e "s/ubuntu@192\.0\.2\.10/$USER@$addr/" -e "s/192\.0\.2\.10/$addr/g" \
     -e "s/^version = \"latest\"/version = \"$version\"/" -e "s/^outside = .*/outside = \"$card\"/" -e "s/^size = .*/size = \"$pool\"/" cluster.toml
 fi
+[ -z "${OFFER_CLOCK:-}" ] || "$here/offer-clock.sh" before-up
 "./$installer" up cluster.toml
 curl -fsSL "$releases/install-vx.sh" | VIRTAX_VERSION=$version sh
 

@@ -1392,6 +1392,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "uchron-guest"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "serde_json",
+ "tokio",
+ "uchron-clock",
+]
+
+[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
