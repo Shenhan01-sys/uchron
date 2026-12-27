@@ -452,7 +452,8 @@ impl<C: Cradle> Search<'_, C> {
         self.twins += 1;
         let point = self.halfway.as_ref().unwrap_or(&path.point).clone();
         let spare = spared.iter().map(|no| Rule::No(*no)).collect();
-        let mut twin = self.cradle.twin(&point).await?.sparing(spare);
+        // Nothing is held against what it answers on the way, whatever becomes of a write: nobody will ever visit it.
+        let mut twin = self.cradle.twin(&point).await?.sparing(spare).passing_on(true);
         let walked = self.steps(&mut twin, &point, path, spared, every).await;
         self.cradle.clear(&twin).await;
         walked
@@ -469,13 +470,10 @@ impl<C: Cradle> Search<'_, C> {
         let Path { question, from, .. } = path;
         twin.ready().await?;
         let began = Instant::now();
-        // As fast as any twin at first, and then one after the other, for only so can it stop behind each of them.
-        let near = self.tail.lock().await.cut(point.next, *from);
-        if near <= *from {
-            twin.catch_up(self.tail, near).await?;
-        }
-        twin.pass_on_from_here();
         twin.catch_up(self.tail, *from).await?;
+        if began.elapsed() >= self.long {
+            say(self.to, format!("the twin is at request {from} after {} s", began.elapsed().as_secs()));
+        }
         let at = if *from > point.next { self.record(from - 1).await?.t0 } else { point.at };
         if self.halfway.is_none() && began.elapsed() >= self.long {
             self.halfway = self.cradle.halfway(twin, point, at).await;
