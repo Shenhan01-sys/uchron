@@ -22,6 +22,8 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(5);
+/// The same while the gate is shut.
+const AT_ONCE: Duration = Duration::from_secs(2);
 /// The year 2200. No clock that can be believed tells a later time.
 const LAST: f64 = 7_258_118_400.0;
 /// No answer is longer.
@@ -112,30 +114,45 @@ impl Clock {
         join_all(self.all().map(|clock| clock.ask(if begins { "P 1" } else { "P 0" }))).await;
     }
 
+    /// The same as [`Clock::read`], and [`Clock::point`], for visitors who wait for it. A helper that says nothing, in a
+    /// machine that somebody broke into, holds them up only so long.
+    pub async fn read_at_once(&self) -> Option<f64> {
+        timeout(AT_ONCE, self.read()).await.ok()?.ok()
+    }
+
+    pub async fn point_at_once(&self, begins: bool) {
+        let _ = timeout(AT_ONCE, self.point(begins)).await;
+    }
+
     async fn ask(&self, line: &str) -> io::Result<String> {
         let mut slot = self.lines[self.next.fetch_add(1, Ordering::Relaxed) % self.lines.len()].lock().await;
         let mut last = io::Error::from(io::ErrorKind::NotConnected);
         for _ in 0..2 {
-            if slot.is_none() {
-                let s = timeout(WAIT, TcpStream::connect(self.addr))
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-                let _ = s.set_nodelay(true);
-                let mut s = BufStream::new(s);
-                if let Some(key) = &self.key {
-                    s.write_all(format!("K {key}\n").as_bytes()).await?; // goes out with the first question
+            // Taken out while it is asked: when nobody waits for the answer any more, nobody else shall read it as theirs.
+            let mut s = match slot.take() {
+                Some(s) => s,
+                None => self.line().await?,
+            };
+            match timeout(WAIT, exchange(&mut s, line)).await {
+                Ok(Ok(answer)) => {
+                    *slot = Some(s);
+                    return Ok(answer);
                 }
-                *slot = Some(s);
-            }
-            let Some(s) = slot.as_mut() else { continue };
-            match timeout(WAIT, exchange(s, line)).await {
-                Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) => last = e,
                 Err(_) => last = io::ErrorKind::TimedOut.into(),
             }
-            *slot = None; // a broken line is made again, once
         }
         Err(last)
+    }
+
+    async fn line(&self) -> io::Result<BufStream<TcpStream>> {
+        let s = timeout(WAIT, TcpStream::connect(self.addr)).await.map_err(|_| io::ErrorKind::TimedOut)??;
+        let _ = s.set_nodelay(true);
+        let mut s = BufStream::new(s);
+        if let Some(key) = &self.key {
+            s.write_all(format!("K {key}\n").as_bytes()).await?; // goes out with the first question
+        }
+        Ok(s)
     }
 }
 
@@ -197,6 +214,33 @@ mod tests {
         both.point(true).await;
         assert_eq!(*by_db.lock().unwrap(), ["K secret", "B 0", "L 9.500000", "P 1"]);
         assert!(by_shop.lock().unwrap().ends_with(&["L 9.500000".into(), "P 1".into()]));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_says_nothing_holds_nobody_up_for_long_and_is_not_heard_too_late() {
+        let at = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clock = Clock::new(at.local_addr().unwrap(), 1);
+        tokio::spawn(async move {
+            let mut turn = 0;
+            while let Ok((s, _)) = at.accept().await {
+                turn += 1;
+                tokio::spawn(async move {
+                    // The first one answers when nobody waits any more.
+                    tokio::time::sleep(if turn == 1 { AT_ONCE + Duration::from_millis(200) } else { Duration::ZERO })
+                        .await;
+                    let mut s = BufStream::new(s);
+                    while s.read_line(&mut String::new()).await.is_ok_and(|n| n > 0) {
+                        let _ = s.write_all(format!("{turn}.0\n").as_bytes()).await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+        let began = std::time::Instant::now();
+        assert_eq!(clock.read_at_once().await, None);
+        assert!(began.elapsed() < AT_ONCE * 2, "{:?}", began.elapsed());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(clock.read_at_once().await, Some(2.0), "what the first one said too late is nobody's answer");
     }
 
     #[tokio::test]

@@ -798,10 +798,15 @@ impl Flow {
     async fn take(&self, own: bool) -> Res<Point> {
         // Asked only now: a swap may have put another machine there while the gate was still open.
         let (up, next) = (self.gate.upstream(), self.gate.next_number());
-        let at = up.clock.read().await.unwrap_or_else(|_| gate::now());
-        up.clock.point(true).await;
+        let told = up.clock.read_at_once().await;
+        let at = told.unwrap_or_else(gate::now);
+        if told.is_some() {
+            up.clock.point_at_once(true).await;
+        }
         let id = self.virt.capture(&up.id, &format!("{}-point-{next}", self.name)).await;
-        up.clock.point(false).await;
+        if told.is_some() {
+            up.clock.point_at_once(false).await;
+        }
         let id = id?;
         if let Err(e) = self.gate.journal().point(&id, next, at, own) {
             let _ = self.virt.forget(&id).await; // nobody could ever tell what it holds
