@@ -333,7 +333,12 @@ impl Clock {
                     }
                 }
                 (Some("P"), Some(Ok(on))) => {
-                    self.lock().point = (on > 0.0).then(Instant::now);
+                    let mut held = self.lock();
+                    held.point = (on > 0.0).then(Instant::now);
+                    // Who hears that the point was taken is the machine itself, and no twin: only its pause was long.
+                    if let Some((_, leap)) = held.until.filter(|_| on <= 0.0) {
+                        let _ = (self.set)(held.forward(leap, Instant::now()));
+                    }
                     "ok\n".to_string()
                 }
                 // A gate that has a key, at a helper that was given none.
@@ -560,6 +565,18 @@ mod tests {
                 false => assert!(held.is_none() && now >= 900_000.0, "{held:?} {now}"),
             }
         }
+        // The machine itself may stand still for longer than a moment while its point is taken.
+        WALL.take();
+        let (clock, start) = (walled(), Instant::now());
+        wall(500.0);
+        clock.tick(start);
+        assert_eq!(says_here(&clock, "P 1\n"), "ok\n");
+        wall(503.0);
+        clock.tick(start + WATCH_EVERY);
+        assert_eq!(clock.lock().at, Some(500.0), "it cannot know yet that it is no twin");
+        assert_eq!(says_here(&clock, "P 0\n"), "ok\n");
+        let (held, now) = (clock.lock().at, WALL.with_borrow(|wall| wall.0));
+        assert!(held.is_none() && (503.0..504.0).contains(&now), "{held:?} {now}");
         // The machine itself goes on, and when it sleeps for a week later, its clock is none of ours.
         WALL.take();
         let (clock, start) = (walled(), Instant::now());
