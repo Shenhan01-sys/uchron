@@ -29,7 +29,10 @@ be judged within 20 seconds, nothing is swapped and the machine goes on. In an e
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
-20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
+20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time. On
+27 December it was not, in one history out of 500: a second had turned while the application was at a write, and codes
+made of that second went unchecked. A patch that spoils nothing else could have gone in. Now a second turns on purpose in
+a third of these histories, and that has a round of its own.
 
 The rounds failed often on the way there, and what each failure taught is in the commits.
 
@@ -46,6 +49,8 @@ working in it:
   visitors, two when two did it, one that only opened a link, and an honest author when it was one;
 - four patches after a break-in whose request is known: one that does nothing, one that says no and does it all the
   same, and one that breaks pages must be refused, the right one swapped in;
+- a receipt that the shop makes right before a second is over, and hands out right behind that: a patch that spoils only
+  receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
 - the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
