@@ -68,6 +68,7 @@ lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62
 
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
-out: whoever broke into it may still be there. `undo` passes on to it every request since the swap, once each, and stops
+out: whoever broke into it may still be there. When virtax does not take that order, the swap stands all the same, and the
+report begins with it: shut that machine in by hand, or let go of it with `uchron keep`. `undo` passes on to it every request since the swap, once each, and stops
 with everything as it was when it does not take a write. When it does not even say whether it took one, somebody has to
 look, for it is never given the same write twice.

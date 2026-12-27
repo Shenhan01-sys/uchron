@@ -9,9 +9,10 @@ every round on a new one. On 27 December it ran each of 21 kinds of rounds three
 the log of each, and what each said at its end is in [`results/`](../results). The code is that of
 [`86c7c4e`](https://github.com/Shenhan01-sys/uchron/commit/86c7c4e), on virtax 0.1.23.
 
-The applications had promised to keep 3,042 tasks, issues and commits. None was lost and none doubled, while 69 machines
-were swapped underneath them. In each of their 129 tries to patch, the unpatched twin showed that the replay could be
-trusted.
+The applications had promised to keep 3,042 tasks, issues, commits and orders. None was lost and none doubled. By the
+reports that the rounds left behind, patched machines took over 69 times, and in each of 129 tries to patch the
+unpatched twin showed that the replay could be trusted. Tries on a journal that we had falsified on purpose are not
+among them: what became of those is in the results of the rounds called tamper.
 
 One goal we had set beforehand was not reached, though no round fails by it. Replaying requests side by side, as they
 came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.04 to 1.10 times as
@@ -91,7 +92,7 @@ publish no way into the real store.) People go on buying. Then, while they do:
 
 - a patch that closes the hole, but after which nobody can pay any more, is refused;
 - the right patch goes in from before the prices were changed. Afterwards every price is what it was, and every order that
-  anybody was promised is there, once, with the things they bought, at the price it would have had.
+  anybody was promised is there, once, with the things they bought, and none of those 300 things was sold at 1.00.
 
 | Requests, and a second | Orders promised | Replayed into each twin | Taken for the patch, all in all | Visitors waited for the swap | Slowest answer |
 |---|---|---|---|---|---|
@@ -103,7 +104,11 @@ These are three runs in a row, of 8 to 11 minutes each, all on 27 December, in a
 16 processors. Of 173 orders none was lost and none doubled, and no request failed. Going back to a backup from the same
 moment would have lost 40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. In
 the second run the witness told other prices than the store on nine pages: it had put a list away for the next visitor a
-moment earlier. Asked again, the two agreed, and nobody had to wait for that. These runs are of an earlier commit, [`30389c2`](https://github.com/Shenhan01-sys/uchron/commit/30389c2).
+moment earlier. Asked again, the two agreed, and nobody had to wait for that. These runs are of an earlier commit, [`ea63b61`](https://github.com/Shenhan01-sys/uchron/commit/ea63b61).
+
+Two things about that pace. It is the mean of the whole day; in the first ten seconds, while people were still coming in, it
+was under 50 a second. And we had wanted 40 of every 100 requests to be for pages that the store itself makes. There were
+14: the others were for pictures and styles, as in a real store, and those are easy to serve.
 
 What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
 the history that goes on nobody ever changed it. The journal knows who they are.
@@ -111,13 +116,13 @@ the history that goes on nobody ever changed it. The journal knows who they are.
 ## Who did it, among fifty thousand requests
 
 The same store, the same 300 shoppers, and this time nobody knows the number of the request. Somebody sees $1.00 on a price
-tag and asks [`uchron blame`](blame.md). In the last of three such runs on that machine, 50,108 requests had come since the point, at 121 a
-second, and went on coming.
+tag and asks [`uchron blame`](blame.md). In the last of three such runs on that machine, 50,108 requests had come between the point and the first
+page with that price, at 122 a second, and they went on coming.
 
 - The page was clean in one answer and not in the next one anybody got, 195 requests later.
-- On the way there a twin heard 573 of 49,913 requests again. The others wrote nothing, and nobody needed later what they told.
+- Of the 49,913 requests on the way there, 573 were picked for a twin to hear again. The others wrote nothing, and nobody needed later what they told.
 - Of the 195, two may write. A twin without the second of them never came to show the text. It was the right one.
 - All of it took **36.5 seconds**.
 
 The first of the three had found the right one as well, but its twin lived through everything, and it took 281 seconds. That
-is why a twin now hears only what matters. The series above does the same with 60 shoppers, on GitHub's servers.
+is why a twin now hears only what matters. The second took longer than the 60 seconds we had set for it. The series above does the same with 60 shoppers, on GitHub's servers.
