@@ -38,18 +38,40 @@ On an empty server with eight processors all of it took five to six and a half m
 ## On a machine of your own
 
 Uchron runs on the host, or anywhere that reaches the machine's address and virtax's API. The machine must answer plain
-HTTP, and needs one small program of ours running in it, the clock helper:
+HTTP, and needs one small program of ours running in it, the clock helper. The best way to get it there is to let virtax
+do it. Whoever runs the cluster offers it once, as a [guest service](https://docs.virtax.dev/setup/services.md):
+
+```toml
+[[cluster.guest_services]]
+name = "uchron-clock"
+image = "registry.example.com/uchron/clock:1"   # uchron-guest, built for musl; lab/offer-clock.sh does all of this
+command = ["/uchron-guest"]
+hooks = []
+```
+
+```console
+$ export VIRTAX_API=… VIRTAX_API_KEY=…                    # the same two that vx reads
+$ uchron watch shop --listen 0.0.0.0:8080                 # shop is the machine's name; a port below 1024 needs root
+uchron: virtax starts the clock helper in shop, which answers nobody but this gate
+```
+
+`watch` asks virtax to run it in the machine, with a key that it draws, and nobody who cannot say the key hears a word from
+it. virtax starts it again should it end, and nothing in the machine sees it, not even root. A twin is born with it and
+its key. For virtax sets the clock of a machine that carries on from a point to today, and the helper sets it back
+within 5 ms: so no job in a twin of last Tuesday ever finds that a week has gone by.
+
+Without that, or in an `efi` machine, which takes no guest services, put it in by hand:
 
 ```console
 $ cargo build --release                                   # uchron and uchron-clock, in target/release
-$ export VIRTAX_API=… VIRTAX_API_KEY=…                    # the same two that vx reads
 $ vx machine fs write "$ID" /usr/local/bin/uchron-clock --input target/release/uchron-clock --mode 755
-$ vx machine exec "$ID" -- setsid -f /usr/local/bin/uchron-clock
-$ target/release/uchron watch shop --listen 0.0.0.0:8080  # shop is the machine's name; a port below 1024 needs root
+$ vx machine fs write "$ID" /root/clock-key --input clock-key --mode 600
+$ vx machine exec "$ID" -- setsid -f /usr/local/bin/uchron-clock --key-file /root/clock-key
+$ uchron watch shop --listen 0.0.0.0:8080 --clock-key clock-key
 ```
 
-Let nothing else reach the machine. What comes in past the gate is not in the journal, and will be missing after a swap;
-and whoever reaches port 9 can set the machine's clock.
+Without a key whoever reaches port 9 can set the machine's clock. And let nothing but the gate reach the machine at all:
+what comes in past it is not in the journal, and will be missing after a swap.
 
 Two things `watch` cannot see for itself. Some applications write when a page is merely opened: OpenCart saves an order
 that way. `--writes path:/index.php?route=checkout` names such pages, and they are treated as the writes they are. And
@@ -180,7 +202,10 @@ often as you like. No part of virtax is changed. Uchron is a client of its API, 
 - **Commands and files into a running machine**, which is how a patch gets into a twin that can download nothing.
 - **The state of the pool**, so that points never fill it.
 
-One thing of ours is in the machine: the clock helper. A twin of last Tuesday has to live through last Tuesday
+- **A guest service**, which is how the clock helper gets into a machine, is kept running, and learns that it woke up in a
+  twin: its machine's id is another one, and its machine's name is a twin's.
+
+One thing of ours is in the machine: that clock helper. A twin of last Tuesday has to live through last Tuesday
 again, so its clock is held at the moment each request came in, and sessions, dates and numbers drawn from the time come
 out as they did. It is never held in the last tenth of a second: a commit's hash is made of the second it was written
 in, and two twins must not write two. The moment is read from the machine, not from the gate, because a capture moves a

@@ -23,6 +23,7 @@ $ python3 lab/round.py past   # an intruder came first: the patch, put in from a
 $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, one that breaks pages, and the right one
 $ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
+$ lab/offer-clock.sh && python3 lab/service.py  # virtax puts the clock helper in, and nobody but the gate can use it
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
 $ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed, twice: the journal must survive
 $ python3 lab/tamper.py       # somebody changed the journal: a write must be noticed and refused, a page named in the report
@@ -32,6 +33,9 @@ $ python3 lab/points.py many     # eighty points in a row, of which only a few s
 $ python3 lab/speed.py        # how fast twins catch up with ten requests a second and more
 $ python3 lab/gate.py         # what the gate costs on an ordinary day
 ```
+
+With `LAB_CLOCK=service` before any of these, once the cluster offers the clock helper, virtax runs it in that round as well,
+instead of the one that `setup.sh` puts into the machine by hand.
 
 The same for another application, in another language and with another kind of database, that uchron was not made with
 in mind:
