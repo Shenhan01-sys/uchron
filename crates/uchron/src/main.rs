@@ -26,6 +26,7 @@ mod rules;
 mod secrets;
 mod serving;
 mod twin;
+mod updates;
 mod virt;
 mod ways;
 
@@ -56,11 +57,12 @@ usage:
                          [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
-  uchron audit <machine> --updates FOLDER [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
+  uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
                          [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json]
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
+  uchron updates <machine> --into FOLDER [--in MACHINE] [--json]
   uchron hold <machine> --for MS
   uchron status <machine>
   uchron version
@@ -123,14 +125,21 @@ attack and what it did, may run commands on a copy nobody patched, and gets a re
 touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
 with the command by which a person puts it in.
 
-audit tells what would have been otherwise, had the packages in FOLDER (.deb files) been in since a day ago, or since
---from. It puts them into a twin, sends every request since again, and looks for the few requests that everything else
-follows from. It never swaps: it ends with a report, and with the command that puts them in. Whoever wants something else
-of the gate meanwhile goes first, and then the audit is over, so it can run every night. An update does nothing until what
-runs the old code is started again. Where systemd runs the services audit does that by itself, and elsewhere --restart is
-the command for it. When something still runs the old code, there is no verdict. audit exits with 0 when no answer would
-have been otherwise, with 3 when there is something to look at, and with 1 when it could not tell. --agent asks an agent, as
-mend does, what it makes of the requests that all of it began with: its opinion stands below the verdict and changes nothing.
+audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
+since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
+every request since again, and looks for the few requests that everything else follows from. When several updates change
+more than that, it tells which of them it is. It never swaps: it ends with a report, and with the command that puts them
+in. Whoever wants something else of the gate meanwhile goes first, and then the audit is over, so it can run every
+night. An update does nothing until what runs the old code is started again. Where systemd runs the services audit does
+that by itself, and elsewhere --restart is the command for it. When something still runs the old code, there is no
+verdict. audit exits with 0 when no answer would have been otherwise, with 3 when there is something to look at, and
+with 1 when it could not tell. --agent asks an agent, as mend does, what it makes of the requests that all of it began
+with: its opinion stands below the verdict and changes nothing.
+
+updates fills FOLDER with the security updates that the machine lacks, each file checked against the archive's signed list,
+and an updates.json that tells what they are. It is for Ubuntu and Debian. A twin of the newest point is asked, not the
+machine, and this computer fetches the files with curl, from the addresses the machine uses. When a list cannot be
+fetched or believed, or is older than two weeks, it exits with 1, for then nobody can tell what is missing.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks. Two more say what an
@@ -283,6 +292,7 @@ async fn main() {
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
         Some("audit") => audit(rest).await,
+        Some("updates") => updates(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest),
         Some("points") => list(rest).await,
@@ -788,21 +798,44 @@ async fn mend(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+async fn gathered(ask: &updates::Ask<'_>) -> Res<Value> {
+    tokio::select! {
+        v = updates::gather(ask, &|said| eprintln!("uchron: {said}")) => v,
+        _ = tokio::signal::ctrl_c() => Err("it was interrupted, and nothing of it is kept".into()),
+    }
+}
+
+/// Fetches what the machine lacks now. The files stay for the command that puts them in, until the next audit fetches anew.
+async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path) -> Res<PathBuf> {
+    let (next, folder) = (audits.join(format!("next-{}", std::process::id())), audits.join("updates"));
+    let ask = updates::Ask { socket: &data.join("control.sock"), inside, into: &next };
+    gathered(&ask).await?;
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    }
+    std::fs::rename(&next, &folder)?;
+    Ok(folder)
+}
+
 /// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
 async fn audit(raw: &[String]) -> Res<()> {
     let known = ["updates", "restart", "from", "accept", "agent", "looks", "in", "at-once", "json"];
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
-    let folder = a.flag("updates").ok_or("audit needs --updates FOLDER, with the .deb files of the updates in it")?;
-    let updates = audit::updates(Path::new(folder))?;
     let data = a.data(machine);
-    let mut line = control::Line::open(&data.join("control.sock")).await?;
     let mut ask = asking(&a)?;
+    let audits = data.join("audits");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&audits)?;
+    let updates = match a.flag("updates") {
+        Some(folder) => audit::updates(Path::new(folder))?,
+        None => audit::updates(&newest_updates(&data, a.flag("in"), &audits).await?)?,
+    };
+    let mut line = control::Line::open(&data.join("control.sock")).await?;
     if a.flag("from").is_none() {
         let points = line.ask("points", |_| ()).await?;
         ask["from"] = json!(audit::start(&points, gate::now())?);
     }
-    let dir = data.join("audits").join(format!("{:.0}", gate::now()));
+    let dir = audits.join(format!("{:.0}", gate::now()));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let script = std::fs::canonicalize(&dir)?.join(audit::SCRIPT_NAME);
     std::fs::write(&script, audit::SCRIPT)?;
@@ -841,6 +874,17 @@ async fn audit(raw: &[String]) -> Res<()> {
         false => println!("\n{}", audit::text(machine, &r, &began)),
     }
     std::process::exit(audit::exit(&r));
+}
+
+/// Fills a folder with the security updates that the machine lacks.
+async fn updates(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &["into", "in", "json"], 1, false)?;
+    let socket = a.data(a.word(0, "machine")?).join("control.sock");
+    let into = Path::new(a.flag("into").ok_or("updates needs --into FOLDER, one that is not there yet")?);
+    let ask = updates::Ask { socket: &socket, inside: a.flag("in"), into };
+    let v = gathered(&ask).await?;
+    println!("{}", if a.flag("json").is_some() { v.to_string() } else { updates::text(&v, into) });
+    Ok(())
 }
 
 #[cfg(test)]

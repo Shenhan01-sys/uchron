@@ -25,6 +25,8 @@ $ python3 lab/turn.py         # a second turns while the shop makes a receipt: a
 $ python3 lab/warm.py         # a shop with a lot in memory, its first point, and then one every two seconds
 $ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
+$ python3 lab/audit.py        # what would have been otherwise, had an update been in: an unused hole, a used one, and a bad update
+$ python3 lab/updates.py      # which security updates the shop lacks, and one letter changed on the way from the archive
 $ lab/offer-clock.sh && python3 lab/service.py  # virtax puts the clock helper in, and nobody but the gate can use it
 $ python3 lab/restart.py      # a gate stopped and started again: points, logins, the swap and undo must stay good
 $ python3 lab/outage.py       # the web server goes away for a while, and the gate is killed, twice: the journal must survive

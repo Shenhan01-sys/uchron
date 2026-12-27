@@ -82,13 +82,13 @@ def untouched(shop):
 
 def audit(folder, *how, restart="shop-restart"):
     """One audit as somebody reads it, and what it left for programs."""
-    command = [str(UCHRON), "audit", SHOP, "--data", str(DATA), "--updates", str(folder), *how, *(["--restart", restart] if restart else [])]
+    command = [str(UCHRON), "audit", SHOP, "--data", str(DATA), *(["--updates", str(folder)] if folder else []), *how, *(["--restart", restart] if restart else [])]
     began = time.time()
     done = subprocess.run(command, capture_output=True, text=True, timeout=1100)
     print(done.stderr[-3000:], done.stdout, flush=True)
     kept = sorted((DATA / "audits").glob("*/audit.json"), key=lambda f: int(f.parent.name))
     r = json.loads(kept[-1].read_text()) if kept and kept[-1].stat().st_mtime >= began else {"error": done.stderr[-300:]}
-    log(f"{folder.name}: {r.get('verdict') or r.get('error')} after {len(r.get('runs', []))} rehearsals in {time.time() - began:.0f} s")
+    log(f"{folder.name if folder else 'whatever is missing'}: {r.get('verdict') or r.get('error')} after {len(r.get('runs', []))} rehearsals in {time.time() - began:.0f} s")
     return r | {"exit": done.returncode, "text": done.stdout, "seconds": time.time() - began}
 
 
@@ -134,6 +134,8 @@ def play(seed):
         told["with an agent"] = audit(tools, "--agent", shlex.join([sys.executable, str(LAB / "opinion.py")]))
         heard = [f.read_text() for f in sorted((DATA / "audits").glob("*/*-told.txt"))]
         told["three"] = audit(three)
+        # And as somebody has it run every night: it finds out by itself what is missing. That is Ubuntu's of today.
+        told["by itself"] = audit(None)
         given_away = sorted(s for s in secrets() if any(s in text for text in heard))
         after, status_after = untouched(shop), uchron("status")
         came = [r["no"] for r in uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or []]
@@ -190,6 +192,8 @@ def play(seed):
             and parts == {"nginx-common, nginx 1.24.0-2ubuntu7.16": "breaks", "shop-odds 2.0": "put in", "shop-tools 1.1": "look"},
         "N5b the line puts in the others, from before the intruder": all(w in line_of_three for w in ("shop-odds", "shop-tools", f" --attack {came[0] if came else '?'} "))
             and "nginx" not in line_of_three,
+        "without a folder it gets what is missing, and has a verdict on it": any(u.startswith("nginx 1.24.0-2ubuntu") for u in told["by itself"].get("updates", []))
+            and verdict["by itself"] in ("put in", "look", "changes", "breaks") and told["by itself"]["exit"] in (0, 3),
         "N12 no audit took more than three minutes": max(r["seconds"] for r in told.values()) < 180,
         "N6 what follows from the intruder leads to the intruder alone": verdict["used"] == "look" and told["used"]["exit"] == 3
             and len(came) == 1 and told["used"]["roots"] == came and told["used"]["changed"] > 1,
@@ -214,7 +218,7 @@ def play(seed):
     }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
-        "slowest_request_s": slowest, "parts": told["three"].get("parts"), "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
+        "slowest_request_s": slowest, "missing": told["by itself"].get("updates"), "left_out": told["by itself"].get("left_out"), "parts": told["three"].get("parts"), "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
         "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left}
 
 

@@ -2,6 +2,8 @@
 //! line. A command that takes a while sends `{"say": ...}` lines as it goes; the last line is the answer. Only the
 //! gate's owner may use it.
 
+mod bench;
+
 use crate::{
     Res,
     flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Start},
@@ -66,7 +68,10 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 status
             }
             ("hold", _) => hold(&gate, rest).await,
-            ("point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "undo" | "keep", None) => {
+            (
+                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep",
+                None,
+            ) => {
                 json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"})
             }
@@ -79,6 +84,10 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
             ("rehearse", Some(flow)) => {
                 rehearse(flow, rest, &mut lines, &mut wr).await.unwrap_or_else(|e| json!({"error": e.to_string()}))
             }
+            ("bench", Some(flow)) => match bench::bench(flow, rest, &mut lines, &mut wr).await {
+                Ok(()) => return Ok(()),
+                Err(e) => json!({"error": e.to_string()}),
+            },
             ("point" | "patch" | "blame" | "undo" | "keep", Some(flow)) => {
                 long(flow.clone(), word, rest, &mut wr).await
             }

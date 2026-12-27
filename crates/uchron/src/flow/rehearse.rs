@@ -1,4 +1,4 @@
-//! A rehearsal nobody waits for, such as one of the night: whoever wants something else of this gate goes first. Whoever
+//! A rehearsal nobody waits for, such as one of the night, and a bench: whoever wants something else of this gate goes first. Whoever
 //! finds out about a break-in at three in the morning must not hear that a job is running.
 
 use super::{BUSY, Flow, PatchAsk, Say};
@@ -57,14 +57,15 @@ impl Flow {
         if ask.swap {
             return Err("a rehearsal swaps nothing".into());
         }
-        self.giving_way(slot, self.patched(ask, to)).await
-    }
-
-    async fn giving_way<T>(self: &Arc<Self>, slot: Slot, work: impl Future<Output = Res<T>>) -> Res<T> {
         let work = async {
             let _points = self.points.lock().await;
-            work.await
+            self.patched(ask, to).await
         };
+        self.giving_way(slot, work).await
+    }
+
+    /// What the work comes to, unless somebody else wants the turn meanwhile. Then it is dropped, with its twins.
+    pub async fn giving_way<T>(self: &Arc<Self>, slot: Slot, work: impl Future<Output = Res<T>>) -> Res<T> {
         if let Some(done) = unless(&slot.wanted, work).await {
             return done;
         }
@@ -104,7 +105,13 @@ mod tests {
         let slot = flow.opened(flow.one.clone().try_lock_owned().unwrap());
         let rehearsal = tokio::spawn({
             let flow = flow.clone();
-            async move { flow.giving_way(slot, std::future::pending::<Res<()>>()).await.map_err(|e| e.to_string()) }
+            async move {
+                let work = async {
+                    let _points = flow.points.lock().await;
+                    std::future::pending::<Res<()>>().await
+                };
+                flow.giving_way(slot, work).await.map_err(|e| e.to_string())
+            }
         });
         while flow.points.try_lock().is_ok() {
             tokio::time::sleep(Duration::from_millis(1)).await;
