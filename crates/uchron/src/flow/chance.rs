@@ -10,7 +10,8 @@
 //! whether it may go in. It is told in which order the shop did its work, and uchron is not. Uchron has to come to the
 //! same, through a gate, a journal, three twins and the judge. Only virtax is left out.
 //!
-//! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, `UCHRON_HISTORY=17` one again.
+//! `UCHRON_HISTORIES=500 cargo test --release chance -- --nocapture` plays five hundred, from the one that
+//! `UCHRON_FIRST` names, and `UCHRON_HISTORY=17` one again.
 
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -884,7 +885,7 @@ async fn uchron_judges_histories_drawn_by_lot_as_the_key_does() {
     let given = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
     let seeds: Vec<u64> = match given("UCHRON_HISTORY") {
         Some(one) => vec![one],
-        None => (1..=given("UCHRON_HISTORIES").unwrap_or(24)).collect(),
+        None => (given("UCHRON_FIRST").unwrap_or(1)..).take(given("UCHRON_HISTORIES").unwrap_or(24) as usize).collect(),
     };
     let began = Instant::now();
     assert!(gate::open_files() > 4096, "every history takes a hundred");
