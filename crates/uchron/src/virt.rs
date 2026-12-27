@@ -134,6 +134,12 @@ pub fn there(points: &HashSet<String>, id: &str) -> bool {
     each(id).all(|point| points.contains(point))
 }
 
+/// The addresses the machines had at the point and that none of the twins has now. An address goes to somebody else once
+/// its machine is gone, and that may be one of the twins: it must stay the way to that one.
+fn given_up(old: &[String], now: &[IpAddr]) -> impl Iterator<Item = IpAddr> {
+    old.iter().filter_map(|a| a.split('/').next()?.parse().ok()).filter(|ip| !now.contains(ip))
+}
+
 /// A twin as virtax made it.
 pub struct Born {
     pub id: String,
@@ -422,7 +428,7 @@ impl Virt {
         let id = alive.iter().map(|b| b.id.as_str()).collect::<Vec<_>>().join(AND);
         let why = match dead.into_iter().find_map(Result::err) {
             Some(why) => why,
-            None => match self.hang_up(&id, &points).await {
+            None => match self.hang_up(&id, &points, &alive).await {
                 Ok(()) => {
                     let shut_in = alive.iter().all(|b| b.shut_in);
                     let mut all = alive.into_iter().map(|b| b.ip);
@@ -443,7 +449,7 @@ impl Virt {
     /// address that nobody has on the new network. Whoever waits for an answer there waits for minutes. So each of them
     /// gets the old addresses itself: there nobody knows of these connections, which ends them at once, and the
     /// application connects anew, to a name.
-    async fn hang_up(&self, machines: &str, points: &[&str]) -> Res<()> {
+    async fn hang_up(&self, machines: &str, points: &[&str], born: &[Born]) -> Res<()> {
         if points.len() < 2 {
             return Ok(());
         }
@@ -453,8 +459,12 @@ impl Virt {
                 .await?;
             old.extend(p.shape.nets().filter_map(|n| n.address.clone()));
         }
-        let old: Vec<IpAddr> = old.iter().filter_map(|a| a.split('/').next()?.parse().ok()).collect();
-        let add = old.iter().map(|ip| format!("ip address add {ip} dev lo")).collect::<Vec<_>>().join("; ");
+        let now: Vec<IpAddr> = born.iter().map(|b| b.ip).collect();
+        let add: Vec<String> = given_up(&old, &now).map(|ip| format!("ip address add {ip} dev lo")).collect();
+        if add.is_empty() {
+            return Ok(());
+        }
+        let add = add.join("; ");
         for (code, said) in
             join_all(each(machines).map(|m| self.exec(m, &add, None))).await.into_iter().collect::<Res<Vec<_>>>()?
         {
@@ -631,6 +641,18 @@ mod tests {
         // A gate that starts again finds the old ones shut in, and reads what they had from those in their place.
         let now = vec![way(0, "eth0", true), way(1, "eth0", false)];
         assert_eq!(open_as(shut(&was), &now), [way(0, "eth0", true), way(0, "eth1", false), way(1, "lan", false)]);
+    }
+
+    #[test]
+    fn an_address_that_one_of_the_twins_has_now_is_not_taken_from_it() {
+        let old = ["10.64.0.2/32".to_string(), "10.64.0.3".to_string(), "nowhere".to_string()];
+        let given_up = |now: [&str; 2]| {
+            let now = now.map(|ip| ip.parse().unwrap());
+            super::given_up(&old, &now).map(|ip| ip.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(given_up(["10.64.0.6", "10.64.0.7"]), ["10.64.0.2", "10.64.0.3"]);
+        // The machines of the point are gone, and the twin of the shop got the address that the database had.
+        assert_eq!(given_up(["10.64.0.3", "10.64.0.7"]), ["10.64.0.2"]);
     }
 
     #[test]
