@@ -35,38 +35,72 @@ fn at_work(stat: &str) -> bool {
     state == Some("R") && flags.is_some_and(|flags| flags & KERNEL == 0)
 }
 
-/// From now on this thread runs before the application's, and before those that are let go first. It sleeps nearly all
-/// the time. Without the right to, it does as well as it can.
-pub fn before_others() {
-    schedule(0, REAL_TIME, 2);
-}
-
-/// Has these threads run before everybody else, but not before this one, or no longer.
-pub fn go_first(tids: &[i32], first: bool) {
-    for tid in tids {
-        match first {
-            // Whatever they start meanwhile gets no such right.
-            true => schedule(*tid, REAL_TIME | RESET_ON_FORK, 1),
-            false => schedule(*tid, 0, 0),
-        }
-    }
+/// How often this thread waited for something of its own accord, such as a disk, an answer or a lock.
+pub fn waited(tid: i32) -> Option<u64> {
+    let said = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    said.lines().find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse().ok()
 }
 
 const REAL_TIME: i32 = 1;
 const RESET_ON_FORK: i32 = 0x4000_0000;
 
+/// From now on this thread runs before the application's, and before one that is let go first. It sleeps nearly all the
+/// time, and whatever it starts has no such right. Tells whether that is so.
+pub fn before_others() -> bool {
+    schedule(0, REAL_TIME | RESET_ON_FORK, 2)
+}
+
+/// A thread that runs before everybody else but this one, until this is dropped.
+pub struct First {
+    tid: i32,
+    /// How it was scheduled before. Whoever ran before others already is let be.
+    was: Option<i32>,
+}
+
+impl First {
+    pub fn new(tid: i32) -> Self {
+        const FAIR: [i32; 3] = [0, 3, 5]; // the usual way, for batches, and when nobody else has work
+        let was = scheduled(tid).filter(|how| FAIR.contains(how));
+        let was = was.filter(|_| schedule(tid, REAL_TIME | RESET_ON_FORK, 1));
+        First { tid, was }
+    }
+}
+
+impl Drop for First {
+    fn drop(&mut self) {
+        if let Some(how) = self.was {
+            schedule(self.tid, how, 0);
+        }
+    }
+}
+
+/// By the kernel's own call: the C library that the helper brings along knows this one, and always says no.
 #[cfg(target_os = "linux")]
-fn schedule(tid: i32, how: i32, priority: i32) {
+fn schedule(tid: i32, how: i32, priority: i32) -> bool {
     // SAFETY: a parameter of nothing but zeros is one, and the call only reads it.
     unsafe {
         let mut wanted: libc::sched_param = std::mem::zeroed();
         wanted.sched_priority = priority;
-        libc::sched_setscheduler(tid, how, &wanted);
+        libc::syscall(libc::SYS_sched_setscheduler, tid, how, &raw const wanted) == 0
     }
 }
 
+#[cfg(target_os = "linux")]
+fn scheduled(tid: i32) -> Option<i32> {
+    // SAFETY: it takes no pointers.
+    let how = unsafe { libc::syscall(libc::SYS_sched_getscheduler, tid) };
+    (how >= 0).then_some(how as i32 & !RESET_ON_FORK)
+}
+
 #[cfg(not(target_os = "linux"))]
-fn schedule(_: i32, _: i32, _: i32) {}
+fn schedule(_: i32, _: i32, _: i32) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scheduled(_: i32) -> Option<i32> {
+    None
+}
 
 /// Sleeps until its time is over or somebody sets the wall clock, whichever comes first.
 pub struct Alarm {
@@ -160,11 +194,37 @@ mod tests {
         let all = who_is_at_work();
         assert!(all.contains(&(circles.id() as i32)) && runs(circles.id() as i32), "{all:?}");
         assert!(!all.contains(&(waits.id() as i32)), "{all:?}");
-        go_first(&[circles.id() as i32], true);
-        go_first(&[circles.id() as i32], false);
+        let (before, tid) = (waited(circles.id() as i32), circles.id() as i32);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(before.is_some() && waited(tid) == before, "it never waits for anything");
         for one in [&mut circles, &mut waits] {
             one.kill().unwrap();
             one.wait().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "it needs the right to run before others"]
+    #[cfg(target_os = "linux")]
+    fn whoever_went_first_is_scheduled_as_before_and_whom_they_start_as_anybody() {
+        std::thread::spawn(|| {
+            assert!(before_others(), "also with the C library that the helper brings along");
+            assert_eq!(scheduled(0), Some(REAL_TIME));
+            assert_eq!(std::thread::spawn(|| scheduled(0)).join().unwrap(), Some(0));
+        })
+        .join()
+        .unwrap();
+        for how in [0, 3, 5, 2] {
+            let during = std::thread::spawn(move || {
+                assert!(schedule(0, how, if how == 2 { 10 } else { 0 }));
+                // SAFETY: it takes no pointers.
+                let first = First::new(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+                let during = scheduled(0);
+                drop(first);
+                assert_eq!(scheduled(0), Some(how));
+                during
+            });
+            assert_eq!(during.join().unwrap(), Some(if how == 2 { 2 } else { REAL_TIME }), "{how}");
         }
     }
 

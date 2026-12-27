@@ -41,7 +41,7 @@ jobs:
       - name: The helper with a real clock, and with real connections in a network of their own
         run: |
           tests=$(cargo test -p uchron-clock --lib --no-run 2>&1 | sed -n 's/.*(\(target.*\)).*/\1/p')
-          sudo unshare -n sh -c "ip link set lo up && $tests --ignored"
+          sudo unshare -n sh -c "ip link set lo up && taskset -c 0 $tests --ignored --test-threads 1"
       - run: cargo build --release
       - name: The clock helper that virtax puts into machines brings all it needs
         run: rustup target add x86_64-unknown-linux-musl && cargo build --release -p uchron-guest --target x86_64-unknown-linux-musl
