@@ -22,9 +22,65 @@ not run to its end the first time. On a laptop all of that took two to four and 
 that can reach nobody. But the agent itself is a program that you start, next to uchron, with all the rights you have there.
 One with a shell of its own could do more than answer. So run it as a user of its own, who may not read the journal and does
 not know the key of virtax: uchron takes `VIRTAX_API_KEY` out of its environment, and can do no more than that.
-While it works nothing can be swapped, whoever asks. Passwords, keys, cookies and tokens that went through the gate
+While it works nothing can be swapped, whoever asks. Only an undo does not wait: the agent's work is broken off for it. Passwords, keys, cookies and tokens that went through the gate
 become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
 scanner sends is the one in the settings. (They are learned from the newest 50,000 requests; older ones are known only by
 how they look. The reports on the disk are for you, and in them stands what a patch printed as it was.) What strangers wrote is marked as theirs: an intruder can leave orders for an
 agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
 said, and the command by which a person puts the patch in.
+
+## One that you do not trust
+
+```console
+$ uchron mend shop --from 'last tuesday' --attack 58 --agent-image docker.io/library/python:3.12-slim \
+    --agent-with agent.py --agent 'python3 agent.py' --model-at https://api.example/v1/messages --model-key-file key
+```
+
+With `--agent-image` the agent does not run beside uchron but in a machine of its own, made of that image, with the files you
+give along. **That machine has no network device.** There is no address it could send anything to, and no rule that somebody
+could get around. It is root in there and may do what it likes. What it says goes through the one line that uchron holds
+into every machine, and when the work is over the machine is gone.
+
+It has to ask its model, though, and the model is elsewhere. So a small program beside it listens at `127.0.0.1:8080`, which
+it finds in `$UCHRON_MODEL` and `$ANTHROPIC_BASE_URL`, and carries what it hears through that line. Out here uchron reads it
+as a request and passes on one kind only: a question to the one model you named. Everything else is refused, and the refusal kept:
+
+- another path or another host; a redirect is told and not followed;
+- tools that the provider runs itself, such as a search on the web, for those go out from there to wherever they are told;
+- pictures and documents by their address, for the same reason;
+- any field that uchron does not know;
+- more questions than `--asks`, longer answers than `--answer-tokens`, and another model than `--model`.
+
+The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
+and if the server shows the key in an answer, it is blotted out.
+
+**What this does not stop.** Whoever runs that model reads what the agent reads: pages, and the files of the copy. Passwords
+that came through the gate are taken out, but an agent that writes one backwards gets it past that. Only a model on your own
+computers keeps your data with you. And a patch can hold a door that nobody has knocked at yet. No answer that anybody got so
+far is changed by that, so it passes the exam. In our lab it did, as it had to. That is why `mend` never puts a patch in:
+it prints it whole, says when there are signs in it that nobody can see, and leaves it to you.
+
+## Somebody else's, for hire
+
+```console
+$ uchron hire shop --agent-image registry.example/auditor@sha256:… --agent auditor --until 2027-01-31 \
+    --model-at https://api.example/v1/messages --model-key-file key --asks 200
+$ uchron audit shop --hired
+$ uchron hired shop
+$ uchron dismiss shop
+```
+
+An agent audits your server only when you hired it. `hire` writes that down in the folder of that gate, and the gate reads it
+each time before it starts anything:
+
+- **which one:** the image by its fingerprint, for behind a mere name there may be something else tomorrow, and the same for each file;
+- **until when**, by the clock of the gate's computer;
+- **how much:** `--asks` counts for all of that time, and each question is written down before it goes out. Times
+  `--answer-tokens`, that is the most it can have the model write for you;
+- **who reads your data:** the host of the model, which `hired` shows in capitals.
+
+It ends when the time is over, when you say `dismiss`, and for that job when anybody asks for an undo. In our lab the agent's
+machine was gone 0.2 to 0.6 seconds after the first two, and an undo began within 0.3. What it had found until then stays.
+
+Uchron takes no money and knows no market of agents. Whom you pay and how is between you and them. Only do not let them run
+the model as well, if it is not meant that they read everything.
