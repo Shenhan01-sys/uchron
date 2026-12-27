@@ -95,6 +95,14 @@ fn opinion(answer: &str) -> Option<Value> {
 }
 
 pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
+    let found = asked(line, plan).await;
+    let ended = line.ask("done", |_| ()).await;
+    let found = found?;
+    ended?;
+    Ok(found)
+}
+
+async fn asked(line: &mut Line, plan: &Plan) -> Res<Value> {
     let heard = |said: &str| eprintln!("uchron: {said}");
     let brief = line.ask(&format!("exam {}", plan.ask), heard).await?;
     if let Some(e) = brief["error"].as_str() {
@@ -109,7 +117,6 @@ pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
         let answer = plan.agent.asked(line, &plan.dir, &text).await?;
         std::fs::write(plan.dir.join(format!("{turn:02}-said.txt")), &answer)?;
         if let Some(found) = opinion(&answer) {
-            line.ask("done", |_| ()).await?;
             return Ok(found);
         }
         let commands: Vec<String> = blocks(&answer, "look").into_iter().take(looks.min(AT_ONCE)).collect();
@@ -126,7 +133,6 @@ pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
             came.push_str(&format!("You looked:\n```look\n{command}```\n{said}\n"));
         }
     }
-    line.ask("done", |_| ()).await?;
     Err(format!("the agent had no opinion after {TURNS} answers").into())
 }
 

@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -581,7 +581,10 @@ impl Virt {
         let made = self.client.machines().create_oci(disk.id.clone(), size).name(name);
         let made = made.command(["sleep", "infinity"]).wait();
         let made = match within(TWIN, &format!("the birth of {name}"), made).await {
-            Ok(Arrival::Arrived(m)) if m.shape.nets().next().is_none() => return Ok(m.id.to_string()),
+            Ok(Arrival::Arrived(m)) if m.shape.nets().next().is_none() => match self.answers(m.id.as_ref()).await {
+                Ok(()) => return Ok(m.id.to_string()),
+                Err(e) => Err(e),
+            },
             Ok(Arrival::Arrived(_)) => Err(format!("{name} has a network device, so no agent goes in").into()),
             Ok(other) => Err(format!("{name} did not come up: {:?}", other.machine().phase).into()),
             Err(e) => Err(e),
@@ -594,6 +597,18 @@ impl Virt {
             let _ = self.client.disk(disk.id).remove().await;
         }
         made
+    }
+
+    /// Waits until a machine that just started does what it is told: it is there before anything in it is.
+    async fn answers(&self, machine: &str) -> Res<()> {
+        let began = Instant::now();
+        loop {
+            match self.exec(machine, "true", None).await {
+                Ok(_) => return Ok(()),
+                Err(e) if began.elapsed() > CLEAR => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
     }
 
     /// Runs a program inside for as long as somebody holds the ends of the line to it: what goes in, and what it writes.

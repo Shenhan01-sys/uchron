@@ -296,8 +296,11 @@ async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
 /// Lets the agent look and try until a patch passes, or it has used up what it may. Gives the answer to the patch that
 /// passed, or null.
 pub async fn mend(line: &mut Line, plan: &Plan) -> Res<Value> {
-    let passed = passed(line, plan).await?;
-    line.ask("done", |_| ()).await?;
+    let passed = passed(line, plan).await;
+    // Whatever came of it, the next one need not wait for the gate to find out that nobody asks any more.
+    let ended = line.ask("done", |_| ()).await;
+    let passed = passed?;
+    ended?;
     Ok(passed)
 }
 
