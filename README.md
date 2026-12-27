@@ -247,6 +247,33 @@ replayed 45 seconds of visits in 11 to 13 seconds.
 The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
 20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's was the same every time.
 
+## A store on a busy day
+
+The third application is an online store, OpenCart 4.1.0.4 with MariaDB, unchanged, with 1,200 things in its catalogue and
+300 shoppers at once, played by a program: they look around, search, fill carts, and pay. One in eight visits ends with an
+order. In the middle of that somebody finds a page that sets prices, and 300 things cost 1.00. (That hole is ours, for we
+publish no way into the real store.) People go on buying. Then, while they do:
+
+- a patch that closes the hole, but after which nobody can pay any more, is refused;
+- the right patch goes in from before the prices were changed. Afterwards every price is what it was, and every order that
+  anybody was promised is there, once, with the things they bought, at the price it would have had.
+
+| Requests, and a second | Orders promised | Replayed into each twin | Taken for the patch, all in all | Visitors waited for the swap | Slowest answer of the day |
+|---|---|---|---|---|---|
+| 56,718, 116 | 51 | 44,156 | 4 min 18 s | 0.55 s | 3.0 s |
+| 77,422, 117 | 67 | 64,638 | 5 min 45 s | 0.44 s | 4.0 s |
+| 53,535, 115 | 55 | 40,746 | 3 min 55 s | 0.37 s | 2.8 s |
+
+These are three such days in a row, on 27 December, in a machine of [boxd](https://boxd.sh)'s with 16 processors. Of 173
+orders none was lost and none doubled, and no request failed. Going back to a backup from the same moment would have lost
+40 to 56 orders each time. The patch that breaks the till was refused within 71 to 156 seconds. On the second day the
+witness told other prices than the store on nine pages: it had put a list away for the next visitor a moment earlier. Asked
+again, the two agreed, and nobody had to wait for that. Several such days had failed before, and what each failure taught
+is in the commits.
+
+What this does to people is still yours to settle. Whoever saw 1.00 and bought now has an order at the full price, for in
+the history that goes on nobody ever changed it. The journal knows who they are.
+
 ## What it costs
 
 A request that writes has the gate to itself, or the order of the changes would not be certain. One visitor at a time
@@ -268,6 +295,10 @@ A point costs virtax's pool what the machine wrote since the last one. About 132
 long as the machine's disk lives, even after the point is let go of, for virtax 0.1.21 does not merge the layers of a disk
 that hold data yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody comes every
 hour. Hours in which nobody came cost nothing.
+
+After a point the machine's memory is mapped anew as it is read, and copied as it is written to. In the store with its 300
+shoppers, pages took up to 4 seconds for some seconds after one. Most of that is there without uchron as well, and our
+machines are three deep: one layer less, and touching a page of memory cost a sixth or less of the time.
 
 ## What it cannot do
 
