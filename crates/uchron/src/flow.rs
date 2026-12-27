@@ -35,7 +35,7 @@ use crate::{
     serving::{Owed, Serving},
     twin::{self, AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
     virt::{self, Born, Virt, WaysOut, for_twins, shut},
-    ways::{Sways, Unrest},
+    ways::{self, Sways, Unrest},
 };
 use doubts::Doubts;
 use futures_util::future::join_all;
@@ -374,10 +374,19 @@ impl Unpatched {
                 }
             }
             if next.is_empty() {
-                return;
+                break;
             }
             for (question, diffs) in next {
                 self.left(question, diffs).await;
+            }
+        }
+        // An attack whose answer tells the same in another order may have been answered as it was then. It is put to the
+        // witness after everything else, and only then: whoever does something by it, does it to the witness as well.
+        let judged = verdict(ask, self, candidate);
+        let only_order = |c: &&Change| ways::but_for_order(c.diffs.clone(), |_| true).is_empty();
+        for c in judged.fended.values().filter(only_order).take(QUESTIONS) {
+            if let Some(question) = &c.question {
+                self.left(question, &c.diffs).await;
             }
         }
     }

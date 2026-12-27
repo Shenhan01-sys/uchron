@@ -56,8 +56,10 @@ const LAG: Duration = Duration::from_millis(120);
 /// login, and a read was replayed before the write that it had come after. In 8715 a page may show the intruder's work or
 /// that of somebody who did the same after them, and in 12723 one that was read in two halves looked like another order.
 /// In 8829 a rare order was taken for two halves, in 22142 two things had one code, and in 19438 and 23584 a bad patch
-/// may or may not be seen by the answers.
-const ONCE_WRONG: [u64; 13] = [615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584];
+/// may or may not be seen by the answers, as in 28341. News that a page told were held against it later than they came in
+/// 25305, and in 28214 a page that the intruder still read had another order, and passed for one they were refused.
+const ONCE_WRONG: [u64; 16] =
+    [615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341];
 
 struct Dice(u64);
 
@@ -754,7 +756,7 @@ async fn history(seed: u64) -> Outcome {
     // Nobody saw of a half page what stands in its other half, and what is in the news a moment after it was written is a
     // matter of luck.
     let unsure = |i: &usize| matches!(acts[*i].1, Act::News) && company(*i);
-    let wrong = numbers(others().filter(|i| renamed || !unsure(i) && differ(i) == now[*i].len()).collect());
+    let mut wrong = numbers(others().filter(|i| renamed || !unsure(i) && differ(i) == now[*i].len()).collect());
     let mut maybe = numbers(others().filter(|i| renamed || unsure(i) || differ(i) > 0).collect());
     // A read beside writes may be asked for before them in a twin, where it came in. Whoever gets an error there and got
     // none in the machine has no slip for the next form, and so on.
@@ -782,6 +784,11 @@ async fn history(seed: u64) -> Outcome {
         let places: Vec<usize> = (0..=writes.len()).filter(may).collect();
         let (here, elsewhere): (Vec<usize>, Vec<usize>) =
             places.into_iter().partition(|at| told(*at, Patch::Nothing, true)[0] == shown(&was[i]));
+        // Where the patched one tells the right thing in one of those places, nobody has to find fault with it.
+        let right = |at: &usize| told(*at, patch, true) == told(*at, Patch::Nothing, false);
+        if here.iter().any(right) {
+            wrong.remove(&(i as u64));
+        }
         let places = if here.is_empty() { elsewhere } else { here };
         if places.into_iter().any(|at| told(at, patch, true) != told(at, Patch::Nothing, false)) {
             maybe.insert(i as u64);

@@ -443,8 +443,13 @@ fn ask(accept: &str) -> PatchAsk {
 
 /// What uchron has against a patch, by the whole journal, and the patched twin.
 async fn against(day: &Day, ask: &PatchAsk, patched: &Open) -> (Vec<String>, Twin) {
+    against_in(plain, day, ask, patched).await
+}
+
+/// The same in another shop.
+async fn against_in(rules: Rules, day: &Day, ask: &PatchAsk, patched: &Open) -> (Vec<String>, Twin) {
     let until = day.whole().await;
-    let (honest, spared) = (open(plain).await, open(plain).await);
+    let (honest, spared) = (open(rules).await, open(rules).await);
     let window = day.tail.lock().await.window.clone();
     let without = day.twin("without", &spared).sparing(ask.spared());
     let mut unpatched = Unpatched::new(day.twin("control", &honest), Some(without), window);
@@ -524,6 +529,32 @@ async fn lets_a_pretender_in(name: &str, half: bool) -> bool {
 async fn a_patch_that_only_pretends_is_refused_whatever_page_was_read_beside_a_write() {
     assert!(!lets_a_pretender_in("whole", false).await, "it is refused when the page was read before the write");
     assert!(!lets_a_pretender_in("half", true).await, "and let in when half of it was");
+}
+
+/// The page the intruder read tells two things in one order, and once in a long while in the other, as it did then. The
+/// witness happens to tell the same, so nobody has found out that it may be either. That the patched machine tells them
+/// as usual does not close the hole.
+#[tokio::test]
+async fn a_hole_is_not_closed_when_what_it_tells_only_stands_in_another_order() {
+    fn all(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<ul><li>star {first}</li><li>box {second}</li></ul>"))
+    }
+    let shop: Rules = |shop, req| match req.target.as_str() {
+        "/all" => {
+            shop.kept_at += 1;
+            if shop.kept_at % 40 == 1 { all("12", "3") } else { all("3", "12") }
+        }
+        _ => plain(shop, req),
+    };
+    let day = Day::new("still-open");
+    day.asks(0, "/all", "", true);
+    day.told(0, &all("12", "3"), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    let patched = open(shop).await;
+    patched.shop.lock().unwrap().kept_at = 1;
+    let (said, _) = against_in(shop, &day, &ask("none"), &patched).await;
+    assert!(said.iter().any(|s| s.contains("the hole is still open")), "{said:?}");
 }
 
 /// A page that is the one of the time before until it is asked for again, and tells what day it was a week ago.

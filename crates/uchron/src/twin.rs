@@ -1988,7 +1988,7 @@ impl Twin {
         };
         // It stood where the fewest names have to be made up for it, and there as early as may be.
         let places = said.iter().enumerate().filter(|(_, s)| s.fits && !halves(s));
-        let place = places.min_by_key(|(_, s)| (s.names, s.order, s.behind)).map(|(i, _)| i);
+        let place = places.min_by_key(|(_, s)| (s.names, s.behind)).map(|(i, _)| i);
         let Some(mut there) = place.or(said.len().checked_sub(1)).map(|i| said.remove(i)) else { return Ok(()) };
         self.learn_names(&rec, &mut there.told);
         if place.is_some() && there.anew {
