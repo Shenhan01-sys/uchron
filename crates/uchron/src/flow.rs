@@ -1097,8 +1097,8 @@ impl Flow {
             let (noisy, gave) = (tries.noisy, tries.gave_way);
             let looked = self.tend(&plan, &mut last, &mut tries).await;
             drop(still);
-            if tries.gave_way <= gave {
-                drop(first.take());
+            if tries.gave_way <= gave && first.take().is_some() {
+                eprintln!("uchron: the gate is open");
             }
             if let Some(name) = tries.unfinished.take() {
                 self.virt.discard(&name).await;
