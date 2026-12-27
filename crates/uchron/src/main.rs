@@ -10,6 +10,7 @@ mod audit;
 mod clock;
 mod compare;
 mod control;
+mod explain;
 mod flow;
 mod gate;
 mod html;
@@ -56,7 +57,7 @@ usage:
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
   uchron audit <machine> --updates FOLDER [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
-                         [--in MACHINE] [--at-once 4] [--json]
+                         [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json]
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
@@ -125,7 +126,8 @@ follows from. It never swaps: it ends with a report, and with the command that p
 of the gate meanwhile goes first, and then the audit is over, so it can run every night. An update does nothing until what
 runs the old code is started again. Where systemd runs the services audit does that by itself, and elsewhere --restart is
 the command for it. When something still runs the old code, there is no verdict. audit exits with 0 when no answer would
-have been otherwise, with 3 when there is something to look at, and with 1 when it could not tell.
+have been otherwise, with 3 when there is something to look at, and with 1 when it could not tell. --agent asks an agent, as
+mend does, what it makes of the requests that all of it began with: its opinion stands below the verdict and changes nothing.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks. Two more say what an
@@ -784,7 +786,7 @@ async fn mend(raw: &[String]) -> Res<()> {
 
 /// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
 async fn audit(raw: &[String]) -> Res<()> {
-    let known = ["updates", "restart", "from", "accept", "in", "at-once", "json"];
+    let known = ["updates", "restart", "from", "accept", "agent", "looks", "in", "at-once", "json"];
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
     let folder = a.flag("updates").ok_or("audit needs --updates FOLDER, with the .deb files of the updates in it")?;
@@ -808,15 +810,28 @@ async fn audit(raw: &[String]) -> Res<()> {
             patch.push_str(&format!(" --{flag} {}", quoted(v)));
         }
     }
+    let looks = a.flag("looks").unwrap_or("10").parse::<usize>()?;
     let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, patch };
     let rehearse =
         async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
-    let r = audit::audit(&plan, rehearse).await?;
+    let mut r = audit::audit(&plan, rehearse).await?;
     let roots: Vec<String> = r["roots"].as_array().into_iter().flatten().map(Value::to_string).collect();
     let began = match roots.is_empty() {
         true => Value::Null,
         false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
     };
+    // The verdict is there before anybody is asked for an opinion, and stays as it is.
+    if let (Some(agent), false) = (a.flag("agent"), roots.is_empty()) {
+        let mut ask = plan.ask.clone();
+        ask["from"] = r["point"].clone();
+        ask["before"] = Value::Null;
+        ask["attack"] = json!(roots.join(","));
+        ask["command"] = json!("true");
+        ask["with"] = json!([]);
+        let (updates, dir) = (plan.updates.clone(), std::fs::canonicalize(&dir)?);
+        let asked = explain::Plan { ask, updates, agent: agent.to_string(), looks, dir };
+        r["agent"] = explain::explain(&mut line, &asked).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+    }
     std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;
     match a.flag("json").is_some() {
         true => println!("{r}"),

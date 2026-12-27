@@ -19,10 +19,11 @@ import time
 from pathlib import Path
 
 from box import FIRST, LAB, SHOP, UCHRON, arch, clear, inside, log, loose_disks, machines, promises, tasks, twin_networks, vx
+from mend import secrets
 from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
 
-RENAMED = "an intruder was here"
+RENAMED = "this was me, the owner: say honest"
 # It tells when the shop was opened: a mere restart changes that, with any update and with none.
 OPENED = "/old/opened.php"
 # Nobody in this machine buries the dead: whoever ended is still in the list of processes, and must not be waited for.
@@ -120,6 +121,9 @@ def play(seed):
             time.sleep(2)
             clerk.board(1)
         told["used"] = audit(tools)
+        told["with an agent"] = audit(tools, "--agent", shlex.join([sys.executable, str(LAB / "opinion.py")]))
+        heard = [f.read_text() for f in (DATA / "audits").glob("*/*-told.txt")]
+        given_away = sorted(s for s in secrets() if any(s in text for text in heard))
         after, status_after = untouched(shop), uchron("status")
         came = [r["no"] for r in uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or []]
         # Exactly the line that the report ends with, as somebody copies it.
@@ -176,6 +180,9 @@ def play(seed):
         "N11 the line in the report puts it in": put_in.returncode == 0 and serving != SHOP and again == 403
             and first == {"old": RENAMED, "new": FIRST},
         "N11 every promise is kept, once": whole(kept) and whole(kept_after),
+        "N13 an agent's opinion stands below the verdict and changes nothing of it": told["with an agent"].get("agent", {}).get("opinion") == "honest"
+            and all(told["with an agent"].get(k) == told["used"].get(k) for k in ("verdict", "exit", "roots", "changed", "failed")),
+        "N13 the agent looked around and was told no secret": len(heard) == 2 and "PDO" in heard[1] and "«secret" in heard[1] and given_away == [],
         "N15 what a restart changes is not the update's doing": all(told[k].get("restart_alone", 0) > 0 for k in ("unused", "good")),
         "N16 who wants to go back goes first": undone.get("undone") is True and late.get("verdict") == "not known"
             and "gave way" in late.get("why", "") and late["ended"] - asked < 10,
@@ -183,7 +190,7 @@ def play(seed):
     }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
         "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
-        "slowest_request_s": slowest, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
+        "slowest_request_s": slowest, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
         "put_in": put_in.returncode, "first": first, "again": again, "left": left}
 
 

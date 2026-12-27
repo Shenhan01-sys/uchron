@@ -319,6 +319,9 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("  but {against}"));
     }
+    if !r["agent"].is_null() {
+        out.push(format!("\n{}", crate::explain::text(&r["agent"])));
+    }
     let mut notes = Vec::new();
     if number("unknown") > 0 {
         let numbers: Vec<String> = r["unanswered"].as_array().into_iter().flatten().map(Value::to_string).collect();
