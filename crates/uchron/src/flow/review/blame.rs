@@ -360,7 +360,9 @@ async fn a_twin_gets_the_reads_on_the_way_that_somebody_needed_and_is_spared_the
     let story: Vec<_> = [("/form", "")].into_iter().chain(looks).chain(rest).collect();
     let day = day_of("coded", coded, &story).await;
     let (found, twins) = blamed(&day, coded, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
-    assert_eq!((numbers(&found), twins, found.unwrap().idle), (vec![7], 2, 4));
+    assert_eq!((numbers(&found), twins), (vec![7], 2));
+    let found = found.unwrap();
+    assert_eq!((found.way, found.idle), (vec![0, 5], 4), "the form, and what was written");
 }
 
 #[tokio::test]

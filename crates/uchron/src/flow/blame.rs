@@ -296,7 +296,8 @@ pub(super) struct Found {
     pub(super) point: Point,
     pub(super) from: u64,
     pub(super) alone: bool,
-    /// How many reads before that no twin was asked, for nobody needed them.
+    /// The requests before that which the twins got, and how many reads they did not, for nobody needed them.
+    pub(super) way: Vec<u64>,
     pub(super) idle: usize,
 }
 
@@ -381,7 +382,9 @@ impl<C: Cradle> Search<'_, C> {
             if let Walked::Since(_) | Walked::End = walked {
                 let (blamed, more) = self.prove(&path, walked).await?;
                 let Path { point, from, idle, .. } = path;
-                return Ok(Found { blamed, more, point, from, alone: way.alone, idle: idle.len() });
+                let mut got = self.tail.lock().await.numbers(point.next, from);
+                got.retain(|no| !idle.contains(no));
+                return Ok(Found { blamed, more, point, from, alone: way.alone, way: got, idle: idle.len() });
             }
             last = Some(walked);
         }
@@ -680,7 +683,7 @@ impl Flow {
         Ok(json!({
             "machine": self.name, "sign": ask.sign.to_string(), "page": page, "seen": seen,
             "clean": clean, "blamed": blamed, "more": found.more, "alone": found.alone, "suspects": suspects,
-            "from": found.from, "idle": found.idle,
+            "from": found.from, "way": found.way, "idle": found.idle,
             "point": found.point.id, "point_at": found.point.at, "twins": twins, "left_behind": left_behind,
             "read_seconds": read, "seconds": started.elapsed().as_secs_f64(), "steps": to.steps(),
         }))
