@@ -6,7 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 arch=$(dpkg --print-architecture)
 mkdir -p parts
-get() { [ -f "parts/$1" ] || curl -fsSL --retry 3 -o "parts/$1" "$2"; }
+# A part gets its name once all of it is there: the clock's script fetches into the same folder at the same time, and
+# whoever checks the sums would otherwise find half a file.
+get() { [ -f "parts/$1" ] || { curl -fsSL --retry 3 -o "parts/$1.half" "$2" && mv "parts/$1.half" "parts/$1"; }; }
 if [ "${1:-shop}" = forge ]; then
   for v in 28.4.0 28.5.0; do
     get "gitea-$v-linux-$arch" "https://github.com/go-gitea/gitea/releases/download/v$v/gitea-$v-linux-$arch" &
