@@ -287,11 +287,6 @@ fn not_together(r: &Value) -> String {
     against.map(String::from).or(answers).unwrap_or_else(|| "it is not known why".into())
 }
 
-/// The texts, or the numbers, that several parts of an audit have under this name, each once and in order.
-fn joined<'a, T: Ord>(parts: &[&'a Value], name: &str, read: impl Fn(&'a Value) -> Option<T>) -> BTreeSet<T> {
-    parts.iter().flat_map(|p| p[name].as_array().into_iter().flatten().filter_map(&read)).collect()
-}
-
 impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
     /// One rehearsal of these updates, on a history in which the requests of `without` never came.
     async fn tried(&mut self, updates: &[Update], without: &[u64], baseline: &Value) -> Res<Value> {
@@ -362,19 +357,24 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["verdict"] = json!(if failed > 0 { "breaks" } else { "changes" });
 
         // The first request is taken away, and then the first of what is still answered otherwise, until everything else is
-        // as it was: then all of it began with them.
-        let (mut roots, mut next, before) = (known.to_vec(), all.first().copied(), known.len());
-        while let Some(root) = next.filter(|_| roots.len() < before + beginnings) {
+        // as it was: then all of it began with them. Two in a row that nothing followed from are enough to see that there
+        // are many beginnings, unless only one is left.
+        let (mut roots, mut left, mut in_vain) = (known.to_vec(), all, 0);
+        for _ in 0..beginnings {
+            let Some(root) = left.pop_first().filter(|_| in_vain < 2 || left.is_empty()) else { break };
             roots.push(root);
             let r = self.tried(updates, &roots, &out["baseline"]).await?;
             if let Some((mute, why)) = mute(&r) {
                 not_known(&mut out, &why);
                 return Ok(Part { out, mute: Some(mute) });
             }
-            next = requests(&groups(&r, false)).first().copied();
-            if next.is_none() {
+            let rest = requests(&groups(&r, false));
+            if rest.is_empty() {
                 self.settle(&mut out, updates, &roots, &r);
+                break;
             }
+            in_vain = if left.is_subset(&rest) { in_vain + 1 } else { 0 };
+            left = rest;
         }
         Ok(Part { out, mute: None })
     }
@@ -395,79 +395,150 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["became"] = r["attack"]["became"].clone();
     }
 
-    /// Which of them it is: halves that change nothing are done with, and the others are halved again.
-    async fn apart(&mut self, updates: &[Update]) -> Res<Vec<Part>> {
-        let (these, those) = updates.split_at(updates.len() / 2);
-        let (mut open, mut parts) = (vec![those, these], Vec::new());
+    /// Tells which of them it is, and what that says of all. Halves that change nothing are done with, and the others are
+    /// halved again. As soon as one is found all but it are tried together, for only what was rehearsed just so is
+    /// recommended, and most often that is the end of it.
+    async fn each(&mut self, whole: Part) -> Res<Value> {
+        let (all, mut out) = (&self.plan.updates.all, whole.out);
+        let (these, those) = all.split_at(all.len() / 2);
+        let (mut open, mut bad, mut good) = (vec![those, these], Vec::<Value>::new(), Vec::<Value>::new());
+        // What all but the bad ones came to, together, and how many of those there were then.
+        let mut rest: Option<(usize, Value)> = None;
         while let Some(some) = open.pop() {
             if self.runs.len() >= ENOUGH {
-                let mut out = begun(some);
-                not_known(&mut out, "there were too many to look at each");
-                parts.push(Part { out, mute: Some(Mute::Unclear) });
+                let mut part = begun(some);
+                not_known(&mut part, "there were too many to look at each");
+                bad.push(part);
                 continue;
             }
             let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
-            let halve =
-                matches!(part.out["verdict"].as_str(), Some("breaks" | "changes")) || part.mute == Some(Mute::Refused);
-            if halve && some.len() > 1 {
+            if part.mute == Some(Mute::Over) {
+                return Ok(over(out, &part));
+            }
+            if fine(&part.out) {
+                good.push(part.out);
+            } else if some.len() > 1 && part.mute != Some(Mute::Unclear) {
                 let (these, those) = some.split_at(some.len() / 2);
                 open.extend([those, these]);
-                continue;
-            }
-            let over = part.mute == Some(Mute::Over);
-            parts.push(part);
-            if over {
-                break;
+            } else {
+                bad.push(part.out);
+                let others = but(all, &bad);
+                if !others.is_empty() && !(good.len() == 1 && open.is_empty()) && self.runs.len() < ENOUGH {
+                    let part = self.of(&others, &[], BEGINNINGS).await?;
+                    if part.mute == Some(Mute::Over) {
+                        return Ok(over(out, &part));
+                    }
+                    let done = fine(&part.out);
+                    rest = Some((bad.len(), part.out));
+                    if done {
+                        break;
+                    }
+                }
             }
         }
-        Ok(parts)
-    }
-
-    /// Tells each of them apart from the others, and what that says of all.
-    async fn each(&mut self, whole: Part) -> Res<Value> {
-        let (plan, mut out) = (self.plan, whole.out);
-        let parts = self.apart(&plan.updates.all).await?;
-        if let Some(part) = parts.iter().find(|p| p.mute == Some(Mute::Over)) {
-            not_known(&mut out, part.out["why"].as_str().unwrap_or("?"));
-            return Ok(out);
+        let others = but(all, &bad);
+        if rest.as_ref().is_none_or(|(when, _)| *when != bad.len()) && !others.is_empty() {
+            rest = match good.as_slice() {
+                [one] if !bad.is_empty() => Some((bad.len(), one.clone())),
+                _ => {
+                    let roots: BTreeSet<u64> = good.iter().flat_map(roots_of).collect();
+                    let roots: Vec<u64> = roots.into_iter().collect();
+                    // Without any bad one that would be what was tried first, unless there are requests to leave out.
+                    match bad.is_empty() && (roots.is_empty() || whole.mute.is_some()) {
+                        true => None,
+                        false => {
+                            let part = self.of(&others, &roots, 0).await?;
+                            if part.mute == Some(Mute::Over) {
+                                return Ok(over(out, &part));
+                            }
+                            Some((bad.len(), part.out))
+                        }
+                    }
+                }
+            };
         }
-        let parts: Vec<Value> = parts.into_iter().map(|p| p.out).collect();
-        let worst = ["breaks", "changes", "not known"].into_iter().find(|w| parts.iter().any(|p| p["verdict"] == *w));
-        if let (Some(word), None) = (worst, whole.mute) {
-            out["verdict"] = json!(word);
-            let mute = parts.iter().find(|p| p["verdict"] == "not known");
+        if let Some((_, rest)) = &rest {
+            if fine(rest) {
+                if let Err(part) = self.closes(rest, open, &mut good).await? {
+                    return Ok(over(out, &part));
+                }
+                for k in ["put_in", "roots", "became"] {
+                    out[k] = rest[k].clone();
+                }
+            } else {
+                out["together"] = json!(not_together(rest));
+            }
+        }
+        if whole.mute.is_none() {
+            let worst = ["breaks", "changes", "not known"].into_iter().find(|w| bad.iter().any(|p| p["verdict"] == *w));
+            let look = out["put_in"].is_string().then_some("look");
+            if let Some(word) = worst.or(look) {
+                out["verdict"] = json!(word);
+            }
+            let mute = bad.iter().find(|p| p["verdict"] == "not known");
             out["why"] = mute.map_or(Value::Null, |p| p["why"].clone());
         }
-        let fine: Vec<&Value> = parts.iter().filter(|p| p["put_in"].is_string()).collect();
-        let roots: Vec<u64> = joined(&fine, "roots", Value::as_u64).into_iter().collect();
-        let names = joined(&fine, "updates", Value::as_str);
-        let these = plan.updates.all.iter().filter(|u| names.contains(u.name.as_str()));
-        let these: Vec<Update> = these.cloned().collect();
-        let all_of_them = these.len() == plan.updates.all.len();
-        out["roots"] = json!(roots);
-        match fine.as_slice() {
-            // This one was rehearsed as it stands there.
-            [one] => (out["put_in"], out["became"]) = (one["put_in"].clone(), one["became"].clone()),
-            // All of them together were tried first, and with every request in.
-            [_, ..] if !all_of_them || (whole.mute.is_none() && !roots.is_empty()) => {
-                // Several were never tried together without the rest, and may not go well with each other.
-                let together = self.of(&these, &roots, 0).await?;
-                if together.mute == Some(Mute::Over) {
-                    not_known(&mut out, together.out["why"].as_str().unwrap_or("?"));
-                    return Ok(out);
-                }
-                (out["put_in"], out["became"]) = (together.out["put_in"].clone(), together.out["became"].clone());
-                match together.out["put_in"].is_string() {
-                    true if all_of_them => out["verdict"] = json!("look"),
-                    true => {}
-                    false => out["together"] = json!(not_together(&together.out)),
-                }
-            }
-            _ => {}
-        }
-        out["parts"] = json!(parts);
+        out["parts"] = bad.into_iter().chain(good).collect();
         Ok(out)
     }
+
+    /// All but the bad ones are fine together. When they change something that began with a few requests, it is told which
+    /// of them does, and otherwise nobody needs to look at those that are still open.
+    async fn closes(&mut self, rest: &Value, open: Vec<&[Update]>, good: &mut Vec<Value>) -> Res<Result<(), Part>> {
+        let as_all = |some: &[Update]| {
+            let mut part = rest.clone();
+            part["updates"] = begun(some)["updates"].clone();
+            part["put_in"] = Value::Null;
+            part
+        };
+        if rest["verdict"] != "look" {
+            good.extend(open.into_iter().filter(|some| !some.is_empty()).map(as_all));
+            return Ok(Ok(()));
+        }
+        let mut open = open;
+        while let Some(some) = open.pop() {
+            let nothing_else = open.is_empty() && good.iter().all(|p| p["verdict"] != "look");
+            if self.runs.len() >= ENOUGH || (nothing_else && some.len() == 1) {
+                good.push(as_all(some));
+                continue;
+            }
+            // What is all of them was tried just now.
+            if some.len() == 1 || begun(some)["updates"] != rest["updates"] {
+                let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
+                if part.mute == Some(Mute::Over) {
+                    return Ok(Err(part));
+                }
+                if some.len() == 1 || fine(&part.out) {
+                    good.push(part.out);
+                    continue;
+                }
+            }
+            let (these, those) = some.split_at(some.len() / 2);
+            open.extend([those, these]);
+        }
+        Ok(Ok(()))
+    }
+}
+
+/// Whether these updates can go in as they were rehearsed.
+fn fine(part: &Value) -> bool {
+    part["put_in"].is_string() || part["verdict"] == "nothing"
+}
+
+/// Somebody else wanted the gate, or it wants no more: whatever was found by then is no verdict on all.
+fn over(mut out: Value, part: &Part) -> Value {
+    not_known(&mut out, part.out["why"].as_str().unwrap_or("?"));
+    out
+}
+
+fn roots_of(part: &Value) -> impl Iterator<Item = u64> {
+    part["roots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
+}
+
+/// All updates but those of these parts.
+fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
+    let of = |p: &Value, name: &str| p["updates"].as_array().is_some_and(|names| names.iter().any(|n| n == name));
+    all.iter().filter(|u| !parts.iter().any(|p| of(p, &u.name))).cloned().collect()
 }
 
 /// Rehearses until it is known what came of the updates: of all of them together, and when that is not a short story, of
@@ -806,11 +877,11 @@ mod tests {
     async fn what_has_many_beginnings_is_a_page_that_changed_or_broke() {
         for (status, verdict) in [((200, 404), "breaks"), ((200, 200), "changes")] {
             let left = |from: u64| report(vec![group(&(from..50).collect::<Vec<_>>(), status)]);
-            let (r, asked) = run(&plan(None), vec![left(40), left(41), left(42), left(43)]).await;
+            let (r, asked) = run(&plan(None), vec![left(40), left(41), left(42)]).await;
             assert_eq!((r["verdict"].as_str(), exit(&r)), (Some(verdict), 3));
             assert_eq!((&r["roots"], &r["put_in"]), (&json!([]), &Value::Null), "nobody is named for it");
             let attacks: Vec<_> = asked.iter().map(|a| a["attack"].as_str().unwrap()).collect();
-            assert_eq!(attacks, ["none", "40", "40,41", "40,41,42"]);
+            assert_eq!(attacks, ["none", "40", "40,41"]);
         }
     }
 
@@ -859,17 +930,18 @@ mod tests {
         let told = text("shop", &r, &json!({"requests": [{"no": 40, "at": 1.0, "method": "POST", "target": "/old"}]}));
         assert!(told.contains("breaks     breaks 7.18: 10 answers otherwise, 10 of them an error"), "{told}");
         assert!(told.contains("POST /old") && told.contains("The others go in with:"), "{told}");
+        // Three updates, as in the lab: two rehearsals for all, three for the one that breaks, two for the others, and one
+        // that tells those apart.
+        let (r, asked) = against(&of(None, &["breaks", "a", "closes"]), gate).await;
+        let verdicts: Vec<_> = r["parts"].as_array().unwrap().iter().map(|p| p["verdict"].as_str().unwrap()).collect();
+        assert_eq!((verdicts, asked.len(), puts_in(&r)), (vec!["breaks", "put in", "look"], 8, 2));
         // A machine that lacks as many as one of ours did does not take a rehearsal for each.
         let mut many: Vec<String> = (0..61).map(|n| format!("u{n}")).collect();
         many.insert(33, "breaks".into());
         let (r, asked) = against(&of(None, &many.iter().map(String::as_str).collect::<Vec<_>>()), gate).await;
         assert!(asked.len() < 20, "{} rehearsals", asked.len());
-        let last = asked.last().unwrap();
-        assert_eq!(
-            (puts(last).len(), puts(last).contains(&"breaks")),
-            (61, false),
-            "just these were rehearsed together"
-        );
+        let just_these = |ask: &Value| puts(ask).len() == 61 && !puts(ask).contains(&"breaks");
+        assert!(asked.iter().any(just_these), "what is recommended was rehearsed as it stands there");
         assert_eq!(puts_in(&r), 61);
     }
 
@@ -910,7 +982,7 @@ mod tests {
         };
         let (r, asked) = against(&of(None, &["a", "breaks", "c", "b"]), spoils).await;
         assert_eq!((&r["verdict"], &r["put_in"]), (&json!("breaks"), &Value::Null));
-        assert_eq!(puts(asked.last().unwrap()), ["a", "b", "c"]);
+        assert!(asked.iter().any(|ask| puts(ask) == ["a", "b", "c"]), "it was tried");
         let told = text("shop", &r, &Value::Null);
         assert!(told.contains("are not when they go in together: 1 answer would have been otherwise"), "{told}");
         assert!(!told.contains("go in with:"), "{told}");
@@ -929,7 +1001,8 @@ mod tests {
 
     #[tokio::test]
     async fn whoever_wants_the_gate_ends_it_in_the_middle_of_telling_them_apart_too() {
-        for after in 1..10 {
+        let (_, all) = against(&of(None, &["a", "breaks", "b", "c"]), gate).await;
+        for after in 1..all.len() {
             let mut no = 0;
             let (r, asked) = against(&of(None, &["a", "breaks", "b", "c"]), |ask| {
                 no += 1;
@@ -940,6 +1013,103 @@ mod tests {
             assert_eq!((&r["verdict"], exit(&r), &r["put_in"]), (&json!("not known"), 1, &Value::Null));
             assert_eq!(r["why"], "it gave way");
         }
+    }
+
+    /// Updates drawn by lot: whatever they do alone and in pairs, what an audit recommends was rehearsed just so.
+    #[tokio::test]
+    async fn whatever_the_updates_do_nothing_is_recommended_that_was_not_rehearsed() {
+        let mut seed = 20_261_227_u64;
+        let mut lot = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let (mut recommended, mut apart) = (0, 0);
+        for round in 0..3000 {
+            // Each does nothing, breaks many pages, closes a hole that one request came through, or does not go in.
+            let kinds: Vec<u64> = (0..1 + lot(9)).map(|_| lot(12)).collect();
+            let names: Vec<String> = kinds.iter().enumerate().map(|(i, k)| format!("u{i}k{k}")).collect();
+            let pair = (lot(4) == 0).then(|| (lot(9) as usize, lot(9) as usize));
+            let gate = |ask: &Value| {
+                let there: Vec<usize> = puts(ask).iter().map(|n| n[1..2].parse().unwrap()).collect();
+                let attack: Vec<u64> =
+                    ask["attack"].as_str().unwrap().split(',').filter_map(|n| n.parse().ok()).collect();
+                if there.iter().any(|i| kinds[*i] == 3) {
+                    let mut r = report(vec![]);
+                    r["patch"] = json!({"exit": 1, "said": "uchron-update: the packages did not go in"});
+                    return r;
+                }
+                let mut groups = Vec::new();
+                for i in &there {
+                    let from = 100 * (*i as u64 + 1);
+                    match kinds[*i] {
+                        0 => groups.push(group(
+                            &(from..from + 20).filter(|no| !attack.contains(no)).collect::<Vec<_>>(),
+                            (200, 404),
+                        )),
+                        1 | 2 if !attack.contains(&from) => groups.push(group(&[from, from + 1], (200, 403))),
+                        _ => {}
+                    }
+                }
+                if pair.is_some_and(|(a, b)| a != b && there.contains(&a) && there.contains(&b)) {
+                    groups.push(group(&[2000, 2001, 2002, 2003, 2004, 2005], (200, 500)));
+                }
+                report(groups)
+            };
+            let plan = of(None, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            let (r, asked) = against(&plan, gate).await;
+            let what = format!(
+                "round {round}: {names:?} {pair:?}: {} {} {:?} {:?}",
+                r["verdict"],
+                r["put_in"],
+                r["together"],
+                r["parts"]
+                    .as_array()
+                    .map(|p| p.iter().map(|p| format!("{} {}", p["updates"], p["verdict"])).collect::<Vec<_>>())
+            );
+            assert!(asked.len() <= ENOUGH + 5, "{} rehearsals, {what}", asked.len());
+            if let Some(line) = r["put_in"].as_str() {
+                recommended += 1;
+                let just_so = |ask: &&Value| {
+                    let files = puts(ask);
+                    let attack = ask["attack"].as_str().unwrap();
+                    files.len() == puts_in(&r)
+                        && files.iter().all(|f| line.contains(&format!("'/u/{f}.deb'")))
+                        && if attack == "none" {
+                            !line.contains("--attack")
+                        } else {
+                            line.contains(&format!("--attack {attack} "))
+                        }
+                };
+                let ask = asked.iter().find(just_so).unwrap_or_else(|| panic!("never rehearsed: {what}"));
+                assert!(gate(ask)["fine"] == true, "it was not fine: {what}");
+            }
+            if r["verdict"] == "put in" {
+                assert!(kinds.iter().all(|k| *k > 3) && puts_in(&r) == kinds.len(), "{what}");
+            }
+            if let Some(parts) = r["parts"].as_array() {
+                apart += 1;
+                let all = parts.iter().flat_map(|p| p["updates"].as_array().unwrap()).map(|n| n.as_str().unwrap());
+                let mut told: Vec<&str> = all.collect();
+                told.sort();
+                let mut names: Vec<&str> = plan.updates.all.iter().map(|u| u.name.as_str()).collect();
+                names.sort();
+                assert_eq!(told, names, "each is told of once: {what}");
+                for p in parts.iter().filter(|p| matches!(p["verdict"].as_str(), Some("breaks" | "changes"))) {
+                    let of = p["updates"].as_array().unwrap();
+                    assert!(of.iter().any(|n| n.as_str().unwrap().contains("k0")) || of.len() > 1, "blamed: {what}");
+                }
+                for p in parts.iter().filter(|p| p["verdict"] == "put in") {
+                    let of = p["updates"].as_array().unwrap().iter().map(|n| n.as_str().unwrap());
+                    assert!(
+                        of.into_iter().all(|n| !["k0 ", "k1 ", "k2 ", "k3 "].iter().any(|k| n.contains(k))),
+                        "{what}"
+                    );
+                }
+            }
+            let told = text("shop", &r, &Value::Null);
+            assert_eq!(told.contains("go in with:"), r["put_in"].is_string(), "{told}");
+        }
+        assert!(recommended > 1000 && apart > 1000, "{recommended} recommended, {apart} told apart");
     }
 
     #[tokio::test]
@@ -1014,7 +1184,7 @@ mod tests {
         let all = [
             vec![report(vec![])],
             vec![report(vec![group(&[40, 41], (200, 403))]), last],
-            (40..44).map(|from| report(vec![group(&(from..50).collect::<Vec<_>>(), (200, 404))])).collect(),
+            (40..43).map(|from| report(vec![group(&(from..50).collect::<Vec<_>>(), (200, 404))])).collect(),
         ];
         for reports in all {
             let (r, _) = run(&plan(None), reports).await;
