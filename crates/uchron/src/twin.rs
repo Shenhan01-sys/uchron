@@ -283,16 +283,25 @@ pub struct Shown {
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
     /// The writes in the middle of which a second turned, and the one the witness did them in.
-    turned: Slot<BTreeMap<u64, i64>>,
+    turned: Slot<BTreeMap<u64, Over>>,
     /// What earlier replays heard of the same requests, with some of those writes done in another second.
     before: Vec<Heard>,
+}
+
+/// The second in which the witness did such a write, and those it may have been done in: from when it came until it was
+/// answered. Of one that never was, nobody knows the last.
+#[derive(Clone, Copy)]
+struct Over {
+    at: i64,
+    from: i64,
+    until: i64,
 }
 
 /// What both unpatched twins of a replay told alike in place of the original's codes, and in which second they did each
 /// write in the middle of which one had turned.
 #[derive(Clone, Default)]
 pub struct Heard {
-    turned: BTreeMap<u64, i64>,
+    turned: BTreeMap<u64, Over>,
     codes: HashMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -302,6 +311,8 @@ struct Made {
     now: Vec<u8>,
     label: Vec<u8>,
     no: u64,
+    /// It may be made of what any write before this number did: a page that was read beside writes tells of those, too.
+    behind: u64,
     target: String,
     marks: Vec<String>,
     by_both: bool,
@@ -408,21 +419,26 @@ impl Shown {
         Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect() }
     }
 
-    fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, i64>> {
+    fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Over>> {
         self.turned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether this code came out the same however the writes before it were moved, each of them, into another second. Then
-    /// it was made of none, and two copies of a program drew it alike from what both have in memory.
+    /// Whether this code came out the same in whichever second each of the writes was done that it may be made of. Then it was
+    /// made of none, and two copies of a program drew it alike from what both have in memory. All of its seconds have to be
+    /// tried: one made of the minute stays the same in most of them.
     fn of_no_second(&self, was: &[u8], m: &Made) -> bool {
         let told = |h: &&Heard| h.codes.contains_key(was);
         let same = self.before.iter().filter(told).all(|h| h.codes[was] == m.now);
         let turned = self.turned();
-        let mut writes = turned.range(..=m.no).peekable();
-        let moved = |(no, at): (&u64, &i64)| {
-            self.before.iter().filter(told).any(|h| h.turned.get(no).is_some_and(|before| before != at))
+        let mut writes = turned.range(..m.behind).peekable();
+        let tried = |no: &u64, second: i64| {
+            self.before.iter().filter(told).any(|h| h.turned.get(no).is_some_and(|over| over.at == second))
         };
-        same && writes.peek().is_some() && writes.all(moved)
+        let everywhere = |(no, over): (&u64, &Over)| {
+            over.until.saturating_sub(over.from) < SECONDS
+                && (over.from..=over.until).all(|second| second == over.at || tried(no, second))
+        };
+        same && writes.peek().is_some() && writes.all(everywhere)
     }
 
     /// How far the witness is, and how far the patched twin.
@@ -509,6 +525,9 @@ pub struct Early {
     /// The kind of page, and what the difference was about: the next one like it says nothing new.
     like: (String, BTreeSet<Pair>),
 }
+
+/// Over more seconds than this no write is moved to find out in which of them it was done.
+const SECONDS: i64 = 16;
 
 /// Holding the clock sets it back every few hundredths of a second, so it runs on for that long. This close to the end
 /// of a second it would tell now one second and now the next.
@@ -1228,7 +1247,8 @@ impl Twin {
             drawn(label);
         } else if self.strict {
             let (now, target, marks) = (now.clone(), target.clone(), marks(&rec.request));
-            shown.made().insert(was.clone(), Made { now, label, no: rec.no, target, marks, by_both: false });
+            let behind = rec.beside.map_or(0, |(_, until)| until).max(rec.no + 1);
+            shown.made().insert(was.clone(), Made { now, label, no: rec.no, behind, target, marks, by_both: false });
         } else if self.role == SPARED {
             let mut made = shown.made();
             match made.get_mut(was) {
@@ -2170,7 +2190,9 @@ impl Twin {
         if rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown) {
             self.turned = true;
             if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
-                shown.turned().insert(rec.no, self.held(rec).floor() as i64);
+                let [at, from, until] = [self.held(rec), rec.t0, rec.t1].map(|t| t.floor() as i64);
+                let until = if rec.fate == Fate::Unknown { i64::MAX } else { until };
+                shown.turned().insert(rec.no, Over { at, from, until });
             }
         }
         let told = self.ask(rec, window).await;
@@ -3260,14 +3282,17 @@ mod tests {
 
     #[test]
     fn a_code_is_of_no_second_only_when_every_write_before_it_was_tried_in_another() {
+        // Each of them came in second 10 or 20, or 30, and was answered in the next.
+        let over = |(no, at): &(u64, i64)| (*no, Over { at: *at, from: at / 10 * 10, until: at / 10 * 10 + 1 });
         let heard = |turned: &[(u64, i64)], now: &str| Heard {
-            turned: turned.iter().copied().collect(),
+            turned: turned.iter().map(over).collect(),
             codes: HashMap::from([(b"was".to_vec(), now.into())]),
         };
         let of_none = |before: &[Heard], turned: &[(u64, i64)]| {
             let (shown, target) = (Shown::after(0, before), "/".to_string());
-            shown.turned().extend(turned.iter().copied());
-            let made = Made { now: b"now".to_vec(), label: vec![], no: 5, target, marks: vec![], by_both: true };
+            shown.turned().extend(turned.iter().map(over));
+            let made =
+                Made { now: b"now".to_vec(), label: vec![], no: 5, behind: 6, target, marks: vec![], by_both: true };
             shown.of_no_second(b"was", &made)
         };
         let (first, moved) = (heard(&[(1, 10), (3, 20)], "now"), heard(&[(1, 10), (3, 21)], "now"));

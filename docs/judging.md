@@ -41,8 +41,8 @@ the patch's doing.**
   that second. When a second turned while the machine was at a write, nobody saw on which side it did its work. If both
   unpatched twins then make the same code, and it is not the machine's, they took the wrong side. Where the patched one
   makes a third, the patch does not go in. When nothing else speaks against it, everything is replayed once more on the
-  other side, and that decides. A code that stays the same on either side was made of no second: two copies of a running
-  program draw alike from what both have in memory.
+  other side, and that decides. A code that stays the same in whichever second each of the writes was done that it may be
+  made of was made of none: two copies of a running program draw alike from what both have in memory.
 
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
