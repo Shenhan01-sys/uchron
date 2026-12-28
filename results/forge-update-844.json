@@ -1,0 +1,500 @@
+{
+ "kind": "forge update",
+ "seed": 844,
+ "requests": 263,
+ "failed": [],
+ "promises": [
+  {
+   "promised": 55,
+   "missing": 0,
+   "doubled": 0
+  },
+  {
+   "promised": 63,
+   "missing": 0,
+   "doubled": 0
+  }
+ ],
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "replayed": 232,
+ "changed": [
+  0,
+  125
+ ],
+ "seconds": 59.983455234,
+ "visitors_waited_ms": 5.858434,
+ "undo_waited_ms": 1289.321331,
+ "first_changes": [],
+ "undo": {
+  "agreed": [],
+  "answer_seconds": 1.319852667,
+  "asked_again": 0,
+  "asked_behind": 0,
+  "at_once": 1,
+  "changed": 8,
+  "changes": [
+   {
+    "differences": 4,
+    "first": [
+     "\n",
+     ""
+    ],
+    "method": "GET",
+    "no": 232,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop",
+    "told": [
+     [
+      "\n",
+      ""
+     ],
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "1293ms",
+      "37ms"
+     ],
+     [
+      "71ms",
+      "8ms"
+     ]
+    ]
+   },
+   {
+    "differences": 3,
+    "first": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "method": "GET",
+    "no": 233,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues",
+    "told": [
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "875ms",
+      "31ms"
+     ],
+     [
+      "188ms",
+      "8ms"
+     ]
+    ]
+   },
+   {
+    "differences": 3,
+    "first": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "method": "GET",
+    "no": 237,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "92ms",
+      "32ms"
+     ],
+     [
+      "61ms",
+      "16ms"
+     ]
+    ]
+   },
+   {
+    "differences": 3,
+    "first": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "method": "GET",
+    "no": 240,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues",
+    "told": [
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "342ms",
+      "22ms"
+     ],
+     [
+      "96ms",
+      "8ms"
+     ]
+    ]
+   },
+   {
+    "differences": 5,
+    "first": [
+     "24",
+     "23"
+    ],
+    "method": "GET",
+    "no": 241,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop",
+    "told": [
+     [
+      "24",
+      "23"
+     ],
+     [
+      "\n",
+      ""
+     ],
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "622ms",
+      "46ms"
+     ],
+     [
+      "75ms",
+      "7ms"
+     ]
+    ]
+   },
+   {
+    "differences": 1,
+    "first": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "method": "GET",
+    "no": 242,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/api/v1/version",
+    "told": [
+     [
+      "28.5.0",
+      "28.4.0"
+     ]
+    ]
+   },
+   {
+    "differences": 77,
+    "first": [
+     "24",
+     "23"
+    ],
+    "method": "GET",
+    "no": 243,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/commits/branch/main",
+    "told": [
+     [
+      "24",
+      "23"
+     ],
+     [
+      "24",
+      "23"
+     ],
+     [
+      "",
+      "\n\t\t\t\t\t\t"
+     ],
+     [
+      "\n\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t",
+      ""
+     ],
+     [
+      "\t\n\t\t\t\t\t\t\t</span>",
+      "</span>\n\t\t\t\t\t\t"
+     ],
+     [
+      "",
+      "\n\t\t\t\t\t\t"
+     ],
+     [
+      "\n\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t",
+      ""
+     ],
+     [
+      "\t\n\t\t\t\t\t\t\t</span>",
+      "</span>\n\t\t\t\t\t\t"
+     ]
+    ]
+   },
+   {
+    "differences": 3,
+    "first": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "method": "GET",
+    "no": 245,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "28.5.0",
+      "28.4.0"
+     ],
+     [
+      "1070ms",
+      "24ms"
+     ],
+     [
+      "284ms",
+      "4ms"
+     ]
+    ]
+   }
+  ],
+  "clock_seconds": 0.046051987,
+  "compare_seconds": 0.063304712,
+  "groups": [
+   {
+    "accept": "232,233,237,240,241,243,245",
+    "count": 7,
+    "example": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "first": 232,
+    "only_these_carry": [],
+    "reads": "Gitea Version 28.4.0 Page Template",
+    "requests": [
+     232,
+     233,
+     237,
+     240,
+     241,
+     243,
+     245
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": null,
+    "what": "the same change on 4 kinds of page"
+   },
+   {
+    "accept": "blanks",
+    "count": 3,
+    "example": [
+     "\n",
+     ""
+    ],
+    "first": 232,
+    "only_these_carry": [],
+    "reads": null,
+    "requests": [
+     232,
+     241,
+     243
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": null,
+    "what": "nothing but blanks on 2 kinds of page"
+   },
+   {
+    "accept": "232,241",
+    "count": 2,
+    "example": [
+     "1293ms",
+     "37ms"
+    ],
+    "first": 232,
+    "only_these_carry": [],
+    "reads": "Version Page 37ms Template",
+    "requests": [
+     232,
+     241
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop"
+   },
+   {
+    "accept": "233,240",
+    "count": 2,
+    "example": [
+     "875ms",
+     "31ms"
+    ],
+    "first": 233,
+    "only_these_carry": [],
+    "reads": "Version Page 31ms Template",
+    "requests": [
+     233,
+     240
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop/issues"
+   },
+   {
+    "accept": "237,245",
+    "count": 2,
+    "example": [
+     "92ms",
+     "32ms"
+    ],
+    "first": 237,
+    "only_these_carry": [],
+    "reads": "Version Page 32ms Template",
+    "requests": [
+     237,
+     245
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop/issues/new"
+   },
+   {
+    "accept": "241,243",
+    "count": 2,
+    "example": [
+     "24",
+     "23"
+    ],
+    "first": 241,
+    "only_these_carry": [],
+    "reads": null,
+    "requests": [
+     241,
+     243
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "Commits",
+    "what": "the same change on 2 kinds of page"
+   },
+   {
+    "accept": "242",
+    "count": 1,
+    "example": [
+     "28.5.0",
+     "28.4.0"
+    ],
+    "first": 242,
+    "only_these_carry": [
+     "authorization",
+     "content-type"
+    ],
+    "reads": "version 28.4.0",
+    "requests": [
+     242
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": null,
+    "what": "the same change on 1 kind of page"
+   },
+   {
+    "accept": "243",
+    "count": 1,
+    "example": [
+     "\t\n\t\t\t\t\t\t\t</span>",
+     "</span>\n\t\t\t\t\t\t"
+    ],
+    "first": 243,
+    "only_these_carry": [],
+    "reads": null,
+    "requests": [
+     243
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": null,
+    "what": "GET /owner/shop/commits/branch/main"
+   }
+  ],
+  "machine": "lab-shop",
+  "made_anew": [],
+  "moments": 0,
+  "never_arrived": 0,
+  "original_seconds": 10.311036109924316,
+  "replay_seconds": 1.4485293,
+  "replayed": 14,
+  "role": "old",
+  "side_by_side": 0,
+  "slowest_ms": 471.5828570000001,
+  "slowest_no": 239,
+  "spared": 0,
+  "timestamps_explained": 0,
+  "unanswered": [],
+  "unknown": 0
+ },
+ "checks": {
+  "no visitor's request failed": true,
+  "the control twin answered exactly like the forge": true,
+  "swapped in, exit code 0": true,
+  "the machine that answers runs the version it should": true,
+  "every page tells the new version": true,
+  "the new machine kept every promise, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "undo swapped back": true,
+  "every promise is kept in the end, once": true
+ },
+ "passed": true
+}

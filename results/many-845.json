@@ -1,0 +1,33 @@
+{
+ "kind": "points many",
+ "seed": 845,
+ "requests": 1067,
+ "failed": [],
+ "promises": {
+  "promised": 296,
+  "missing": 0,
+  "doubled": 0
+ },
+ "points": 82,
+ "most_at_once": 12,
+ "kept": 4,
+ "pool_mib_a_point_keeps": 137,
+ "held_ms": {
+  "of": 82,
+  "fastest": 60,
+  "middle": 81,
+  "slowest": 720
+ },
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "checks": {
+  "eighty points in a row, none failed": true,
+  "only a few stay in virtax": true,
+  "the one somebody asked for stays": true,
+  "an idle shop gets no points": true,
+  "a gate that starts again does not take one before it is due": true,
+  "the last point is good": true,
+  "no visitor's request failed": true,
+  "every promise is kept, once": true
+ },
+ "passed": true
+}

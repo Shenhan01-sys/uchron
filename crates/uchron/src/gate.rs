@@ -78,11 +78,11 @@ impl Upstream {
             return None;
         }
         let mut out = req.clone();
-        out.target = String::from_utf8_lossy(&crate::compare::substitute(&tokens, req.target.as_bytes())).into_owned();
+        out.target = String::from_utf8_lossy(&crate::compare::substitute(&*tokens, req.target.as_bytes())).into_owned();
         for (_, v) in out.headers.iter_mut() {
-            *v = crate::compare::substitute(&tokens, v);
+            *v = crate::compare::substitute(&*tokens, v);
         }
-        out.body = crate::compare::substitute(&tokens, &req.body);
+        out.body = crate::compare::substitute(&*tokens, &req.body);
         Some(out)
     }
 }

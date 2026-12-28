@@ -1,0 +1,7 @@
+[package]
+name = "uchron-room"
+description = "Runs beside an agent in a machine without a network device, and carries what it asks its model to uchron."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true

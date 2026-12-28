@@ -1,0 +1,71 @@
+{
+ "kind": "restart",
+ "seed": 846,
+ "requests": 113,
+ "failed": [],
+ "before": 89,
+ "promises": [
+  {
+   "promised": 21,
+   "missing": 0,
+   "doubled": 0
+  },
+  {
+   "promised": 22,
+   "missing": 0,
+   "doubled": 0
+  }
+ ],
+ "replayed": 94,
+ "why": "swapped: lab-shop-candidate-2 answers now; lab-shop is kept for undo",
+ "undo": {
+  "undone": true,
+  "error": null,
+  "visitors_waited_ms": 10.061534,
+  "old": {
+   "agreed": [],
+   "answer_seconds": 0.056654064,
+   "asked_again": 0,
+   "asked_behind": 0,
+   "at_once": 1,
+   "changed": 0,
+   "changes": [],
+   "clock_seconds": 0.026463747,
+   "compare_seconds": 0.014217227,
+   "groups": [],
+   "machine": "lab-shop",
+   "made_anew": [],
+   "moments": 0,
+   "never_arrived": 0,
+   "original_seconds": 0.2097330093383789,
+   "replay_seconds": 0.097475343,
+   "replayed": 13,
+   "role": "old",
+   "side_by_side": 0,
+   "slowest_ms": 10.460287,
+   "slowest_no": 110,
+   "spared": 0,
+   "timestamps_explained": 0,
+   "unanswered": [],
+   "unknown": 0
+  }
+ },
+ "shut": "uchron: an earlier swap put lab-shop-candidate-3 in the place of lab-shop, and it does not run: lab-shop-candidate-3 is stopped. Start lab-shop-candidate-3. To watch lab-shop as it was before the swap, without anything written since, remove /tmp/uchron-lab/serving.json\n",
+ "checks": {
+  "nobody asked anything since the point: refused, exit code 3": true,
+  "a point from before the restart is still good": true,
+  "the replay went across the restart": true,
+  "the control twin answered exactly like the shop": true,
+  "after a swap, the gate starts again in front of the patched machine": true,
+  "it says which machine answers": true,
+  "the visitor stayed logged in all along, and no request failed": true,
+  "the patched machine kept every promise, once": true,
+  "undo still works after a restart, and changes no answer": true,
+  "the shop kept every promise, once": true,
+  "a swap is told in words, exit code 0": true,
+  "no report was written over": true,
+  "keep cleared the old machine away": true,
+  "a gate refuses to start when the patched machine is gone": true
+ },
+ "passed": true
+}

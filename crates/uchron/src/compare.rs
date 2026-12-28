@@ -9,6 +9,7 @@
 use crate::{
     align::{self, Change as InPlace},
     http1::Response,
+    pairs::{Calls, lengths},
 };
 use jiff::{civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone};
 use std::{
@@ -524,15 +525,13 @@ pub fn earlier_by(d: &Diff) -> Option<i64> {
 }
 
 /// Whether two short codes are the beginnings of a pair of long ones that is known: git tells a commit both ways.
-pub fn shortened(x: &[u8], y: &[u8], tokens: &HashMap<Vec<u8>, Vec<u8>>) -> bool {
-    x.len() == y.len() && tokens.get(x).is_some_and(|t| t == y)
+pub fn shortened(x: &[u8], y: &[u8], tokens: &dyn Calls) -> bool {
+    x.len() == y.len() && tokens.call(x) == Some(y)
 }
 
 /// The pairs of beginnings of a pair of hashes, as long as they are usually told.
 pub fn beginnings(x: &[u8], y: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
-    let hash = |s: &[u8]| matches!(s.len(), 40 | 64) && s.iter().all(u8::is_ascii_hexdigit);
-    let lengths = if hash(x) && hash(y) { 7..13 } else { 0..0 };
-    lengths.map(|n| (x[..n].to_vec(), y[..n].to_vec()))
+    lengths(x, y).map(|n| (x[..n].to_vec(), y[..n].to_vec()))
 }
 
 /// A part of a page as it is told and held against others. One that is too long is cut off, and what it ends with instead
@@ -709,13 +708,13 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
 }
 
 /// Swaps every known random token for the one a machine gave in its place.
-pub fn substitute(map: &HashMap<Vec<u8>, Vec<u8>>, b: &[u8]) -> Vec<u8> {
+pub fn substitute(map: &dyn Calls, b: &[u8]) -> Vec<u8> {
     if map.is_empty() {
         return b.to_vec();
     }
     let mut out = Vec::with_capacity(b.len());
     for word in words(b) {
-        out.extend_from_slice(map.get(word).map_or(word, Vec::as_slice));
+        out.extend_from_slice(map.call(word).unwrap_or(word));
     }
     out
 }

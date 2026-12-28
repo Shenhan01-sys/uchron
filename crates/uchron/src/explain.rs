@@ -8,13 +8,18 @@
 use crate::{
     Res,
     control::Line,
-    mend::{asked, blocks, evidence, first_line, rand, what_it_did},
+    mend::{Agent, blocks, evidence, first_line, looked, rand, what_it_did},
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// How often the agent is asked for one opinion.
 const TURNS: usize = 12;
+/// After how long it is not asked again. Somebody waits for the report.
+const WHOLE: Duration = Duration::from_secs(1_800);
 /// How many looks one answer may ask for.
 const AT_ONCE: usize = 5;
 /// How much of an opinion is told.
@@ -25,7 +30,7 @@ pub struct Plan {
     /// Which requests, and from which point, as `uchron patch` sends it.
     pub ask: Value,
     pub updates: Vec<String>,
-    pub agent: String,
+    pub agent: Agent,
     pub looks: usize,
     /// Where everything the agent was told and said is kept.
     pub dir: PathBuf,
@@ -95,21 +100,31 @@ fn opinion(answer: &str) -> Option<Value> {
 }
 
 pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
+    let found = asked(line, plan).await;
+    let ended = line.ask("done", |_| ()).await;
+    let found = found?;
+    ended?;
+    Ok(found)
+}
+
+async fn asked(line: &mut Line, plan: &Plan) -> Res<Value> {
     let heard = |said: &str| eprintln!("uchron: {said}");
     let brief = line.ask(&format!("exam {}", plan.ask), heard).await?;
     if let Some(e) = brief["error"].as_str() {
         return Err(e.into());
     }
-    let (mark, folder) = (format!("{:016x}", rand()), plan.dir.join("agent"));
-    std::fs::create_dir_all(&folder)?;
-    let (mut came, mut looks) = (String::new(), plan.looks);
+    let mark = format!("{:016x}", rand());
+    plan.agent.moves_in(line, &plan.dir).await?;
+    let (mut came, mut looks, began) = (String::new(), plan.looks, Instant::now());
     for turn in 1..=TURNS {
+        if began.elapsed() > WHOLE {
+            return Err(format!("the agent had no opinion after {} minutes", WHOLE.as_secs() / 60).into());
+        }
         let text = prompt(plan, &brief, &mark, &came, looks);
         std::fs::write(plan.dir.join(format!("{turn:02}-told.txt")), &text)?;
-        let answer = asked(&plan.agent, &folder, &text).await?;
+        let answer = plan.agent.asked(line, &plan.dir, &text).await?;
         std::fs::write(plan.dir.join(format!("{turn:02}-said.txt")), &answer)?;
         if let Some(found) = opinion(&answer) {
-            line.ask("done", |_| ()).await?;
             return Ok(found);
         }
         let commands: Vec<String> = blocks(&answer, "look").into_iter().take(looks.min(AT_ONCE)).collect();
@@ -121,12 +136,11 @@ pub async fn explain(line: &mut Line, plan: &Plan) -> Res<Value> {
         for command in commands {
             looks -= 1;
             eprintln!("uchron: the agent looks: {}", first_line(&command));
-            let r = line.ask(&format!("look {}", json!([command])), heard).await?;
+            let r = looked(line.ask(&format!("look {}", json!([command])), heard).await?)?;
             let said = evidence(&mark, r["said"].as_str().unwrap_or(""));
             came.push_str(&format!("You looked:\n```look\n{command}```\n{said}\n"));
         }
     }
-    line.ask("done", |_| ()).await?;
     Err(format!("the agent had no opinion after {TURNS} answers").into())
 }
 
@@ -142,7 +156,7 @@ pub fn text(agent: &Value) -> String {
     };
     format!(
         "Your agent {thinks}. This is an opinion, and changes nothing of the above:\n  {}",
-        agent["says"].as_str().unwrap_or("")
+        crate::mend::plainly(agent["says"].as_str().unwrap_or(""))
     )
 }
 
@@ -176,7 +190,7 @@ mod tests {
         let plan = Plan {
             ask: Value::Null,
             updates: vec!["shop-tools 1.1".into()],
-            agent: String::new(),
+            agent: Agent { command: String::new(), room: None },
             looks: 5,
             dir: PathBuf::new(),
         };

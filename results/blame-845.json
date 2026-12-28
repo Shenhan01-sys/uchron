@@ -1,0 +1,313 @@
+{
+ "kind": "blame",
+ "seed": 845,
+ "requests": 169,
+ "failed": [],
+ "promises": {
+  "promised": 41,
+  "missing": 0,
+  "doubled": 0
+ },
+ "intruder": [
+  61,
+  76,
+  77,
+  84
+ ],
+ "author": 88,
+ "told": {
+  "shows": {
+   "blamed": [
+    {
+     "at": 1798450121.56172,
+     "headers": [
+      "host",
+      "content-type",
+      "accept-encoding"
+     ],
+     "method": "POST",
+     "no": 61,
+     "status": 200,
+     "target": "/old/rename.php"
+    }
+   ],
+   "error": null,
+   "seen": {
+    "at": 1798450122.355626,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 63,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "clean": {
+    "at": 1798450119.482903,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 56,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "suspects": 2,
+   "twins": 2,
+   "seconds": 4.404798188,
+   "alone": false,
+   "idle": 2,
+   "from": 56
+  },
+  "lacks": {
+   "blamed": [
+    {
+     "at": 1798450121.56172,
+     "headers": [
+      "host",
+      "content-type",
+      "accept-encoding"
+     ],
+     "method": "POST",
+     "no": 61,
+     "status": 200,
+     "target": "/old/rename.php"
+    }
+   ],
+   "error": null,
+   "seen": {
+    "at": 1798450122.355626,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 63,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "clean": {
+    "at": 1798450119.482903,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 56,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "suspects": 2,
+   "twins": 2,
+   "seconds": 3.979992721,
+   "alone": false,
+   "idle": 2,
+   "from": 56
+  },
+  "twice": {
+   "blamed": [
+    {
+     "at": 1798450125.60824,
+     "headers": [
+      "host",
+      "content-type",
+      "accept-encoding"
+     ],
+     "method": "POST",
+     "no": 76,
+     "status": 200,
+     "target": "/old/rename.php"
+    },
+    {
+     "at": 1798450125.651728,
+     "headers": [
+      "host",
+      "content-type",
+      "accept-encoding"
+     ],
+     "method": "POST",
+     "no": 77,
+     "status": 200,
+     "target": "/old/rename.php"
+    }
+   ],
+   "error": null,
+   "seen": {
+    "at": 1798450125.654607,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 78,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1&quiet=1"
+   },
+   "clean": {
+    "at": 1798450125.597064,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 75,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1&quiet=1"
+   },
+   "suspects": 2,
+   "twins": 4,
+   "seconds": 7.369077344,
+   "alone": false,
+   "idle": 13,
+   "from": 75
+  },
+  "linked": {
+   "blamed": [
+    {
+     "at": 1798450127.675391,
+     "headers": [
+      "host",
+      "accept-encoding"
+     ],
+     "method": "GET",
+     "no": 84,
+     "status": 200,
+     "target": "/old/rename.php?id=1&title=the+intruder+sent+a+link"
+    }
+   ],
+   "error": null,
+   "seen": {
+    "at": 1798450128.202631,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 85,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "clean": {
+    "at": 1798450127.664478,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 83,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "suspects": 2,
+   "twins": 3,
+   "seconds": 7.148412201,
+   "alone": false,
+   "idle": 15,
+   "from": 83
+  },
+  "honest": {
+   "blamed": [
+    {
+     "at": 1798450129.423093,
+     "headers": [
+      "host",
+      "authorization",
+      "content-type",
+      "cookie",
+      "accept-encoding"
+     ],
+     "method": "POST",
+     "no": 88,
+     "status": 200,
+     "target": "/jsonrpc.php"
+    }
+   ],
+   "error": null,
+   "seen": {
+    "at": 1798450130.680074,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 89,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "clean": {
+    "at": 1798450128.202631,
+    "headers": [
+     "host",
+     "cookie",
+     "accept-encoding"
+    ],
+    "method": "GET",
+    "no": 85,
+    "status": 200,
+    "target": "/?controller=BoardViewController&action=show&project_id=1"
+   },
+   "suspects": 2,
+   "twins": 2,
+   "seconds": 4.180037714,
+   "alone": false,
+   "idle": 17,
+   "from": 85
+  },
+  "never": {
+   "blamed": null,
+   "error": "no answer in the journal shows \"nobody was ever shown this\": nobody was ever shown that",
+   "seen": null,
+   "clean": null,
+   "suspects": null,
+   "twins": null,
+   "seconds": null,
+   "alone": null,
+   "idle": null,
+   "from": null
+  },
+  "always": {
+   "blamed": null,
+   "error": "the page shows \"Water the plants on floor 1\" after request 1, but without that a twin gives no page, only a 302. So 1 is what lets that visitor see it, and what did it may have come before: nobody is blamed",
+   "seen": null,
+   "clean": null,
+   "suspects": null,
+   "twins": null,
+   "seconds": null,
+   "alone": null,
+   "idle": null,
+   "from": null
+  }
+ },
+ "why": "swapped: lab-shop-candidate-16 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 22.798105999999997,
+ "twins_seen": 15,
+ "checks": {
+  "no visitor's request failed": true,
+  "C1 C3 the text alone leads to the request that did it": true,
+  "C2 so does a text that is gone": true,
+  "C4 two that each did it are both found": true,
+  "C11 one that only opened a link is found among all the reads": true,
+  "C3 an honest author is named, too": true,
+  "C5 a twin without them was asked, too": true,
+  "C6 visitors never waited for it, and nothing was swapped": true,
+  "C6 no twin had a way out, and none is left": true,
+  "C7 the numbers are good for the patch": true,
+  "C7 every promise is kept, once": true,
+  "no request is older than the first point": true,
+  "C8 what nobody was shown is not found": true,
+  "C8 for what was there before the oldest point nobody is blamed": true,
+  "C10 one twin at a time": true
+ },
+ "passed": true
+}

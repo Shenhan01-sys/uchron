@@ -15,11 +15,14 @@ mod needed;
 mod rehearse;
 #[cfg(test)]
 mod review;
+pub mod room;
 mod seconds;
+mod sitting;
 
 pub use bench::Bench;
 pub use blame::{BlameAsk, Page, Sign};
 pub use exam::Exam;
+pub use sitting::Sitting;
 
 use crate::{
     Res,
@@ -86,7 +89,7 @@ const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What a twin can be.
-const ROLES: [&str; 7] = ["control", "without", "workbench", "candidate", "second", "search", "bench"];
+const ROLES: [&str; 8] = ["control", "without", "workbench", "candidate", "second", "search", "bench", "room"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
@@ -516,7 +519,7 @@ impl Birth {
         let twin = Twin::new(role, name, born.id, addr, 0, self.next)
             .timed_by(self.up.clock.like(born.ip, &born.others, 1))
             .without_those_at(born.gone)
-            .knowing(Tokens::clone(&self.tokens))
+            .knowing(&self.tokens)
             .at_once(self.at_once)
             .reading(self.largest)
             .leaving_out(&self.left_out)
@@ -602,7 +605,7 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
             None => drop(clean.remove(no)),
         }
     }
-    let (mut apart, names) = (BTreeMap::new(), w.theirs());
+    let mut apart = BTreeMap::new();
     let mut found = candidate.as_spared.lock().unwrap_or_else(|e| e.into_inner());
     let mut open = Vec::new();
     for (no, c) in &changed {
@@ -618,13 +621,14 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
             }
         }
     }
-    let own = candidate.own_names();
+    let (own, others) = (candidate.own_names(), w.own_names());
     let left = twin::at_once(&open, |(_, c, theirs, mine, _)| {
         let (page, window) = (c.page(), &unpatched.window);
-        let diffs = candidate.apart_by(&own, page.as_deref(), theirs, &names, mine, window, c.turned, &c.diffs);
+        let diffs =
+            candidate.apart_by(&own, page.as_deref(), theirs, &others.theirs(), mine, window, c.turned, &c.diffs);
         sways.left(&c.target, diffs)
     });
-    drop(own);
+    drop((own, others));
     for ((no, c, .., two), left) in open.into_iter().zip(left) {
         if left.iter().all(|d| ask.accept.iter().any(|r| r.covers(no, &c.target, &c.marks, d))) {
             found.insert(no, (two, left.clone()));
@@ -772,6 +776,8 @@ pub struct Flow {
     one: Arc<Mutex<()>>,
     /// How the flow that has the turn hears that somebody else wants it, when it is one that gives way.
     gives_way: std::sync::Mutex<Option<Arc<Notify>>>,
+    /// How an exam hears that it has to end.
+    sits: std::sync::Mutex<Option<Arc<sitting::End>>>,
     /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
     points: Mutex<()>,
     /// The machine whose memory was written out before its first point, or of which that was tried.
@@ -813,6 +819,7 @@ impl Flow {
             serving: Serving::at(dir),
             one: Arc::new(Mutex::new(())),
             gives_way: std::sync::Mutex::new(None),
+            sits: std::sync::Mutex::default(),
             points: Mutex::new(()),
             warm: Mutex::new(None),
             trouble: std::sync::Mutex::new(None),
@@ -823,6 +830,15 @@ impl Flow {
             stamp: std::sync::Mutex::new(0),
             reports,
         }
+    }
+
+    /// What the machine is called that it watches, and the folder with everything about it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.reports.parent().unwrap_or(&self.reports)
     }
 
     /// How many requests are whole in the journal, counted from the first without a gap, up to where a replay may stop.
@@ -1389,6 +1405,11 @@ impl Flow {
              in the wrong one: once more, in the other",
             birth.up.name, odd?
         ))
+    }
+
+    /// What a machine is called that is born for this part of a flow now.
+    fn next_name(&self, role: &str) -> String {
+        format!("{}-{role}-{}", self.name, self.next_run())
     }
 
     fn next_run(&self) -> u64 {
@@ -2075,7 +2096,7 @@ impl Flow {
     /// visitors wrote since the swap. With `anyway` such writes are passed over, and that machine is kept. When it fails
     /// halfway, undo can be asked again: it goes on from where it stopped.
     pub async fn undo(&self, anyway: bool, to: &Say) -> Res<Value> {
-        let _turn = self.turn().await?;
+        let _turn = self.turn_before_an_exam("somebody undoes a swap, and that goes first").await?;
         let current = self.gate.upstream();
         let (up, from, ways, owed) = match &*self.kept.lock().await {
             Some(Kept { old, from: Some(from), ways, owed }) => (old.clone(), *from, ways.clone(), owed.clone()),
@@ -2092,7 +2113,7 @@ impl Flow {
         let learned = names_for_undo(&up, &current);
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, 0, from)
             .timed_by(up.clock.again(1))
-            .knowing(learned)
+            .knowing(&learned)
             .reading(self.gate.max_body())
             .passing_on(anyway);
         (old.missed, old.otherwise) = (owed.missed.clone(), owed.otherwise.clone());

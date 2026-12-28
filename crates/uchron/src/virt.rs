@@ -15,8 +15,9 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use virtax::{
     Arrival, Client, Egress, Ended, Exec, Machine, Net, Point, PointState, RemoveDisks, Typed, UsesService, Written,
@@ -184,6 +185,31 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
             limit.as_secs()
         )
         .into()),
+    }
+}
+
+/// A disk that is being filled and has no machine yet. When nobody waits for it any more it would come all the same, and
+/// stay for good, for whatever is cleared away is found by the names of machines.
+struct LooseDisk {
+    client: Client,
+    name: Option<String>,
+}
+
+impl Drop for LooseDisk {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else { return };
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            for _ in 0..UNHURRIED.as_secs() / 5 {
+                let all = client.disks().list().await.unwrap_or_default();
+                for disk in all.into_iter().filter(|disk| disk.name == name) {
+                    if client.disk(disk.id).remove().await.is_ok() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
     }
 }
 
@@ -566,6 +592,97 @@ impl Virt {
             let _ = self.client.disk(disk.id).remove().await; // no machine took the copy
         }
         born
+    }
+
+    /// A new machine out of an image, without any network device: nobody can be reached from it. It counts as passing
+    /// until it is cleared away.
+    pub async fn without_a_net(&self, image: &str, name: &str) -> Res<String> {
+        self.passes(name).map_err(|e| format!("{name} is not born: {e}"))?;
+        // An image that nobody used here before has to be fetched.
+        let disk =
+            within(UNHURRIED, "a disk out of the image", self.client.disks().from_image(image).name(name).wait());
+        let mut loose = LooseDisk { client: self.client.clone(), name: Some(name.to_string()) };
+        let disk = disk.await.map_err(|e| format!("{image}: {e}"))?;
+        let size = virtax::Size::new(1, virtax::Bytes::gib(1));
+        let made = self.client.machines().create_oci(disk.id.clone(), size).name(name);
+        let made = made.command(["sleep"]).args(["infinity"]).wait();
+        loose.name = None; // from here on it goes with the machine, or below
+        let made = match within(TWIN, &format!("the birth of {name}"), made).await {
+            Ok(Arrival::Arrived(m)) if m.shape.nets().next().is_none() => match self.answers(m.id.as_ref()).await {
+                Ok(()) => return Ok(m.id.to_string()),
+                Err(e) => Err(e),
+            },
+            Ok(Arrival::Arrived(_)) => Err(format!("{name} has a network device, so no agent goes in").into()),
+            Ok(other) => Err(format!("{name} did not come up: {:?}", other.machine().phase).into()),
+            Err(e) => Err(e),
+        };
+        let there = self.named(|n| n == name).await.unwrap_or_default();
+        for (id, _) in &there {
+            self.remove(id).await;
+        }
+        if there.is_empty() {
+            let _ = self.client.disk(disk.id).remove().await;
+        }
+        made
+    }
+
+    /// Waits until a machine that just started does what it is told: it is there before anything in it is.
+    async fn answers(&self, machine: &str) -> Res<()> {
+        let began = Instant::now();
+        loop {
+            match self.exec(machine, "true", None).await {
+                Ok(_) => return Ok(()),
+                Err(e) if began.elapsed() > CLEAR => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
+    /// Runs a program inside for as long as somebody holds the ends of the line to it: what goes in, and what it writes.
+    pub async fn line(&self, machine: &str, command: &[&str]) -> Res<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)> {
+        let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
+        let ((say, said), (tell, told)) = (mpsc::channel(16), mpsc::channel(16));
+        let typed = tokio_stream::wrappers::ReceiverStream::new(said).map(Typed::Chunk);
+        let mut out = handle.exec(Exec::new(command.iter().copied()), typed).await?;
+        tokio::spawn(async move {
+            while let Some(Ok(written)) = out.next().await {
+                match written {
+                    Written::Output(b) if tell.send(b.to_vec()).await.is_err() => break,
+                    Written::Exited(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        Ok((say, told))
+    }
+
+    /// Tells a command inside a text, and gives how it ended, what it answered, and what it complained of.
+    pub async fn tell(
+        &self,
+        machine: &str,
+        command: &str,
+        folder: &str,
+        env: &[(&str, &str)],
+        text: &[u8],
+    ) -> Res<(Option<i32>, String, String)> {
+        let handle = self.client.machine(machine.parse::<virtax::MachineId>()?);
+        let exec = env.iter().fold(Exec::new(["sh", "-c", command]).cwd(folder), |exec, (k, v)| exec.env(*k, *v));
+        let typed: Vec<Typed> = text.chunks(CHUNK).map(|c| Typed::Chunk(c.to_vec())).chain([Typed::End]).collect();
+        let mut out = handle.exec(exec, tokio_stream::iter(typed)).await?;
+        let (mut said, mut complains, mut code) = (Vec::new(), Vec::new(), None);
+        while let Some(written) = out.next().await {
+            match written? {
+                Written::Output(b) => said.extend(b),
+                Written::Errors(b) if complains.len() < SAID => complains.extend(b),
+                Written::Exited(Ended::Code(c)) => code = Some(c),
+                _ => {}
+            }
+            if said.len() > 4 * SAID {
+                return Err(format!("it said more than {} KiB", (4 * SAID) >> 10).into());
+            }
+        }
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        Ok((code, text(said), text(complains)))
     }
 
     async fn shut_in(&self, machine: &str) -> Res<bool> {

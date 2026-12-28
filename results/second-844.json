@@ -1,0 +1,49 @@
+{
+ "kind": "points second",
+ "seed": 844,
+ "requests": 277,
+ "failed": [],
+ "promises": [
+  {
+   "promised": 47,
+   "missing": 0,
+   "doubled": 0
+  },
+  {
+   "promised": 69,
+   "missing": 0,
+   "doubled": 0
+  }
+ ],
+ "why": [
+  "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+  "pnt_826e72e13a3848e19ac9 is from before another machine took the place of the one it holds, so the twins have no patch that went in since. Swapped in, the patched one would open those holes again. Give a point from after that, or say --anew when the command puts in all of them",
+  "nothing speaks against the patch; not asked to swap it in",
+  "swapped: lab-shop-candidate-3 answers now; lab-shop-candidate-1 is kept for undo",
+  "swapped: lab-shop-candidate-4 answers now; lab-shop-candidate-1 is kept for undo"
+ ],
+ "undo": null,
+ "changed": [
+  0,
+  0,
+  0,
+  0
+ ],
+ "patches": [
+  "/root/first-patch",
+  "/root/second-patch"
+ ],
+ "checks": {
+  "no visitor's request failed, and nobody had to log in again": true,
+  "the first patch went in": true,
+  "from before the first patch, a swap is refused with a reason": true,
+  "a rehearsal from there is still allowed": true,
+  "from a point of the new machine, the control twin answered exactly like it": true,
+  "the second patch went in on top of the first": true,
+  "the machine with both kept every promise, once": true,
+  "undo of the second leaves the first": true,
+  "both at once from before the first go in with --anew": true,
+  "every promise is kept in the end, once": true
+ },
+ "passed": true
+}

@@ -7,6 +7,7 @@
 
 mod align;
 mod audit;
+mod book;
 mod clock;
 mod compare;
 mod control;
@@ -17,10 +18,13 @@ mod html;
 mod http1;
 mod journal;
 mod judge;
+mod lease;
 mod mend;
 mod names;
+mod pairs;
 mod points;
 mod record;
+mod relay;
 mod report;
 mod rules;
 mod secrets;
@@ -55,10 +59,15 @@ usage:
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
                          [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
-  uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
-                        [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
+  uchron mend <machine> --attack RULES --agent COMMAND|--hired [--from now|TIME|POINT] [--accept RULES]
+                        [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json] [ROOM]
   uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
-                         [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json]
+                         [--agent COMMAND|--hired] [--looks 10] [--in MACHINE] [--at-once 4] [--json] [ROOM]
+  uchron hire <machine> --agent-image NAME@sha256:SUM --agent COMMAND --until TIME [--agent-with FILE]...
+                        [--model-at URL --model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]
+                        [--looks 20] [--tries 5]
+  uchron hired <machine> [--check [--known SUM]] [--json]
+  uchron dismiss <machine>
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
@@ -68,7 +77,7 @@ usage:
   uchron version
 
 Every command takes --data DIR: the machine's journal, control socket and reports, ~/.uchron/<machine>
-unless given. Every command but watch and report asks the running watch.
+unless given. Every command but watch, report, hire and hired asks the running watch.
 
 watch goes on with the journal an earlier watch of the same machine left, so points from before stay good.
 Before it lets anybody in it takes a point of a machine that has none, and then one every hour in which somebody came.
@@ -125,6 +134,20 @@ attack and what it did, may run commands on a copy nobody patched, and gets a re
 touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
 with the command by which a person puts it in.
 
+ROOM is for an agent that you do not trust: --agent-image IMAGE [--agent-with FILE]... [--model-at URL
+--model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
+device, and COMMAND runs there beside the files. What it asks http://127.0.0.1:8080, which is $UCHRON_MODEL and
+$ANTHROPIC_BASE_URL in there, uchron passes on to URL when it is a question to a model and nothing else, so many times at
+most, with the headers in the key file, such as \"x-api-key: ...\". The agent never sees them. Whoever runs that model
+reads what the agent does: pages of the copy, and what stands on its disk.
+
+hire writes down that somebody else's agent may work here, and mend --hired and audit --hired then have it do that. It
+always lives in a ROOM. The gate starts only the image and the files that were hired, until the time is over, and --asks
+counts for all of that time. dismiss ends it at once: what the agent is at is broken off, and its machine goes. So does an
+undo, which waits for no agent. hired tells who it is, what is left, and who reads what it sees. All that a hired agent was
+told, said and asked is written down with its sums, and hired --check finds a letter that was changed since. Uchron takes no
+money.
+
 audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
 since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
 every request since again, and looks for the few requests that everything else follows from. When several updates change
@@ -165,7 +188,7 @@ const STARTS: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 5] = ["swap", "json", "anew", "anyway", "beside"];
+const SWITCHES: [&str; 7] = ["swap", "json", "anew", "anyway", "beside", "hired", "check"];
 
 const WATCHING: [&str; 13] = [
     "with",
@@ -183,7 +206,26 @@ const WATCHING: [&str; 13] = [
     "keep-daily",
 ];
 const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
-const MENDING: [&str; 10] = ["attack", "agent", "from", "accept", "with", "in", "tries", "looks", "json", "at-once"];
+const MENDING: [&str; 18] = [
+    "attack",
+    "agent",
+    "hired",
+    "agent-image",
+    "agent-with",
+    "model-at",
+    "model-key-file",
+    "model",
+    "answer-tokens",
+    "asks",
+    "from",
+    "accept",
+    "with",
+    "in",
+    "tries",
+    "looks",
+    "json",
+    "at-once",
+];
 
 struct Args {
     words: Vec<String>,
@@ -289,8 +331,22 @@ async fn asked(dir: &Path, command: &str) -> Res<Value> {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// Has large pieces of memory given back as soon as they are free. The C library takes more and more of them out of its own
+/// stock otherwise, one for each thread, and a gate that once held a few large answers never gets smaller again.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    // SAFETY: it only sets a number, and nothing else runs yet.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
+}
+
+fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+    runtime.expect("the threads that serve visitors").block_on(run());
+}
+
+async fn run() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let rest = raw.get(1..).unwrap_or_default();
     let done = match raw.first().map(String::as_str) {
@@ -298,6 +354,9 @@ async fn main() {
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
         Some("audit") => audit(rest).await,
+        Some("hire") => hire(rest).await,
+        Some("hired") => hired(rest),
+        Some("dismiss") => dismiss(rest).await,
         Some("updates") => updates(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest),
@@ -318,7 +377,7 @@ async fn main() {
     std::process::exit(match done {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("uchron: {e}");
+            eprintln!("uchron: {}", mend::plainly(&e.to_string()));
             1
         }
     });
@@ -751,6 +810,138 @@ async fn patch(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// The flags of a machine for an agent.
+const ROOM: [&str; 7] = ["agent-image", "agent-with", "model-at", "model-key-file", "model", "answer-tokens", "asks"];
+
+/// The hired agent, by what stands on its paper. That is only what this side has to know: the gate reads the paper itself.
+fn on_paper(a: &Args, data: &Path) -> Res<(mend::Agent, usize, usize)> {
+    if let Some(flag) = ROOM.iter().chain(&["agent"]).find(|f| a.flag(f).is_some()) {
+        return Err(format!("--{flag} stands on the paper of an agent that is --hired already").into());
+    }
+    let paper = lease::read(data)?.ok_or("no agent is hired here: uchron hire does that")?;
+    let number = |k: &str| paper[k].as_u64().unwrap_or(0) as usize;
+    let command = paper["agent"].as_str().unwrap_or_default().to_string();
+    Ok((mend::Agent { command, room: Some(json!({"hired": true})) }, number("looks"), number("tries")))
+}
+
+/// Whatever comes of this, or nothing when somebody presses Ctrl-C. What a hired agent did until then has to be written down as
+/// well. One that runs beside uchron is ended where it was started.
+async fn unless_interrupted<T>(a: &Args, work: impl Future<Output = Res<T>>) -> Res<T> {
+    tokio::select! {
+        done = work => done,
+        _ = tokio::signal::ctrl_c(), if a.flag("hired").is_some() => Err("it was interrupted".into()),
+    }
+}
+
+/// Writes into the book what a hired agent did, when it was one, and whatever came of it.
+fn written_down(a: &Args, data: &Path, work: &str, paper: &Option<Value>, dir: &Path) -> Res<()> {
+    if a.flag("hired").is_none() {
+        return Ok(());
+    }
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or("a piece of work without a folder")?;
+    book::write(data, &format!("{work}s/{name}"), json!({"work": work, "paper": paper}), gate::now())
+}
+
+/// Writes down that an agent may work for this gate.
+async fn hire(raw: &[String]) -> Res<()> {
+    let known: Vec<&str> = ROOM.iter().copied().chain(["agent", "until", "looks", "tries"]).collect();
+    let a = Args::parse(raw, &known, 1, false)?;
+    let machine = a.word(0, "machine")?;
+    let agent = a.flag("agent").ok_or("hire needs --agent COMMAND, which reads a text and writes its answer")?;
+    let until = a.flag("until").ok_or("hire needs --until, the time when the agent's work here ends")?;
+    a.flag("agent-image").ok_or("a hired agent lives in a machine of its own: give --agent-image NAME@sha256:SUM")?;
+    let mut paper = living(&a, agent)?.room.ok_or("a hired agent needs a room")?;
+    let number = |flag: &str, usual: u64| a.flag(flag).map_or(Ok(usual), str::parse::<u64>);
+    paper["gate"] = json!(machine);
+    paper["agent"] = json!(agent);
+    paper["until"] = json!(points::deadline(until, gate::now())?);
+    paper["looks"] = json!(number("looks", 20)?);
+    paper["tries"] = json!(number("tries", 5)?.max(1));
+    let data = a.data(machine);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&data)?;
+    // The one before is hired no more, and what it is at ends as with a dismissal.
+    if lease::dismiss(&data)? {
+        let _ = control::ask(&data.join("control.sock"), "dismiss", |_| ()).await;
+    }
+    println!("{}", lease::text(&lease::hire(&data, paper, gate::now())?, 0, gate::now()));
+    Ok(())
+}
+
+/// Tells who is hired. It exits with 3 when nobody is, or the time is over.
+fn hired(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &["json", "check", "known"], 1, false)?;
+    let data = a.data(a.word(0, "machine")?);
+    if a.flag("check").is_some() || a.flag("known").is_some() {
+        let r = book::check(&data, a.flag("known"))?;
+        println!("{}", if a.flag("json").is_some() { r.to_string() } else { book::text(&r) });
+        if r["wrong"].as_array().is_some_and(|wrong| !wrong.is_empty()) {
+            std::process::exit(REFUSED);
+        }
+        return Ok(());
+    }
+    let (paper, asked, now) = (lease::read(&data)?, lease::asked(&data), gate::now());
+    let holds = paper.as_ref().is_some_and(|p| p["until"].as_f64().is_some_and(|until| until > now));
+    match (a.flag("json").is_some(), &paper) {
+        (true, _) => println!("{}", json!({"paper": paper, "asked": asked, "holds": holds})),
+        (_, Some(paper)) => println!("{}", lease::text(paper, asked, now)),
+        (_, None) => println!("nobody is hired here"),
+    }
+    if !holds {
+        std::process::exit(REFUSED);
+    }
+    Ok(())
+}
+
+/// Ends it at once. The paper goes first, so nothing can begin any more, and then the gate breaks off what is going on.
+async fn dismiss(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &[], 1, false)?;
+    let data = a.data(a.word(0, "machine")?);
+    let hired = lease::dismiss(&data)?;
+    let stopped = match control::ask(&data.join("control.sock"), "dismiss", |_| ()).await {
+        Ok(r) => r["stopped"] == true,
+        Err(e) if hired => {
+            println!("nobody is hired here any more. What an agent may have been at could not be asked: {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    println!(
+        "{}{}",
+        if hired { "nobody is hired here any more" } else { "nobody was hired here" },
+        if stopped { ", and what the agent was at is broken off. What it had found stays" } else { "" }
+    );
+    Ok(())
+}
+
+/// Who the agent is and where it lives: beside uchron, or with --agent-image in a machine of its own.
+fn living(a: &Args, agent: &str) -> Res<mend::Agent> {
+    let command = agent.to_string();
+    let Some(image) = a.flag("agent-image") else {
+        let needs = ROOM.into_iter().find(|f| a.flag(f).is_some());
+        return match needs {
+            Some(flag) => {
+                Err(format!("--{flag} is for an agent in a machine of its own: give --agent-image as well").into())
+            }
+            None => Ok(mend::Agent { command, room: None }),
+        };
+    };
+    let there = |file: &str| std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"));
+    let with = a.flag("agent-with").into_iter().flat_map(str::lines).map(there).collect::<Result<Vec<_>, _>>()?;
+    let key = a.flag("model-key-file").map(there).transpose()?;
+    if let Some(at) = a.flag("model-at") {
+        relay::Model::new(at, key.clone())?;
+        // Some search the web whatever they are asked, and some run elsewhere than the address says.
+        a.flag("model").ok_or("--model-at needs --model NAME: which one is asked is not for the agent to choose")?;
+    } else if key.is_some() {
+        return Err("--model-key-file needs --model-at, the address it is for".into());
+    }
+    let asks = a.flag("asks").map_or(Ok(200), str::parse::<u64>)?;
+    let longest = a.flag("answer-tokens").map(str::parse::<u64>).transpose()?;
+    let room = json!({"image": image, "with": with, "model": a.flag("model-at"), "key": key, "asks": asks,
+        "model_name": a.flag("model"), "longest": longest});
+    Ok(mend::Agent { command, room: Some(room) })
+}
+
 /// Lets an agent write the patch. What comes out is a file and the command that puts it in, for a person.
 async fn mend(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw, &MENDING, 1, false)?;
@@ -758,21 +949,33 @@ async fn mend(raw: &[String]) -> Res<()> {
     if a.flag("swap").is_some() {
         return Err("mend never swaps: read the patch it ends with, and put it in with uchron patch --swap".into());
     }
-    let agent = a.flag("agent").ok_or("mend needs --agent COMMAND, which reads a text and writes its answer")?;
+    let data = a.data(machine);
+    let (agent, looks, tries) = match a.flag("hired") {
+        Some(_) => on_paper(&a, &data)?,
+        None => {
+            let agent =
+                a.flag("agent").ok_or("mend needs --agent COMMAND, which reads a text and writes its answer")?;
+            (living(&a, agent)?, usize::MAX, usize::MAX)
+        }
+    };
     let mut ask = asking(&a)?;
     ask["command"] = json!("true");
     let number = |flag: &str, usual: usize| a.flag(flag).map_or(Ok(usual), str::parse::<usize>);
-    let data = a.data(machine);
     let dir = data.join("mends").join(format!("{:.0}", gate::now()));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let plan = mend::Plan {
         ask,
-        agent: agent.to_string(),
-        tries: number("tries", 5)?.max(1),
-        looks: number("looks", 20)?,
+        agent,
+        tries: number("tries", 5)?.max(1).min(tries),
+        looks: number("looks", 20)?.min(looks),
         dir: std::fs::canonicalize(&dir)?,
     };
-    let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await?;
+    let paper = lease::read(&data)?;
+    let mut line = control::Line::open(&data.join("control.sock")).await?;
+    let r = unless_interrupted(&a, mend::mend(&mut line, &plan)).await;
+    line.leave().await;
+    written_down(&a, &data, "mend", &paper, &plan.dir)?;
+    let r = r?;
     let told = plan.dir.display().to_string();
     let Some(script) = r["script"].as_str() else {
         if a.flag("json").is_some() {
@@ -793,12 +996,20 @@ async fn mend(raw: &[String]) -> Res<()> {
         put_in.push_str(&format!(" --with {}", quoted(file)));
     }
     put_in.push_str(&format!(" --swap -- 'sh {name}'"));
+    let patch = std::fs::read_to_string(script)?;
+    let unseen = mend::unseen(&patch);
     if a.flag("json").is_some() {
-        println!("{}", json!({"fine": true, "script": script, "told": told, "put_in": put_in, "run": r["run"]}));
+        println!(
+            "{}",
+            json!({"fine": true, "script": script, "told": told, "put_in": put_in, "run": r["run"], "unseen": unseen})
+        );
     } else {
         println!("\n{}\n", r["report"].as_str().unwrap_or_default());
+        println!("The patch, which nobody has read yet:\n\n{}", mend::plainly(&patch));
+        unseen.iter().for_each(|what| println!("LOOK TWICE: {what}"));
         println!(
-            "Read the patch, {script}, and what the agent was told and said, in {told}. It goes in with:\n\n  {put_in}"
+            "\nIt changes no answer that anybody got so far, and a door that nobody knocked at yet would not show. So read it \
+             first: {script}. What the agent was told and said is in {told}. The patch goes in with:\n\n  {put_in}"
         );
     }
     Ok(())
@@ -829,7 +1040,25 @@ async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &
 
 /// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
 async fn audit(raw: &[String]) -> Res<()> {
-    let known = ["updates", "restart", "from", "accept", "agent", "looks", "in", "at-once", "json"];
+    let known = [
+        "updates",
+        "restart",
+        "from",
+        "accept",
+        "agent",
+        "hired",
+        "agent-image",
+        "agent-with",
+        "model-at",
+        "model-key-file",
+        "model",
+        "answer-tokens",
+        "asks",
+        "looks",
+        "in",
+        "at-once",
+        "json",
+    ];
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
     let data = a.data(machine);
@@ -864,8 +1093,15 @@ async fn audit(raw: &[String]) -> Res<()> {
         true => Value::Null,
         false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
     };
+    let (paper, file) = (lease::read(&data)?, dir.join("audit.json"));
     // The verdict is there before anybody is asked for an opinion, and stays as it is.
-    if let (Some(agent), false) = (a.flag("agent"), roots.is_empty()) {
+    // Whether the agent is still hired is found out only now: when it is not, there is a verdict all the same.
+    let agent = match (a.flag("hired"), a.flag("agent")) {
+        (Some(_), _) => Some(on_paper(&a, &data).map(|(agent, may, _)| (agent, looks.min(may)))),
+        (None, Some(agent)) => Some(living(&a, agent).map(|agent| (agent, looks))),
+        _ => None,
+    };
+    if let (Some(agent), false) = (agent, roots.is_empty()) {
         let mut ask = plan.ask.clone();
         ask["from"] = r["point"].clone();
         ask["before"] = Value::Null;
@@ -874,10 +1110,22 @@ async fn audit(raw: &[String]) -> Res<()> {
         ask["with"] = json!([]);
         let updates = plan.updates.all.iter().map(|u| u.name.clone()).collect();
         let dir = std::fs::canonicalize(&dir)?;
-        let asked = explain::Plan { ask, updates, agent: agent.to_string(), looks, dir };
-        r["agent"] = explain::explain(&mut line, &asked).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+        let asks = async |(agent, looks)| {
+            let plan = explain::Plan { ask, updates, agent, looks, dir };
+            unless_interrupted(&a, explain::explain(&mut line, &plan)).await
+        };
+        // An agent may take long, and nobody shall lose the verdict over it.
+        std::fs::write(&file, serde_json::to_vec_pretty(&r)?)?;
+        eprintln!("uchron: the verdict is there, in {}. Now the agent is asked", file.display());
+        let told = match agent {
+            Ok(agent) => asks(agent).await,
+            Err(e) => Err(e),
+        };
+        r["agent"] = told.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
-    std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;
+    line.leave().await;
+    std::fs::write(&file, serde_json::to_vec_pretty(&r)?)?;
+    written_down(&a, &data, "audit", &paper, &dir)?;
     match a.flag("json").is_some() {
         true => println!("{r}"),
         false => println!("\n{}", audit::text(machine, &r, &began)),

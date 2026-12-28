@@ -83,10 +83,10 @@ fn line(out: &mut Vec<u8>, name: &str, value: &[u8]) {
 
 /// A request head, read before its body so that a visitor waiting on `Expect: 100-continue` can be told to go on.
 pub struct RequestHead {
-    method: String,
-    target: String,
-    version: u8,
-    headers: Headers,
+    pub method: String,
+    pub target: String,
+    pub version: u8,
+    pub headers: Headers,
 }
 
 impl RequestHead {
@@ -341,22 +341,30 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     async fn chunks(&mut self, max: usize) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         loop {
-            let size_line = self.line(4096).await?;
-            let size_text = String::from_utf8_lossy(&size_line);
-            let size = size_text.split(';').next().unwrap_or("").trim();
-            let n = usize::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))?;
+            let n = self.chunk_size().await?;
             if n == 0 {
-                while !self.line(MAX_HEAD).await?.is_empty() {} // trailers end at an empty line
                 return Ok(body);
             }
             if n > max - body.len() {
                 return Err(bad("body too large"));
             }
             body.extend_from_slice(&self.exact(n).await?);
-            if !self.line(2).await?.is_empty() {
-                return Err(bad("chunk without its line end"));
-            }
+            self.chunk_end().await?;
         }
+    }
+
+    /// How long the next chunk is: nothing at the end, and then what may come after the last one is read as well.
+    async fn chunk_size(&mut self) -> io::Result<usize> {
+        let size_line = self.line(4096).await?;
+        let size_text = String::from_utf8_lossy(&size_line);
+        let size = size_text.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))?;
+        while n == 0 && !self.line(MAX_HEAD).await?.is_empty() {} // trailers end at an empty line
+        Ok(n)
+    }
+
+    async fn chunk_end(&mut self) -> io::Result<()> {
+        if self.line(2).await?.is_empty() { Ok(()) } else { Err(bad("chunk without its line end")) }
     }
 
     async fn head<T>(&mut self, parse: fn(&[u8]) -> Parsed<T>) -> io::Result<Option<T>> {
@@ -397,6 +405,50 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         };
         let RequestHead { method, target, version, headers } = head;
         Ok(Request { method, target, version, headers, body, framed })
+    }
+
+    /// Hands on so many bytes as they come.
+    async fn hand_on(&mut self, mut n: usize, to: &mut impl io::Write) -> io::Result<()> {
+        while n > 0 {
+            if self.pending().is_empty() && self.fill().await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let some = n.min(self.pending().len());
+            to.write_all(&self.pending()[..some])?;
+            self.pos += some;
+            n -= some;
+        }
+        Ok(())
+    }
+
+    /// The same as [`Reader::request_body`] for one that may be large: it goes elsewhere as it comes, and never is in memory
+    /// as a whole. Gives its length.
+    pub async fn request_body_into(
+        &mut self,
+        head: &RequestHead,
+        max: usize,
+        to: &mut impl io::Write,
+    ) -> io::Result<usize> {
+        if !chunked(&head.headers) {
+            let n = content_length(&head.headers)?.unwrap_or(0);
+            if n > max {
+                return Err(bad("body too large"));
+            }
+            return self.hand_on(n, to).await.map(|()| n);
+        }
+        let mut all = 0;
+        loop {
+            let n = self.chunk_size().await?;
+            if n == 0 {
+                return Ok(all);
+            }
+            if n > max - all {
+                return Err(bad("body too large"));
+            }
+            self.hand_on(n, to).await?;
+            self.chunk_end().await?;
+            all += n;
+        }
     }
 
     /// What came early for the next message, and the connection.

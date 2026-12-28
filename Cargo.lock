@@ -1372,12 +1372,15 @@ dependencies = [
  "base64",
  "flate2",
  "futures-util",
+ "hashbrown 0.17.2",
  "httparse",
  "jiff",
+ "libc",
  "memchr",
  "parse_datetime",
  "ring",
  "rustix",
+ "serde",
  "serde_json",
  "similar",
  "tokio",
@@ -1403,6 +1406,10 @@ dependencies = [
  "tokio",
  "uchron-clock",
 ]
+
+[[package]]
+name = "uchron-room"
+version = "0.1.0"
 
 [[package]]
 name = "unicase"

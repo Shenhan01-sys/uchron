@@ -5,21 +5,161 @@
 //! This keeps secrets out of prompts and logs. It holds nobody back who wants them: whoever may run commands on a copy
 //! of the machine can have them printed in a way that nothing here knows.
 
-use crate::{http1::Headers, record::Record};
+use crate::{
+    Res,
+    http1::Headers,
+    record::{Record, Tail},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Number, Value};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, hash_map::RandomState},
+    fmt,
+    hash::BuildHasher,
+    sync::{Arc, Mutex},
+};
 
 /// Shorter values are words of everyday life, and hiding them would hide the page.
 const SHORTEST: usize = 4;
 /// A mixture of letters and digits this long is a code of some kind, wherever it stands.
 const CODE: usize = 20;
 
+/// Whoever writes a text can make it look like nothing but secrets. This many of them are remembered by their look alone,
+/// and a value is looked for behind telling names until so many times the text was read.
+const SPOTTED: usize = 50_000;
+const READ_AGAIN: usize = 8;
+/// Of a longer value only this many bytes are kept, and a sum over all of it: somebody's cookie may have thousands, and
+/// another thousand with each answer.
+const HEAD: usize = 256;
+/// How much may be done for each byte of a text, where one step is one value looked at or a few bytes summed up. Texts that
+/// somebody made for it could take hours; what others write takes a hundredth of this.
+const STEPS: usize = 16;
+/// And so much for any question, however short it is.
+const SOME_STEPS: usize = 16 << 20;
+const COMPARED: usize = 4;
+/// What is told instead of a text with more in it. A part of it would hold what could not be hidden.
+pub const TOO_MANY: &str = "[left out: more of this looks like secrets than can be hidden]";
+/// So many values are kept with a number each. Somebody may send millions in one request, and of what comes after these only
+/// the words are remembered, eight bytes for each. In 64 MiB there are not as many, but in two requests there may be. Beyond it
+/// an agent is told nothing any more, which is better than a gate without memory, or a secret that is told.
+const MOST: usize = 200_000;
+const MOST_WORDS: usize = 14_000_000;
+/// How much of the journal is read at once.
+const AT_ONCE: usize = 1 << 20;
+/// How many parts a JSON may have. A few bytes for each become a hundred times as many in memory.
+const PARTS: usize = 50_000;
+
+type Sum = [u8; 16];
+
+/// A value, or the first bytes of longer ones.
+struct Known {
+    begins: Arc<[u8]>,
+    /// When it is a value itself, its number.
+    number: Option<usize>,
+    /// How long those are that begin like this and are longer, the longest first.
+    longer: Vec<usize>,
+    /// The longest of the others that this one begins with.
+    shorter: Option<u32>,
+}
+
 #[derive(Default)]
 pub struct Secrets {
-    numbers: HashMap<String, usize>,
-    /// The same values, the longest first: one may be the beginning of another.
-    longest: Vec<String>,
+    /// Every value with its number, and longer ones by their sum.
+    numbers: HashMap<Arc<[u8]>, usize>,
+    long: HashMap<Sum, usize>,
+    /// How the longer ones begin, and how long those are.
+    begin: HashMap<Arc<[u8]>, BTreeSet<usize>>,
+    /// The same in the order of their bytes, once somebody looks for them.
+    sorted: Vec<Known>,
+    /// The first letters of all of them, for most places of a text begin none.
+    heads: HashSet<[u8; SHORTEST]>,
+    /// The words of whatever there was no room for any more, and how they are made to numbers.
+    words: HashSet<u64>,
+    hasher: RandomState,
+    /// How many are remembered by their look alone.
+    spotted: usize,
+    /// How many steps are left for what is being cleaned.
+    steps: usize,
+    /// Whether something was left out for want of room.
+    full: bool,
+}
+
+fn sum(value: &[u8]) -> Sum {
+    let sum = ring::digest::digest(&ring::digest::SHA256, value);
+    *sum.as_ref().first_chunk().expect("it has 32 bytes")
+}
+
+/// The words of a text, each with the place where it begins.
+fn pieces(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let sign = |c: char| c.is_whitespace() || "\"'`,;=:<>&()[]{}\\|".contains(c);
+    let end = |c: char| matches!(c, '.' | '!' | '?');
+    let begins = |piece: &str| piece.as_ptr() as usize - text.as_ptr() as usize;
+    text.split(sign).map(move |piece| piece.trim_matches(end)).map(move |piece| (begins(piece), piece))
+}
+
+/// Whether what stands under this name in a message is no words of anybody's, but of the language that agents and models speak.
+/// With something else in its place the model would refuse the question, and any cookie may hold a word like `auto`.
+fn spoken(name: &str, text: &str) -> bool {
+    let of = |signs: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || signs.as_bytes().contains(&b));
+    match name {
+        "role" | "type" | "name" | "media_type" | "id" | "tool_use_id" | "tool_call_id" => {
+            text.len() <= 128 && of("_-./:")
+        }
+        "signature" | "data" => of("+/=-_"),
+        _ => false,
+    }
+}
+
+/// Every text in which somebody may say something. With `any` that is all of them, and so it is in what a tool is told.
+fn said<'a>(name: &str, any: bool, v: &'a mut Value, all: &mut Vec<&'a mut String>) {
+    match v {
+        Value::String(s) if any || !spoken(name, s) => all.push(s),
+        Value::Array(list) => list.iter_mut().for_each(|v| said(name, any, v, all)),
+        Value::Object(parts) => parts.iter_mut().for_each(|(of, v)| said(of, any || name == "input", v, all)),
+        _ => {}
+    }
+}
+
+/// Does something with the secrets on a thread of its own: it takes a while, somebody else may be at it, and whoever asks may
+/// have visitors to serve or an exam to end.
+pub async fn with<T: Send + 'static>(
+    secrets: &Arc<Mutex<Secrets>>,
+    work: impl FnOnce(&mut Secrets) -> T + Send + 'static,
+) -> T {
+    let secrets = secrets.clone();
+    let work = move || work(&mut secrets.lock().unwrap_or_else(|e| e.into_inner()));
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// Learns from every request from `no` on. They are read a few at a time, for the gate needs the tail as well, and no more
+/// of them than fit into a little memory.
+pub async fn learn(secrets: &Arc<Mutex<Secrets>>, tail: &tokio::sync::Mutex<Tail>, mut no: u64) -> Res<()> {
+    loop {
+        let few = tail.lock().await.few(no, AT_ONCE)?;
+        let Some((few, next)) = few else { return Ok(()) };
+        no = next;
+        with(secrets, move |s| {
+            few.iter().for_each(|r| s.learn(r));
+            s.has_room()
+        })
+        .await?;
+    }
+}
+
+/// A JSON, unless it has so many parts that reading it would fill the memory.
+pub fn json(text: &[u8]) -> Option<Value> {
+    let (mut parts, mut quoted, mut i) = (0, false, 0);
+    while i < text.len() {
+        match text[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b',' | b'[' | b'{' if !quoted => parts += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (parts <= PARTS).then(|| serde_json::from_slice(text).ok()).flatten()
 }
 
 /// Whether a field, header or setting of this name holds something nobody should be told.
@@ -122,15 +262,192 @@ fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
+/// A part of a JSON, and whether it stands behind a telling name.
+struct Named<'a> {
+    secrets: &'a mut Secrets,
+    named: bool,
+}
+
+impl Named<'_> {
+    fn number<E>(self, n: impl Into<Number>) -> Result<(), E> {
+        if self.named {
+            self.secrets.add(&n.into().to_string());
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Named<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, read: D) -> Result<(), D::Error> {
+        read.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Named<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut all: A) -> Result<(), A::Error> {
+        while let Some(name) = all.next_key::<String>()? {
+            let named = self.named || private(&name) || personal(&name);
+            all.next_value_seed(Named { secrets: self.secrets, named })?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<(), A::Error> {
+        while all.next_element_seed(Named { secrets: self.secrets, named: self.named })?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<(), E> {
+        if self.named {
+            self.secrets.add(s);
+        }
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<(), E> {
+        self.number(n)
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<(), E> {
+        self.number(n)
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<(), E> {
+        Number::from_f64(n).map_or(Ok(()), |n| self.number(n))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 impl Secrets {
+    fn knows(&self, value: &[u8]) -> bool {
+        if value.len() > HEAD { self.long.contains_key(&sum(value)) } else { self.numbers.contains_key(value) }
+    }
+
+    /// Whether all of its words are among those that found no room.
+    fn knows_words(&self, value: &str) -> bool {
+        let mut all = pieces(value).filter(|(_, piece)| piece.len() >= SHORTEST).peekable();
+        !self.words.is_empty() && all.peek().is_some() && all.all(|(_, piece)| self.has_word(piece))
+    }
+
+    fn has_word(&self, piece: &str) -> bool {
+        self.words.contains(&self.hasher.hash_one(piece))
+    }
+
     fn add(&mut self, value: &str) {
-        let value = value.trim();
-        if value.len() < SHORTEST || value.starts_with('«') || self.numbers.contains_key(value) {
+        let text = value.trim();
+        let value = text.as_bytes();
+        if value.len() < SHORTEST || text.starts_with('«') || self.knows(value) {
             return;
         }
-        self.numbers.insert(value.to_string(), self.numbers.len() + 1);
-        let at = self.longest.partition_point(|v| v.len() >= value.len());
-        self.longest.insert(at, value.to_string());
+        let number = self.numbers.len() + self.long.len() + 1;
+        if number > MOST {
+            for (_, piece) in pieces(text).filter(|(_, piece)| piece.len() >= SHORTEST) {
+                self.full |= self.words.len() >= MOST_WORDS;
+                if !self.full {
+                    self.words.insert(self.hasher.hash_one(piece));
+                }
+            }
+            return;
+        }
+        self.heads.extend(value.first_chunk());
+        self.sorted.clear();
+        if value.len() <= HEAD {
+            self.numbers.insert(value.into(), number);
+            return;
+        }
+        self.long.insert(sum(value), number);
+        match self.begin.get_mut(&value[..HEAD]) {
+            Some(all) => _ = all.insert(value.len()),
+            None => _ = self.begin.insert(value[..HEAD].into(), BTreeSet::from([value.len()])),
+        }
+    }
+
+    /// Remembers what only looks like a secret. Tells whether there was room for it.
+    fn add_spotted(&mut self, value: &str) -> bool {
+        if value.trim().len() < SHORTEST || self.knows(value.trim().as_bytes()) || self.knows_words(value.trim()) {
+            return true;
+        }
+        self.spotted += 1;
+        if self.spotted <= SPOTTED {
+            self.add(value);
+        }
+        self.spotted <= SPOTTED
+    }
+
+    /// Tells whoever pays for the agent when visitors sent more than can be remembered.
+    pub fn has_room(&self) -> Res<()> {
+        let why = format!(
+            "nothing may be told to an agent: more than {MOST_WORDS} different passwords, keys, cookies or tokens went \
+             through the gate lately, and there is no room to remember which of them have to be hidden. Somebody may have \
+             sent them for that"
+        );
+        if self.full { Err(why.into()) } else { Ok(()) }
+    }
+
+    /// Puts all of them in order, when there is a new one.
+    fn sort(&mut self) {
+        if !self.sorted.is_empty() {
+            return;
+        }
+        let known =
+            |begins: &Arc<[u8]>, number| Known { begins: begins.clone(), number, longer: vec![], shorter: None };
+        self.sorted.extend(self.numbers.iter().map(|(value, number)| known(value, Some(*number))));
+        self.sorted.extend(self.begin.keys().filter(|b| !self.numbers.contains_key(*b)).map(|b| known(b, None)));
+        self.sorted.sort_unstable_by(|a, b| a.begins.cmp(&b.begins));
+        let mut open: Vec<u32> = Vec::new();
+        for i in 0..self.sorted.len() {
+            if let Some(all) = self.begin.get(&self.sorted[i].begins) {
+                self.sorted[i].longer = all.iter().rev().copied().collect();
+            }
+            while open.pop_if(|o| !self.sorted[i].begins.starts_with(&self.sorted[*o as usize].begins)).is_some() {}
+            self.sorted[i].shorter = open.last().copied();
+            open.push(i as u32);
+        }
+    }
+
+    /// The longest of the values that a text begins with: its length and its number. Counts what that took.
+    fn beginning(&self, text: &[u8], steps: &mut usize) -> Option<(usize, usize)> {
+        if !self.heads.contains(text.first_chunk()?) {
+            return None;
+        }
+        // Every value that the text begins with is one that this last one before the text begins with as well.
+        let mut known = &self.sorted[self.sorted.partition_point(|k| *k.begins <= *text).checked_sub(1)?];
+        let alike = known.begins.iter().zip(text).take_while(|(a, b)| a == b).count();
+        *steps += 16;
+        loop {
+            *steps += 1;
+            if known.begins.len() <= alike {
+                let too_long = known.longer.partition_point(|long| *long > text.len());
+                for long in &known.longer[too_long..] {
+                    *steps += 1 + long / COMPARED;
+                    if *steps > self.steps {
+                        return None; // whoever asked sees that as well
+                    }
+                    if let Some(number) = self.long.get(&sum(&text[..*long])) {
+                        return Some((*long, *number));
+                    }
+                }
+                if let Some(number) = known.number {
+                    return Some((known.begins.len(), number));
+                }
+            }
+            known = &self.sorted[known.shorter? as usize];
+        }
     }
 
     fn fields(&mut self, form: &str) {
@@ -142,14 +459,11 @@ impl Secrets {
         }
     }
 
-    fn json(&mut self, v: &Value, named: bool) {
-        match v {
-            Value::Object(all) => all.iter().for_each(|(k, v)| self.json(v, named || private(k) || personal(k))),
-            Value::Array(all) => all.iter().for_each(|v| self.json(v, named)),
-            Value::String(s) if named => self.add(s),
-            Value::Number(n) if named => self.add(&n.to_string()),
-            _ => {}
-        }
+    /// Learns from a JSON of any size as it is read: whoever visits may have sent it, and as a whole it could fill the memory.
+    /// Tells whether it was one.
+    fn json(&mut self, text: &[u8]) -> bool {
+        let mut read = serde_json::Deserializer::from_slice(text);
+        Named { secrets: self, named: false }.deserialize(&mut read).is_ok() && read.end().is_ok()
     }
 
     fn headers(&mut self, headers: &Headers) {
@@ -193,45 +507,43 @@ impl Secrets {
                 self.add(value);
             }
         }
-        match serde_json::from_slice(&r.request.body) {
-            Ok(v) => self.json(&v, false),
-            Err(_) if sent.is_empty() => self.fields(&String::from_utf8_lossy(&r.request.body)),
-            Err(_) => {}
+        if !self.json(&r.request.body) && sent.is_empty() {
+            self.fields(&String::from_utf8_lossy(&r.request.body));
         }
-        if let Ok(v) = serde_json::from_slice(&r.response.plain()) {
-            self.json(&v, false);
-        }
+        self.json(&r.response.plain());
     }
 
     /// Finds what looks like a secret in a text nobody sent through the gate: a value behind a telling name, a private
-    /// key, and long codes.
-    fn spot(&mut self, text: &str) {
-        let mut in_key = false;
+    /// key, and long codes. Tells whether all of them could be remembered.
+    fn spot(&mut self, text: &str) -> bool {
+        let (mut in_key, mut may_read) = (false, READ_AGAIN * text.len());
         for line in text.lines() {
             if line.contains("PRIVATE KEY-----") {
                 in_key = line.contains("-----BEGIN");
-            } else if in_key {
-                self.add(line);
+            } else if in_key && !self.add_spotted(line) {
+                return false;
             }
-            let words: Vec<(usize, &str)> = line
-                .char_indices()
-                .filter(|(i, c)| word(*c) && !line[..*i].ends_with(word))
-                .map(|(i, _)| (i, line[i..].split(|c| !word(c)).next().unwrap_or_default()))
-                .collect();
-            for (i, w) in &words {
-                let mixed = w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
-                if w.len() >= CODE && mixed {
-                    self.add(w);
+            let mut rest = line;
+            while let Some(at) = rest.find(word) {
+                let from = &rest[at..];
+                let w = &from[..from.find(|c| !word(c)).unwrap_or(from.len())];
+                rest = &from[w.len()..];
+                let mixed =
+                    |w: &str| w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
+                if w.len() >= CODE && mixed(w) && !self.add_spotted(w) {
+                    return false;
                 }
-                if private(w) {
-                    self.behind(&line[i + w.len()..]);
+                if w.len() >= 3 && private(w) && !self.behind(rest, &mut may_read) {
+                    return false;
                 }
             }
         }
+        !self.full
     }
 
-    /// The value that stands behind a telling name: a quoted one, or the rest of a setting's line.
-    fn behind(&mut self, rest: &str) {
+    /// The value that stands behind a telling name: a quoted one, or the rest of a setting's line. Tells whether it could be
+    /// remembered.
+    fn behind(&mut self, rest: &str, may_read: &mut usize) -> bool {
         let signs = |c: char| " \t'\"=:>,()".contains(c);
         let gap = &rest[..rest.len() - rest.trim_start_matches(signs).len()];
         let after = &rest[gap.len()..];
@@ -240,41 +552,107 @@ impl Secrets {
             let value = a.trim_start_matches(signs);
             (&a[..a.len() - value.len()], value)
         });
-        match after {
+        let value = match after {
             (gap, value) if gap.ends_with(['\'', '"']) && (gap.len() > 1 || gap.contains('=')) => {
                 let quote = if gap.ends_with('"') { '"' } else { '\'' };
-                self.add(value.split(quote).next().unwrap_or_default());
+                value.split(quote).next()
             }
             (gap, value) if gap.contains(['=', ':']) && !value.starts_with(['$', '{', '[', '<', '@', '/']) => {
-                let value = value.split_whitespace().next().unwrap_or_default();
-                if value.len() >= 6 && !value.contains(['(', ';']) {
-                    self.add(value);
-                }
+                let value = value.trim_start(); // there are more blanks than those above
+                let end = value.find(|c: char| c.is_whitespace() || c == '(' || c == ';').unwrap_or(value.len());
+                *may_read = may_read.saturating_sub(end);
+                (end >= 6 && !value[end..].starts_with(['(', ';'])).then(|| &value[..end])
             }
-            _ => {}
-        }
+            _ => None,
+        };
+        // Names that stand behind each other without a space would each have all the others for their value.
+        *may_read = may_read.saturating_sub(value.map_or(0, str::len));
+        *may_read > 0 && value.is_none_or(|value| self.add_spotted(value))
     }
 
     /// The text as an agent may read it.
     pub fn clean(&mut self, text: &str) -> String {
-        self.spot(text);
-        let mut out = without_short_codes(text);
-        for value in &self.longest {
-            if out.contains(value.as_str()) {
-                out = out.replace(value.as_str(), &format!("«secret {}»", self.numbers[value]));
+        self.steps = SOME_STEPS + STEPS * text.len();
+        if self.spot(text) { self.hide(text) } else { TOO_MANY.into() }
+    }
+
+    /// Puts its number in the place of every value that is known. Where two overlap, both are gone.
+    fn hide(&mut self, text: &str) -> String {
+        self.sort();
+        if self.sorted.is_empty() {
+            return without_short_codes(text); // and then there are no words that found no room, either
+        }
+        let text = without_short_codes(text);
+        // What is told already, and the value that is being left out: where it ends, and its number.
+        let (mut out, mut told, mut steps) = (String::with_capacity(text.len()), 0, 0);
+        let mut gone: Option<(usize, usize)> = None;
+        for at in 0..text.len() {
+            if let Some((end, number)) = gone.take_if(|(end, _)| *end <= at) {
+                out.push_str(&format!("«secret {number}»"));
+                told = end;
+            }
+            let found = self.beginning(&text.as_bytes()[at..], &mut steps);
+            if steps > self.steps {
+                self.steps = 0; // for all the texts that come after this one as well
+                return TOO_MANY.into();
+            }
+            let Some((long, number)) = found else { continue };
+            match &mut gone {
+                Some((end, _)) => *end = at + long.max(*end - at),
+                None => {
+                    out.push_str(&text[told..at]);
+                    gone = Some((at + long, number));
+                }
             }
         }
-        out
+        self.steps -= steps;
+        if let Some((end, number)) = gone {
+            out.push_str(&format!("«secret {number}»"));
+            told = end;
+        }
+        self.without_words(out + &text[told..])
+    }
+
+    /// Leaves out the words of values that found no room among the others.
+    fn without_words(&self, text: String) -> String {
+        if self.words.is_empty() {
+            return text;
+        }
+        let (mut out, mut told) = (String::with_capacity(text.len()), 0);
+        let known = |piece: &str| piece.len() >= SHORTEST && self.has_word(piece);
+        for (at, piece) in pieces(&text).filter(|(_, piece)| known(piece)) {
+            out.push_str(&text[told..at]);
+            out.push_str("«secret»");
+            told = at + piece.len();
+        }
+        out + &text[told..]
+    }
+
+    /// The same for all of these. What stands in one of them may be a secret by the look of another.
+    fn clean_each(&mut self, all: Vec<&mut String>) {
+        self.steps = SOME_STEPS + STEPS * all.iter().map(|s| s.len()).sum::<usize>();
+        let whole: Vec<bool> = all.iter().map(|s| self.spot(s)).collect();
+        for (text, whole) in all.into_iter().zip(whole) {
+            *text = if whole { self.hide(text) } else { TOO_MANY.into() };
+        }
     }
 
     /// The same for every text inside a value.
     pub fn clean_all(&mut self, v: &mut Value) {
-        match v {
-            Value::String(s) => *s = self.clean(s),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.clean_all(v)),
-            Value::Object(all) => all.values_mut().for_each(|v| self.clean_all(v)),
-            _ => {}
+        let mut all = Vec::new();
+        said("", true, v, &mut all);
+        self.clean_each(all);
+    }
+
+    /// The same for a question to a model: for what is said in it, and not for how it is asked. The tools and the settings are
+    /// the agent's own, and it had them before it heard anything.
+    pub fn clean_question(&mut self, asked: &mut Value) {
+        let mut all = Vec::new();
+        if let Value::Object(parts) = asked {
+            let of_words = |name: &str| matches!(name, "system" | "messages");
+            parts.iter_mut().filter(|(name, _)| of_words(name)).for_each(|(_, v)| said("", false, v, &mut all));
         }
+        self.clean_each(all);
     }
 }
 
@@ -376,5 +754,312 @@ mod tests {
         {
             assert!(told.contains(code), "{code} not in {told}");
         }
+    }
+
+    #[test]
+    fn no_part_of_a_known_value_is_left_wherever_they_begin_and_overlap() {
+        let mut dice = 7u64;
+        let mut next = |n: u64| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (dice >> 33) % n
+        };
+        for _ in 0..3_000 {
+            let mut word = |from: u64, n: u64| -> String {
+                let long = from + next(n);
+                (0..long).map(|_| ["a", "b", "é"][next(3) as usize]).collect()
+            };
+            let (mut s, values) = (Secrets::default(), (0..6).map(|_| word(3, 6)).collect::<Vec<_>>());
+            values.iter().for_each(|v| s.add(v));
+            let text = word(0, 60);
+            let mut gone = vec![false; text.len()];
+            for v in values.iter().filter(|v| v.len() >= SHORTEST) {
+                for at in (0..text.len()).filter(|at| text.as_bytes()[*at..].starts_with(v.as_bytes())) {
+                    gone[at..at + v.len()].fill(true);
+                }
+            }
+            let left: String = text.char_indices().filter(|(i, _)| !gone[*i]).map(|(_, c)| c).collect();
+            let told = s.clean(&text);
+            let told: Vec<&str> = told.split('«').map(|part| part.split('»').next_back().unwrap()).collect();
+            assert_eq!(told.concat(), left, "{text:?} {values:?}");
+        }
+    }
+
+    /// Whoever writes a text can make it as hard to clean as they like. It takes no longer than its length allows, and a
+    /// text that is too much is told not at all, rather than with a secret in it.
+    #[test]
+    fn a_text_made_to_be_hard_to_clean_is_left_out_and_a_long_one_is_not() {
+        let codes = |n: usize| (0..n).map(|i| format!("a{i:019} ")).collect::<String>();
+        let long = |n: usize| (0..n).map(|i| format!("{} ", format!("a{i:09}").repeat(200))).collect::<String>();
+        let nested = |n: usize| "key=".repeat(n);
+        // Each value is the beginning of the next, and the text after them could be any of them at each of its letters.
+        let alike = (4..1000).map(|n| format!("key=\"{}\" ", "a".repeat(n))).collect::<String>() + &"a".repeat(300_000);
+        let known = codes(40_000).repeat(3);
+        let hard = [
+            codes(200_000),
+            long(600),
+            nested(500_000),
+            "key='".repeat(300_000),
+            "key=\"(".repeat(300_000),
+            alike,
+            known,
+        ];
+        for text in hard {
+            let mut s = Secrets::default();
+            let told = s.clean(&text);
+            assert!(told == TOO_MANY || !told.contains("key='key"), "{:.200}", told);
+            assert!(s.numbers.len() + s.long.len() <= SPOTTED);
+            // What was known before is hidden still, and a text without anything new is told.
+            assert_eq!(s.clean("an honest word"), "an honest word");
+        }
+        let mut s = Secrets::default();
+        let honest =
+            format!("{}password=correcthorse {}", "a line of a file, as they are. ".repeat(100_000), codes(20_000));
+        let told = s.clean(&honest);
+        assert!(told.starts_with("a line of a file") && told.matches("«secret").count() == 20_001);
+        assert!(!told.contains("correcthorse") && !told.contains("a00000"));
+    }
+
+    #[test]
+    fn a_password_in_a_json_of_any_size_is_hidden_everywhere() {
+        for people in [10, 5_000, 60_000] {
+            let one = |i: u32| {
+                format!("{{\"id\":{i},\"name\":\"n{i}\",\"password\":\"hunter{i:06}\",\"pins\":[{{\"pin\":7.25}}]}}")
+            };
+            let all = format!("[{}]", (0..people).map(one).collect::<Vec<_>>().join(","));
+            for (asked, answered) in [("", all.as_str()), (all.as_str(), "")] {
+                let mut s = Secrets::default();
+                s.learn(&record("/", &[], asked, answered));
+                let told = s.clean("login ana hunter000007 ok, and 7.25");
+                assert!(told.starts_with("login ana «secret ") && !told.contains("7.25"), "{people}: {told}");
+                assert!(!s.clean(&all[..400]).contains("hunter"));
+            }
+        }
+    }
+
+    /// Somebody may have such a word for a password on purpose. Whoever answers has to understand the question all the same.
+    #[test]
+    fn what_agents_and_models_say_to_each_other_stays_as_it_is() {
+        let mut s = Secrets::default();
+        let words =
+            "user assistant text tool_use tool_result auto high disabled null json_object image/png look path object";
+        for word in words.split(' ') {
+            s.learn(&record("/", &[("Cookie", &format!("theme={word}"))], "", ""));
+        }
+        let id = "toolu_01A09q90qw90lq917835lq9";
+        let call = |text: &str| {
+            serde_json::json!({"model": "null-1", "tool_choice": {"type": "auto"}, "thinking": {"type": "disabled"},
+              "output_config": {"effort": "high"}, "response_format": {"type": "json_object"},
+              "tools": [{"name": "look", "input_schema": {"type": "object", "required": ["path"]}}],
+              "system": [{"type": "text", "text": text}], "messages": [
+                {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": text, "signature": "EuYBCkQYAiJAZWR3MzR5dzQ1eQ+/a9=="},
+                    {"type": "tool_use", "id": id, "name": "look", "input": {"command": text, "id": text}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}]})
+        };
+        let mut asked = call("password=hunter2x");
+        s.clean_question(&mut asked);
+        assert_eq!(asked, call("password=«secret 16»"));
+        // The other form that is spoken.
+        let call = |text: &str| {
+            serde_json::json!({"model": "auto", "tool_choice": "auto", "reasoning_effort": "high", "stop": ["object"],
+              "response_format": {"type": "json_object"}, "stream_options": {"include_usage": true},
+              "tools": [{"type": "function", "function": {"name": "look", "parameters": {"type": "object", "enum": ["high"]}}}],
+              "messages": [{"role": "system", "content": text}, {"role": "user", "content": [{"type": "text", "text": text}]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_Ab12Ab12Ab12Ab12Ab12Ab12", "type": "function", "function": {"name": "look", "arguments": text}}]},
+                {"role": "tool", "tool_call_id": "call_Ab12Ab12Ab12Ab12Ab12Ab12", "content": text}]})
+        };
+        let mut asked = call("{\"password\": \"hunter2x\", \"path\": \"/x\"}");
+        s.clean_question(&mut asked);
+        assert_eq!(asked, call("{\"password\": \"«secret 16»\", \"«secret 14»\": \"/x\"}"));
+        // The same names with something else in them are no more than names.
+        let mut other = serde_json::json!({"messages": [{"role": "a hunter2x", "id": "call_ hunter2x", "signature": "is hunter2x!"}]});
+        s.clean_question(&mut other);
+        assert!(!other.to_string().contains("hunter"), "{other}");
+    }
+
+    /// One request may have as much as the gate lets in. They are looked at one after the other, however many there are.
+    #[test]
+    fn a_journal_with_large_requests_is_learned_from_in_little_memory() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["secrets::tests::learns_from_large_requests", "--exact", "--ignored", "--nocapture"])
+            .env("MallocLargeCache", "0") // a Mac would count what was freed already
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[ignore = "started by the test above"]
+    #[tokio::test]
+    async fn learns_from_large_requests() {
+        use std::io::Write;
+        let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().unwrap());
+        let (many, large) = (number("UCHRON_MANY", 12), number("UCHRON_LARGE", 10) << 20);
+        let path = std::env::temp_dir().join(format!("uchron-large-{}.jsonl", std::process::id()));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let body = STANDARD.encode(format!("password=hunter2x&note={}", "y".repeat(large)));
+        for no in 0..many {
+            let (t0, u) = (5.0 + no as f64, "/upload");
+            writeln!(
+                file,
+                r#"{{"k":"q","no":{no},"t0":{t0},"m":"POST","u":"{u}","v":1,"h":[],"f":true,"b":"{body}"}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"k":"a","no":{no},"t1":{t0},"s":413,"r":"No","h":[["Set-Cookie","a=c00kie{no}"]],"b":""}}"#
+            )
+            .unwrap();
+        }
+        file.flush().unwrap();
+        drop((file, body));
+        let mut tail = Tail::open(&path).unwrap();
+        tail.poll().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mib = || {
+            let me = std::process::id().to_string();
+            let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &me]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap() >> 10
+        };
+        let (secrets, tail, before) = (Arc::default(), tokio::sync::Mutex::new(tail), mib());
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_over = over.clone();
+        // On a thread of its own, for the journal is read without a pause.
+        let watcher = std::thread::spawn(move || {
+            let mut most = 0;
+            while !is_over.load(std::sync::atomic::Ordering::SeqCst) {
+                most = most.max(mib());
+            }
+            most
+        });
+        learn(&secrets, &tail, 0).await.unwrap();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let most = watcher.join().unwrap();
+        println!("{many} of {} MiB: {} MiB more", large >> 20, most.saturating_sub(before));
+        assert!(most.saturating_sub(before) < number("UCHRON_MAY", 100) as u64, "{most} MiB, and {before} before");
+        let last = many - 1;
+        assert_eq!(with(&secrets, move |s| s.clean(&format!("hunter2x c00kie{last}"))).await.matches('«').count(), 2);
+    }
+
+    /// What one visitor sends may not make the agent blind to everything, and is hidden all the same.
+    #[test]
+    fn a_visitor_who_sends_millions_of_secrets_hides_nothing_but_those() {
+        let mut s = Secrets::default();
+        let many = format!("{{\"token\":{:?}}}", (1_000_000..1_600_000).collect::<Vec<u32>>());
+        s.learn(&record("/", &[], &many, ""));
+        s.learn(&record("/", &[], &format!("password={}", "x".repeat(4 << 20)), ""));
+        s.learn(&record("/login", &[("Cookie", "sid=b0ard-s3cret")], "password=corr3ct horse!&user=ana", ""));
+        assert!(!s.full && s.numbers.len() + s.long.len() == MOST);
+        let told = s.clean("honest words, 1000007 and 1599999, \"b0ard-s3cret\", corr3ct horse!, by ana.");
+        assert!(told.contains(" and «secret», "), "{told}");
+        for secret in ["1000007", "1599999", "b0ard", "corr3ct", "horse"] {
+            assert!(!told.contains(secret), "{secret} in {told}");
+        }
+        assert!(told.starts_with("honest words, ") && told.ends_with(", by ana."), "{told}");
+        // What only looks like a secret is counted once, wherever it is remembered.
+        let codes = (0..1_000).map(|i| format!("a{i:019} ")).collect::<String>();
+        for _ in 0..60 {
+            assert_ne!(s.clean(&codes), TOO_MANY);
+        }
+        assert_eq!(s.spotted, 1_000);
+    }
+
+    #[test]
+    fn when_there_is_room_for_no_more_secrets_nothing_is_told() {
+        let mut s = Secrets::default();
+        (0..MOST).for_each(|i| s.add(&format!("n{i:07}")));
+        (0..MOST_WORDS as u64).for_each(|i| _ = s.words.insert(i));
+        assert!(!s.full && s.clean("honest words") == "honest words");
+        s.learn(&record("/", &[], "password=hunter2", ""));
+        assert!(s.full && s.has_room().is_err() && s.clean("honest words") == TOO_MANY);
+    }
+
+    /// A shop that gives every visitor another long cookie with each answer.
+    #[test]
+    fn long_cookies_that_change_all_the_time_take_little_memory_and_are_hidden() {
+        let mut s = Secrets::default();
+        let cookie = |i: usize| format!("{}{i:06}{}", "eyJhbGciOi.".repeat(20), "claims-and-more ".trim().repeat(250));
+        for i in 0..50_000 {
+            s.add(&cookie(i));
+        }
+        let kept: usize = s.begin.keys().map(|begins| begins.len()).sum();
+        assert!(!s.full && s.long.len() == 50_000 && kept <= 50_000 * HEAD);
+        assert_eq!(s.clean(&format!("Cookie: a={}; b=1", cookie(31_007))), "Cookie: a=«secret 31008»; b=1");
+    }
+
+    /// The place where a long value is cut may be in the middle of a letter.
+    #[test]
+    fn long_values_that_begin_alike_are_found_whatever_letter_stands_where_they_are_cut() {
+        for long in HEAD - 3..HEAD + 3 {
+            let values = ["b", "é", "e", "\u{1d11e}", ""].map(|next| format!("{}{next}and so on", "x".repeat(long)));
+            let mut s = Secrets::default();
+            values.iter().for_each(|v| s.add(v));
+            for (i, v) in (1..).zip(&values) {
+                assert_eq!(s.clean(&format!("it is {v}!")), format!("it is «secret {i}»!"), "{long}");
+            }
+        }
+    }
+
+    /// A look has to be cleaned while the questions of the same agent are, and its gate may have one processor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn whoever_waits_for_the_secrets_keeps_no_visitor_waiting() {
+        let secrets = Arc::<Mutex<Secrets>>::default();
+        let (of, (tell, told)) = (secrets.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _held = of.lock().unwrap();
+            tell.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
+        told.recv().unwrap();
+        let began = std::time::Instant::now();
+        let looks = tokio::spawn(async move { with(&secrets, |s| s.clean("nothing much")).await });
+        let visitor = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            began.elapsed()
+        });
+        assert!(visitor.await.unwrap().as_millis() < 500);
+        assert_eq!(looks.await.unwrap(), "nothing much");
+    }
+
+    /// Hundreds of long values that begin alike, and a text that could be any of them at each of its letters.
+    #[test]
+    fn a_text_that_would_take_hours_is_left_out() {
+        let alike = |i: usize| format!("{}{i:04}", "a".repeat(4_080));
+        let mut s = Secrets::default();
+        (0..490).for_each(|i| s.add(&alike(i)));
+        assert_eq!(s.clean(&"a".repeat(1 << 20)), TOO_MANY);
+        assert_eq!(s.steps, 0, "that is what bounds the time");
+        let mut many = Value::from(vec!["a".repeat(5_000); 300]);
+        s.clean_all(&mut many);
+        assert_eq!(many[299], TOO_MANY);
+        let mut many = Value::from(vec!["x"; 5_000]);
+        s.clean_all(&mut many);
+        assert_eq!(many, Value::from(vec!["x"; 5_000]));
+        assert!(s.steps >= SOME_STEPS, "short texts cost nothing, however long the values are");
+        // Thousands of visitors with a long token each, that begins with the same words, are none of that.
+        let token = |i: usize| format!("{}{i:04}", "eyJhbGciOi.".repeat(150));
+        let mut s = Secrets::default();
+        (0..5_000).for_each(|i| s.add(&token(i)));
+        assert_eq!(s.clean(&format!("it is {}!", token(7))), "it is «secret 8»!");
+    }
+
+    #[test]
+    fn any_blank_may_stand_before_a_secret() {
+        for blank in ['\r', '\u{a0}', '\u{3000}', '\u{b}', '\u{85}', ' ', '\t'] {
+            for sign in ['=', ':'] {
+                let told = Secrets::default().clean(&format!("password{sign}{blank}hunter2 and on"));
+                assert!(!told.contains("hunter2") && told.ends_with(" and on"), "{told:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_json_that_is_small_on_the_wire_and_large_in_memory_is_not_read() {
+        let of = |n: usize| format!("[{}0]", "{\"a\":0},".repeat(n));
+        assert!(json(of(20_000).as_bytes()).is_some() && json(of(60_000).as_bytes()).is_none());
+        let words = format!("[\"{}\"]", "a, b [c] {d} \\\" ".repeat(100_000));
+        assert!(json(words.as_bytes()).is_some(), "what stands in a text is no part");
     }
 }

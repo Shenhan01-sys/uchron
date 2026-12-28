@@ -48,13 +48,16 @@ jobs:
           sudo unshare -n sh -c "ip link set lo up && taskset -c 0 $tests --ignored --test-threads 1"
       - run: cargo build --release
       - name: The clock helper that virtax puts into machines brings all it needs
-        run: rustup target add x86_64-unknown-linux-musl && cargo build --release -p uchron-guest --target x86_64-unknown-linux-musl
+        run: rustup target add x86_64-unknown-linux-musl && cargo build --release -p uchron-guest -p uchron-room --target x86_64-unknown-linux-musl
+      - name: The helper beside an agent too, wherever that lives
+        run: cp target/x86_64-unknown-linux-musl/release/uchron-room target/release/uchron-room
       - uses: actions/upload-artifact@v4
         with:
           name: uchron
           path: |
             target/release/uchron
             target/release/uchron-clock
+            target/release/uchron-room
             target/x86_64-unknown-linux-musl/release/uchron-guest
 
   chance:
@@ -118,7 +121,7 @@ jobs:
       - name: Install virtax, fetch the shop's parts
         if: matrix.kind != 'demo'
         run: |
-          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || matrix.kind == 'store' && 'store' || 'shop' }} &
+          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || contains(fromJSON('["store", "model"]'), matrix.kind) && matrix.kind || 'shop' }} &
           # Eighty points take more room than the rest of the lab together.
           POOL_SIZE=${{ contains(fromJSON('["many", "warm"]'), matrix.kind) && '40GiB' || '16GiB' }} lab/install-virtax.sh
           wait $!

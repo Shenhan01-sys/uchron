@@ -8,7 +8,7 @@ use super::{
     AGAIN_IN_STEP, AGAIN_SLOWLY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
     hurried, last_chars, refused, say,
 };
-use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
+use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
@@ -28,17 +28,17 @@ const SHOWN_AT_ONCE: usize = 6;
 const REMEMBERED: u64 = 50_000;
 
 pub struct Exam {
-    flow: Arc<Flow>,
+    pub(super) flow: Arc<Flow>,
     ask: PatchAsk,
     birth: Birth,
     /// The first request the exam does not ask for.
     until: u64,
     unpatched: Unpatched,
     workbench: Twin,
-    secrets: std::sync::Mutex<Secrets>,
-    /// The first run of the exam: every one since is its own, for nothing else can run.
-    first: u64,
-    _one: OwnedMutexGuard<()>,
+    pub(super) secrets: Arc<std::sync::Mutex<Secrets>>,
+    /// Where the agent lives, when it does not live beside uchron.
+    pub(super) room: Option<super::room::Room>,
+    _one: Arc<OwnedMutexGuard<()>>,
 }
 
 /// The beginning and the end of a text that is too long to be told.
@@ -93,7 +93,8 @@ fn exhibit(r: &Record, near: Option<&str>, secrets: &mut Secrets) -> Value {
 
 /// The right to hold an exam: no other flow runs, and the exam's runs begin with this one.
 pub struct Turn {
-    one: OwnedMutexGuard<()>,
+    /// Whoever keeps this as well can clear up behind an exam before anybody else has the turn.
+    pub one: Arc<OwnedMutexGuard<()>>,
     pub run: u64,
 }
 
@@ -108,7 +109,7 @@ impl Flow {
             Err(_) => self.after_who_gives_way(self.one.clone().lock_owned()).await?,
         };
         self.count_on().await?;
-        Ok(Turn { one, run: self.next_run() })
+        Ok(Turn { one: Arc::new(one), run: self.next_run() })
     }
 
     /// Opens an exam: the unpatched twins and the workbench are born, and the unpatched ones live through the journal.
@@ -133,7 +134,7 @@ impl Flow {
             let until = self.complete().await?;
             let secrets = Default::default();
             let mut exam =
-                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, first, _one: one };
+                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, room: None, _one: one };
             let why = match exam.begin(to).await {
                 Ok(brief) => {
                     // Every patch is held against these twins, so they had better write in the right second.
@@ -170,6 +171,10 @@ impl Flow {
 }
 
 impl Exam {
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
     async fn begin(&mut self, to: &Say) -> Res<Value> {
         let flow = self.flow.clone();
         tokio::try_join!(self.unpatched.ready(), self.workbench.ready())?;
@@ -209,29 +214,39 @@ impl Exam {
             })
             .collect();
         // What came before the point as well: the copy holds it.
-        for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
-            self.secrets().learn(&r?);
-        }
+        secrets::learn(&self.secrets, &flow.tail, self.until.saturating_sub(REMEMBERED)).await?;
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
             "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
             "affected": without.changed.len(),
         });
         whole_words(&mut brief["effects"]);
-        for part in ["attack", "effects"] {
-            self.secrets().clean_all(&mut brief[part]);
-        }
-        Ok(brief)
+        Ok(self.cleaned(brief, &["attack", "effects"]).await)
     }
 
     async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
-        let tail = self.flow.tail.lock().await;
-        let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
-        records.map(|r| exhibit(&r, near, &mut self.secrets())).collect()
+        let (near, mut all) = (near.map(String::from), Vec::new());
+        // One after the other: a body may have many megabytes, and what is shown of it has few.
+        for no in numbers.iter().take(SHOWN_AT_ONCE) {
+            let Some(r) = self.flow.tail.lock().await.record(*no).ok().flatten() else { continue };
+            let near = near.clone();
+            all.push(secrets::with(&self.secrets, move |s| exhibit(&r, near.as_deref(), s)).await);
+        }
+        all
     }
 
-    fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {
-        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
+    /// What of a command's words may be told.
+    async fn told(&self, said: String) -> String {
+        secrets::with(&self.secrets, move |s| told(&s.clean(&said))).await
+    }
+
+    /// The same with these parts of it cleaned.
+    async fn cleaned(&self, mut v: Value, parts: &'static [&'static str]) -> Value {
+        let clean = move |s: &mut Secrets| {
+            parts.iter().for_each(|part| s.clean_all(&mut v[*part]));
+            v
+        };
+        secrets::with(&self.secrets, clean).await
     }
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.
@@ -246,7 +261,7 @@ impl Exam {
             Ok(Err(e)) => (Value::Null, format!("it could not be run: {e}")),
             Err(_) => (Value::Null, format!("it did not end within {} seconds", LOOK.as_secs())),
         };
-        json!({"exit": exit, "said": told(&self.secrets().clean(&said))})
+        json!({"exit": exit, "said": self.told(said).await})
     }
 
     /// Runs each patch in a new twin of its own, all side by side, and holds them against the unpatched ones. The
@@ -261,9 +276,7 @@ impl Exam {
             whole_words(&mut answer["examples"]);
             // Uchron's own names stay as they are: the point is a code too, and the command that puts the patch in must
             // name it. The report is for the operator.
-            for part in ["against", "why", "patch", "examples"] {
-                self.secrets().clean_all(&mut answer[part]);
-            }
+            *answer = self.cleaned(answer.take(), &["against", "why", "patch", "examples"]).await;
         }
         Ok(answers)
     }
@@ -308,7 +321,7 @@ impl Exam {
         report["in_haste"] = json!(in_haste);
         // The writer is told more of what the script said than the report keeps.
         let said = report["patch"]["said"].as_str().unwrap_or("").to_string();
-        let for_the_writer = told(&self.secrets().clean(&said));
+        let for_the_writer = self.told(said.clone()).await;
         report["patch"]["said"] = json!(last_chars(&said, SAID));
         report["patch"]["command"] = json!(script);
         report["seconds"] = json!(began.elapsed().as_secs_f64());
@@ -334,11 +347,6 @@ impl Exam {
             "patch": {"exit": report["patch"]["exit"], "said": for_the_writer}, "examples": examples,
             "script": file.display().to_string(), "report": report::text(&report),
         }))
-    }
-
-    /// Clears every twin of the exam away. `broken_off` tells that one may just be being born.
-    pub async fn end(self, broken_off: bool) {
-        self.flow.clear(self.first, broken_off).await;
     }
 }
 

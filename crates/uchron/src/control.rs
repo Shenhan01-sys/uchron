@@ -6,8 +6,10 @@ mod bench;
 
 use crate::{
     Res,
-    flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Start},
-    gate::Gate,
+    flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Sitting, Start},
+    gate::{Gate, now},
+    lease,
+    mend::plainly,
     rules::Rule,
 };
 use serde_json::{Value, json};
@@ -69,7 +71,8 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
             }
             ("hold", _) => hold(&gate, rest).await,
             (
-                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep",
+                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep"
+                | "dismiss",
                 None,
             ) => {
                 json!({"error":
@@ -81,6 +84,7 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },
+            ("dismiss", Some(flow)) => json!({"stopped": flow.break_off("the agent was dismissed", true)}),
             ("rehearse", Some(flow)) => {
                 rehearse(flow, rest, &mut lines, &mut wr).await.unwrap_or_else(|e| json!({"error": e.to_string()}))
             }
@@ -205,22 +209,53 @@ async fn rehearse(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut Owne
 async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
     let ask = patch_ask(rest)?;
     let turn = flow.turn_for(&ask).await?;
-    let run = turn.run;
-    let opened = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await;
-    let (mut exam, brief) = match opened.and_then(|opened| opened) {
-        Ok(opened) => opened,
-        Err(e) => {
-            flow.clear(run, true).await;
-            return Err(e);
+    let (run, _one, sitting) = (turn.run, turn.one.clone(), flow.sitting());
+    let mut opened = false;
+    let sits = async {
+        let (mut exam, brief) = attended(lines, wr, async |to| flow.sit(ask, turn, to).await).await??;
+        opened = true;
+        questions(&mut exam, brief, &sitting, lines, wr).await
+    };
+    let over = tokio::select! {
+        sat = sits => Ok(sat),
+        why = sitting.over() => Err(why),
+        why = flow.overflow() => Err(why),
+    };
+    let sat = match over {
+        Ok(sat) => sat,
+        Err(why) => {
+            flow.clear_at_once(run).await;
+            return Err(why.into()); // which is the answer to whatever is asked now
         }
     };
-    let sat = questions(&mut exam, brief, lines, wr).await;
-    exam.end(sat.is_err()).await;
-    let _ = send(wr, &json!({"ended": true})).await; // only now can another flow begin
+    flow.clear(run, sat.is_err()).await;
+    if opened {
+        let _ = send(wr, &json!({"ended": true})).await; // only now can another flow begin
+    }
     sat
 }
 
-async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut OwnedWriteHalf) -> Res<()> {
+/// What a room is to be made of. That of a hired agent stands in the paper it is hired by, and not in what is asked.
+fn room(flow: &Flow, text: &str, sitting: &Sitting) -> Res<crate::flow::room::Plan> {
+    let mut v: Value = serde_json::from_str(text)?;
+    if v["hired"] == true {
+        // First of all: whoever dismisses it while its files are read would find nobody to stop.
+        sitting.hired_until(f64::INFINITY);
+        let mut paper = lease::plan(flow.dir(), flow.name(), now())?;
+        paper["dir"] = v["dir"].clone();
+        sitting.hired_until(paper["until"].as_f64().unwrap_or(0.0));
+        v = paper;
+    }
+    crate::flow::room::Plan::read(&v)
+}
+
+async fn questions(
+    exam: &mut Exam,
+    brief: Value,
+    sitting: &Sitting,
+    lines: &mut Lines,
+    wr: &mut OwnedWriteHalf,
+) -> Res<()> {
     send(wr, &brief).await?;
     while let Some(line) = lines.next_line().await? {
         let (word, text) = line.split_once(' ').unwrap_or((&line, ""));
@@ -236,6 +271,14 @@ async fn questions(exam: &mut Exam, brief: Value, lines: &mut Lines, wr: &mut Ow
                     Err(e) => json!({"error": e.to_string()}),
                 }
             }
+            ("room", _) => match room(exam.flow(), text, sitting) {
+                Err(e) => json!({"error": e.to_string()}),
+                Ok(plan) => match attended(lines, wr, async |_| exam.open_room(&plan).await).await? {
+                    Ok(()) => json!({"open": true}),
+                    Err(e) => json!({"error": format!("the agent has no room: {e}")}),
+                },
+            },
+            ("ask", [told]) => attended(lines, wr, async |_| exam.ask(told).await).await?,
             _ => json!({"error": format!("an exam knows look [\"COMMAND\"] and attempt [\"PATCH\", …], not {word:?}")}),
         };
         send(wr, &answer).await?;
@@ -305,11 +348,24 @@ impl Line {
         while let Some(line) = self.lines.next_line().await? {
             let v: Value = serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             match v.get("say").and_then(Value::as_str) {
-                Some(said) => heard(said),
+                Some(said) => heard(&plainly(said)),
                 None => return Ok(v),
             }
         }
         Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the gate went away before it answered"))
+    }
+}
+
+/// How long whoever leaves an exam in the middle waits for the gate to clear up behind it.
+const CLEARED: Duration = Duration::from_secs(60);
+
+impl Line {
+    /// Says that nothing more is asked, and waits until the gate is done with whatever it was at. What an agent did goes on
+    /// being written down until then.
+    pub async fn leave(self) {
+        let Line { mut lines, wr } = self;
+        drop(wr);
+        let _ = tokio::time::timeout(CLEARED, async { while let Ok(Some(_)) = lines.next_line().await {} }).await;
     }
 }
 
@@ -355,5 +411,27 @@ mod tests {
         assert!(longest < Duration::from_millis(200), "somebody waited {longest:?}");
         assert_eq!(thought.await, Ok("done"));
         assert!(aside::<()>(async { panic!("a flow that breaks off") }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn whoever_leaves_an_exam_in_the_middle_waits_until_the_gate_is_done_with_it() {
+        let path = std::env::temp_dir().join(format!("uchron-leave-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (rd, mut wr) = listener.accept().await.unwrap().0.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            while lines.next_line().await.unwrap().is_some() {}
+            tokio::time::sleep(Duration::from_millis(300)).await; // it clears up
+            let _ = send(&mut wr, &json!({"ended": true})).await;
+            Instant::now()
+        });
+        let mut line = Line::open(&path).await.unwrap();
+        let asked = tokio::time::timeout(Duration::from_millis(50), line.ask("ask", |_| ())).await;
+        assert!(asked.is_err(), "somebody pressed Ctrl-C while the agent thought");
+        line.leave().await;
+        let left = Instant::now();
+        assert!(gate.await.unwrap() <= left, "it left before the gate was done");
+        fs::remove_file(&path).unwrap();
     }
 }

@@ -20,7 +20,9 @@
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
   Uchron then takes such a code, and those made of it later, for drawn ones. It does not notice a patch that spoils
-  nothing else.
+  nothing else. The same goes for a receipt that is made of a second and stands behind the same label as a drawn code, on
+  the same kind of page: when every page of a shop calls either of them `code`, one that was seen to be drawn stands for
+  both, and a patch that spoils only such a receipt may go in.
 - **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
   honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
   who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody
@@ -51,6 +53,10 @@
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
+- **Keep a copy from using up the disk while a patch of yours runs in it.** All machines of a cluster write into one pool. When
+  that is full, the writes of every machine wait, the one with your visitors too. While an agent is at work uchron looks at
+  the pool and ends that in time. A command that you give to `uchron patch`, and the updates that `uchron audit` puts in, are
+  only started when there is room, and not watched after that.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
   visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
   busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.

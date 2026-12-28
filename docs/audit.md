@@ -104,6 +104,8 @@ What your server lacks tells how to get into it. So only you can read the folder
   socket for datagrams.
 - **More than the time allows.** A rehearsal that has not caught up after 15 minutes ends. At the pace of our rounds, 49 to
   171 requests a second, that is 44,000 to 154,000 requests: worked out, not tried. It starts a day back, or from `--from`.
+  An audit takes several rehearsals, and more of them when answers change, for it looks for the update that did it. Three
+  updates of which two changed answers took eight, and 87 to 214 seconds for a history of 359 to 741 requests.
 
 The idea is not ours. [Retroactive Auditing](https://apsys11.ucsd.edu/papers/apsys11-wang.pdf) (2011) and
 [Poirot](https://pdos.csail.mit.edu/papers/poirot%3Aosdi12.pdf) (2012) ran old requests with a patch and without it to find

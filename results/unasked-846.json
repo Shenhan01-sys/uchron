@@ -1,0 +1,55 @@
+{
+ "kind": "points unasked",
+ "seed": 846,
+ "requests": 174,
+ "failed": [],
+ "promises": [
+  {
+   "promised": 25,
+   "missing": 0,
+   "doubled": 0
+  },
+  {
+   "promised": 41,
+   "missing": 0,
+   "doubled": 0
+  }
+ ],
+ "asked": "2026-12-28 09:32:57",
+ "point": "pnt_489d9fe86d4e77541b1a",
+ "why": [
+  "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+  "swapped: lab-shop-candidate-2 answers now; lab-shop is kept for undo"
+ ],
+ "refused": {
+  "2 days ago": "no point is as old as 2026-12-26 09:33:01: the oldest is pnt_fb2aba9c9234f5b5e9a4, from 2026-12-28 09:32:50",
+  "tomorrow": "no answer: uchron: \"tomorrow\" is 2026-12-29 09:33:01, which is still to come. For days gone by, say \"last …\"\n",
+  "sometime": "no answer: uchron: \"sometime\" is no point and no time. Say pnt_…, or a time such as \"yesterday 14:00\"\n",
+  "pnt_00000000000000000000": "no point pnt_00000000000000000000 in this journal"
+ },
+ "held_ms": {
+  "of": 9,
+  "fastest": 160,
+  "middle": 201,
+  "slowest": 819
+ },
+ "undo": null,
+ "checks": {
+  "points came without being asked for": true,
+  "no visitor's request failed": true,
+  "the time picks the newest point from before it": true,
+  "the control twin answered exactly like the shop": true,
+  "only the intruder's own answer changed": true,
+  "swapped in, exit code 0": true,
+  "the patched machine kept every promise, once": true,
+  "the patched machine gets a point of its own at once": true,
+  "undo swapped back, and the same time works once more": true,
+  "what the intruder did never happened, and the hole is closed": true,
+  "every promise is kept in the end, once": true,
+  "times that mean nothing are refused with a reason": true,
+  "and nothing is born for them": true,
+  "no command has to give up because a point is being taken": true,
+  "no visitor waited longer than a second for a point": true
+ },
+ "passed": true
+}

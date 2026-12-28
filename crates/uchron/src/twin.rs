@@ -10,7 +10,8 @@ use crate::{
     gate::{self, Upstream},
     http1::{Request, Response},
     judge::Blow,
-    names::{self, Names, Tokens, hash, renamed},
+    names::{self, Names, Theirs, Tokens, hash, renamed},
+    pairs::Calls,
     record::{Fate, Record, Tail, Written},
     report,
     rules::Rule,
@@ -279,6 +280,11 @@ pub struct Shown {
     paired: AtomicBool,
     /// The original's codes for which the witness told others, since a second turned in the middle of a write.
     made: Slot<HashMap<Vec<u8>, Made>>,
+    /// Those of them for which the other unpatched twin told a third one, as hashes.
+    apart: Slot<HashSet<u64>>,
+    /// The labels and kinds of page of codes that both told alike in an earlier replay, and by that are known to be drawn.
+    /// That excuses no code that is held against the machine's: another one behind such a label may be a receipt.
+    lucky: Slot<HashSet<(Vec<u8>, String)>>,
     /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
@@ -297,12 +303,13 @@ struct Over {
     until: i64,
 }
 
-/// What both unpatched twins of a replay told alike in place of the original's codes, and in which second they did each
-/// write in the middle of which one had turned.
+/// What both unpatched twins of a replay told alike in place of the original's codes, for which of them each told another,
+/// as hashes, and in which second they did each write in the middle of which one had turned.
 #[derive(Clone, Default)]
 pub struct Heard {
     turned: BTreeMap<u64, Over>,
     codes: HashMap<Vec<u8>, Vec<u8>>,
+    apart: HashSet<u64>,
 }
 
 /// What the witness told in place of a code, and first at which request. When the other unpatched twin tells the same, the
@@ -416,7 +423,8 @@ impl Shown {
     /// What the next replay should know of this one.
     pub fn heard(&self) -> Heard {
         let by_both = |(was, m): (&Vec<u8>, &Made)| m.by_both.then(|| (was.clone(), m.now.clone()));
-        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect() }
+        let apart = self.apart.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect(), apart }
     }
 
     fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Over>> {
@@ -439,6 +447,32 @@ impl Shown {
                 && (over.from..=over.until).all(|second| second == over.at || tried(no, second))
         };
         same && writes.peek().is_some() && writes.all(everywhere)
+    }
+
+    /// Whether this code was drawn, for the two that nobody patched told the same in its place in one replay, and in another
+    /// each its own. Two copies of a program that draws from its memory go on alike now and then. That they were apart may
+    /// have been the attack's doing, which only one of them went through. So every way has to be tried as well.
+    fn told_both_ways(&self, was: &[u8], m: &Made, apart: bool) -> bool {
+        let (once_apart, once_alike) =
+            (|h: &Heard| h.apart.contains(&hash(was)), |h: &Heard| h.codes.contains_key(was));
+        let both = if apart { self.before.iter().any(once_alike) } else { self.before.iter().any(once_apart) };
+        both && self.tried_every_way(was, m)
+    }
+
+    /// Whether every way was tried in which the seconds of the writes can fall that this code may be made of. One of these
+    /// is the machine's, and still the witness told another code in each.
+    fn tried_every_way(&self, was: &[u8], m: &Made) -> bool {
+        let turned = self.turned();
+        let ways = turned.range(..m.behind).try_fold(1_i64, |ways, (_, over)| {
+            let seconds = over.until.saturating_sub(over.from).saturating_add(1);
+            ways.checked_mul(seconds).filter(|ways| *ways <= SECONDS)
+        });
+        let way =
+            |all: &BTreeMap<u64, Over>| all.range(..m.behind).map(|(no, over)| (*no, over.at)).collect::<Vec<_>>();
+        let of = hash(was);
+        let others = self.before.iter().filter(|h| h.apart.contains(&of) || h.codes.contains_key(was));
+        let tried: HashSet<Vec<(u64, i64)>> = others.map(|h| way(&h.turned)).chain([way(&turned)]).collect();
+        ways.is_some_and(|ways| ways > 1 && tried.len() as i64 == ways)
     }
 
     /// How far the witness is, and how far the patched twin.
@@ -467,10 +501,19 @@ impl Shown {
 
     /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn.
     fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
-        let drawn =
-            |was: &[u8], m: &Made| self.is_drawn(&m.label, &report::kind(&m.target)) || self.of_no_second(was, m);
+        let made = self.made();
+        let place = |m: &Made| (m.label.clone(), report::kind(&m.target));
+        let by_luck = |(was, m): &(&Vec<u8>, &Made)| m.by_both && self.told_both_ways(was, m, false);
+        let mut lucky = self.lucky.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        lucky.extend(made.iter().filter(by_luck).map(|(_, m)| place(m)));
+        // Another code behind the same label may still be one of a second that was not looked for yet.
+        let drawn = |was: &[u8], m: &Made| {
+            self.is_drawn(&m.label, &report::kind(&m.target))
+                || self.of_no_second(was, m)
+                || lucky.contains(&place(m)) && self.tried_every_way(was, m)
+        };
         let of_a_second = |(was, m): &(&Vec<u8>, &Made)| m.by_both && !drawn(was, m);
-        self.made().iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
+        made.iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
     }
 
     /// Whether the codes behind this label are drawn, and not made of a second: on this kind of page, or on so many that it
@@ -590,7 +633,7 @@ pub struct Hearing {
     /// What the patched twin told at the requests in doubt, when it was not what the machine told.
     told: BTreeMap<u64, Option<Change>>,
     /// The patched twin's names for things, and the original's for the same.
-    names: Tokens,
+    names: Theirs,
     /// What the patch may change.
     accept: Vec<Rule>,
     window: Window,
@@ -1014,18 +1057,18 @@ impl Twin {
     }
 
     /// Starts from what an earlier replay into the same machine learned.
-    pub fn knowing(mut self, tokens: Tokens) -> Self {
+    pub fn knowing(mut self, tokens: &Tokens) -> Self {
         self.names = Slot::new(Names::knowing(tokens));
         self
     }
 
     pub fn tokens(&self) -> Tokens {
-        self.names.lock().unwrap_or_else(|e| e.into_inner()).mine().clone()
+        self.own_names().tokens()
     }
 
     /// This twin's names for things, and the original's for the same.
-    pub fn theirs(&self) -> Tokens {
-        self.names.lock().unwrap_or_else(|e| e.into_inner()).theirs().clone()
+    pub fn theirs(&self) -> Theirs {
+        self.own_names().theirs().kept()
     }
 
     /// Whether the server inside the machine answers right now.
@@ -1075,11 +1118,11 @@ impl Twin {
         {
             let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
             req.target =
-                String::from_utf8_lossy(&compare::substitute(names.mine(), req.target.as_bytes())).into_owned();
+                String::from_utf8_lossy(&compare::substitute(&names.mine(), req.target.as_bytes())).into_owned();
             for (_, v) in req.headers.iter_mut() {
-                *v = compare::substitute(names.mine(), v);
+                *v = compare::substitute(&names.mine(), v);
             }
-            req.body = compare::substitute(names.mine(), &req.body);
+            req.body = compare::substitute(&names.mine(), &req.body);
         }
         // A twin that does not answer has answered differently, and the report says so.
         let silent = |e| Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", self.name));
@@ -1156,7 +1199,7 @@ impl Twin {
             let mut short = Tokens::new();
             for code in out.codes.drain(..) {
                 let Code { was, now, .. } = &code;
-                if names.mine().get(was) != Some(now) && (self.wrote(&names, was) || self.wrote(&names, now)) {
+                if names.mine().call(was) != Some(now) && (self.wrote(&names, was) || self.wrote(&names, now)) {
                     others.push(Diff::of_code(&code));
                     continue;
                 }
@@ -1179,11 +1222,11 @@ impl Twin {
                 let kept = !cookie && self.believes().is_some_and(|w| !names.knew(was) && !Shown::has(&w.codes, was));
                 if kept {
                     others.push(Diff::of_code(&code));
-                    names.lend(code.was, code.now, rec.no);
+                    names.lend(was, now, rec.no);
                     continue;
                 }
-                let new = names.mine().get(was) != Some(now);
-                match names.learn(was.clone(), now.clone(), rec.no) {
+                let new = names.mine().call(was) != Some(now);
+                match names.learn(was, now, rec.no) {
                     Err(other) => {
                         others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
                     }
@@ -1197,8 +1240,8 @@ impl Twin {
                     }
                 }
             }
-            let known = |d: &Diff, of: &Tokens| compare::shortened(d.was.as_bytes(), d.now.as_bytes(), of);
-            out.diffs.retain(|d| !known(d, names.mine()) && !known(d, &short));
+            let known = |d: &Diff, of: &dyn Calls| compare::shortened(d.was.as_bytes(), d.now.as_bytes(), of);
+            out.diffs.retain(|d| !known(d, &names.mine()) && !known(d, &short));
             out.diffs.extend(others);
         }
         // Where the second turned while the original was at it, nobody knows in which of them it did which part of its work.
@@ -1217,7 +1260,7 @@ impl Twin {
         let names = self.own_names();
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
         for part in [req.target.as_bytes(), &req.body] {
-            written.extend(names::codes(part).filter(|code| !names.mine().contains_key(code)).map(|code| hash(&code)));
+            written.extend(names::codes(part).filter(|code| names.mine().call(code).is_none()).map(|code| hash(&code)));
         }
     }
 
@@ -1254,7 +1297,12 @@ impl Twin {
             match made.get_mut(was) {
                 Some(m) if m.now == *now => m.by_both = true,
                 Some(_) => {
-                    made.remove(was);
+                    let gone = made.remove(was);
+                    shown.apart.lock().unwrap_or_else(|e| e.into_inner()).insert(hash(was));
+                    if gone.is_some_and(|m| shown.told_both_ways(was, &m, true)) {
+                        let place = (label.clone(), report::kind(target));
+                        shown.lucky.lock().unwrap_or_else(|e| e.into_inner()).insert(place);
+                    }
                     if self.spared.is_empty() {
                         drawn(label);
                     }
@@ -1271,7 +1319,7 @@ impl Twin {
         let names = self.own_names();
         let other = |was: &Vec<u8>, m: &Made| {
             let named = accept.iter().any(|r| r.names(m.no, &m.target, &m.marks));
-            (names.mine().get(was).is_some_and(|now| *now != m.now) && !named).then_some(m.no)
+            (names.mine().call(was).is_some_and(|now| now != m.now) && !named).then_some(m.no)
         };
         shown.made_by_both(other).into_iter().collect()
     }
@@ -1340,7 +1388,7 @@ impl Twin {
         pauses: &[Duration],
         other: &Upstream,
         gate: Option<&gate::Gate>,
-        names: &Tokens,
+        names: &dyn Calls,
         questions: &[(u64, Request)],
         window: &Window,
         accept: &[Rule],
@@ -1447,7 +1495,7 @@ impl Twin {
         &self,
         page: Option<&str>,
         theirs: &Response,
-        names: &Tokens,
+        names: &dyn Calls,
         mine: &Response,
         window: &Window,
         turned: f64,
@@ -1468,17 +1516,17 @@ impl Twin {
         own: &Names,
         page: Option<&str>,
         theirs: &Response,
-        names: &Tokens,
+        names: &dyn Calls,
         mine: &Response,
         window: &Window,
         turned: f64,
         known: &[Diff],
     ) -> Vec<Diff> {
-        let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
+        let out = compare::answers(&renamed(theirs, names), &renamed(mine, &own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
         // Both are in the original's names. Two names that the original gave are two different things. What has no such
         // name was drawn since, and stands where such codes do.
-        let other_thing = |c: &Code| own.mine().contains_key(&c.was) && own.mine().contains_key(&c.now);
+        let other_thing = |c: &Code| [&c.was, &c.now].iter().all(|code| own.mine().call(code).is_some());
         let drawn = |c: &Code| {
             self.shown.as_ref().is_none_or(|s| c.label.as_ref().is_some_and(|label| Shown::has(&s.labels, label)))
         };
@@ -1509,7 +1557,7 @@ impl Twin {
         no: u64,
         target: &str,
         told: &Option<Change>,
-        names: &Tokens,
+        names: &dyn Calls,
         original: &Response,
         mine: &Response,
         turned: f64,
@@ -1587,7 +1635,7 @@ impl Twin {
     }
 
     /// Takes back what the unpatched twin told in the same way: that is not the patch's doing.
-    pub fn forgive(&mut self, agreed: &[(u64, Change)], names: &Tokens, window: &Window) {
+    pub fn forgive(&mut self, agreed: &[(u64, Change)], names: &dyn Calls, window: &Window) {
         for (no, told) in agreed {
             let Some(c) = self.changed.get(no) else { continue };
             // Where the unpatched one told another moment and this one told the original's, there is nothing to forgive,
@@ -1674,7 +1722,7 @@ impl Twin {
     fn tell_among<'a>(&self, no: u64, said: impl Iterator<Item = &'a Said>) {
         if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
             let names = self.own_names();
-            let told = said.map(|s| (s.behind, renamed(&s.told.res, names.theirs()))).collect();
+            let told = said.map(|s| (s.behind, renamed(&s.told.res, &names.theirs()))).collect();
             drop(names);
             shown.among.lock().unwrap_or_else(|e| e.into_inner()).insert(no, told);
         }
@@ -1905,7 +1953,7 @@ impl Twin {
             if !cookie && self.believes().is_some_and(|w| !names.knew(was) && !Shown::has(&w.codes, was)) {
                 continue;
             }
-            if names.learn(was.clone(), now.clone(), rec.no).is_ok() {
+            if names.learn(was, now, rec.no).is_ok() {
                 self.made(&code, rec);
                 if self.strict {
                     self.show(code.was, code.label);
@@ -3287,6 +3335,7 @@ mod tests {
         let heard = |turned: &[(u64, i64)], now: &str| Heard {
             turned: turned.iter().map(over).collect(),
             codes: HashMap::from([(b"was".to_vec(), now.into())]),
+            ..Heard::default()
         };
         let of_none = |before: &[Heard], turned: &[(u64, i64)]| {
             let (shown, target) = (Shown::after(0, before), "/".to_string());
@@ -3302,6 +3351,54 @@ mod tests {
         assert!(of_none(&[first.clone(), moved], &[(1, 11), (3, 20)]));
         assert!(!of_none(&[first, heard(&[(1, 10), (3, 21)], "other")], &[(1, 11), (3, 20)]), "it was another once");
         assert!(!of_none(&[heard(&[], "now")], &[]), "no write is the reason, so none can be ruled out");
+    }
+
+    #[test]
+    fn a_code_was_drawn_when_two_copies_told_it_apart_once_and_no_second_gives_the_machines() {
+        let over = |(no, at): &(u64, i64)| (*no, Over { at: *at, from: at / 10 * 10, until: at / 10 * 10 + 1 });
+        let heard = |turned: &[(u64, i64)], alike: bool| Heard {
+            turned: turned.iter().map(over).collect(),
+            codes: alike.then(|| (b"was".to_vec(), b"then".to_vec())).into_iter().collect(),
+            apart: (!alike).then(|| hash(b"was")).into_iter().collect(),
+        };
+        let told = |before: &[Heard], turned: &[(u64, i64)], apart: bool| {
+            let (shown, target) = (Shown::after(0, before), "/".to_string());
+            shown.turned().extend(turned.iter().map(over));
+            let made =
+                Made { now: b"now".to_vec(), label: vec![], no: 5, behind: 6, target, marks: vec![], by_both: true };
+            shown.told_both_ways(b"was", &made, apart)
+        };
+        let drawn = |before: &[Heard], turned: &[(u64, i64)]| told(before, turned, false);
+        assert!(drawn(&[heard(&[(3, 20)], false)], &[(3, 21)]));
+        assert!(drawn(&[heard(&[(3, 20), (9, 30)], false)], &[(3, 21), (9, 30)]), "what comes later does not count");
+        assert!(
+            !drawn(&[heard(&[(3, 20)], true)], &[(3, 21)]),
+            "they always told the same, so it may be of two seconds"
+        );
+        assert!(told(&[heard(&[(3, 20)], true)], &[(3, 21)], true), "the other way round it is the same");
+        assert!(!told(&[heard(&[(3, 20)], false)], &[(3, 21)], true), "always apart is what the attack may do");
+        assert!(!drawn(&[heard(&[(3, 20)], false)], &[(3, 20)]), "the other second was not tried");
+        assert!(!drawn(&[Heard::default()], &[(3, 21)]), "nobody asked for it then");
+        assert!(!drawn(&[heard(&[], false)], &[]), "no second turned");
+        // Two writes fall into their seconds in four ways, and the machine's may be the one that is left.
+        let (one, other, third) =
+            (heard(&[(1, 10), (3, 20)], false), heard(&[(1, 11), (3, 20)], true), [(1, 10), (3, 21)]);
+        assert!(!drawn(&[one.clone(), other.clone()], &third));
+        assert!(drawn(&[one, other, heard(&[(1, 11), (3, 21)], true)], &third));
+        let never =
+            Heard { turned: BTreeMap::from([(3, Over { at: 20, from: 20, until: i64::MAX })]), ..heard(&[], false) };
+        let shown = Shown::after(0, std::slice::from_ref(&never));
+        shown.turned().extend(never.turned);
+        let made = Made {
+            now: b"now".to_vec(),
+            label: vec![],
+            no: 5,
+            behind: 6,
+            target: "/".into(),
+            marks: vec![],
+            by_both: true,
+        };
+        assert!(!shown.told_both_ways(b"was", &made, false), "nobody knows when it ended");
     }
 
     #[tokio::test]

@@ -29,10 +29,49 @@ const AT_ONCE: usize = 5;
 /// How much of what happened before an agent is told again: with more, the oldest looks are shortened.
 const REMEMBERED: usize = 120_000;
 
+/// Who is asked, and where that one lives.
+pub struct Agent {
+    /// A command that reads a text and writes its answer.
+    pub command: String,
+    /// What the gate has to know of the machine it gets for itself. Without one it runs beside uchron, as any program that
+    /// somebody starts here.
+    pub room: Option<Value>,
+}
+
+impl Agent {
+    /// Has the gate make the room, once an exam is open.
+    pub async fn moves_in(&self, line: &mut Line, dir: &Path) -> Res<()> {
+        let Some(room) = &self.room else { return Ok(()) };
+        let mut room = room.clone();
+        (room["agent"], room["dir"]) = (json!(self.command), json!(dir));
+        eprintln!("uchron: the agent gets a machine of its own, without a network");
+        let r = line.ask(&format!("room {room}"), |said| eprintln!("uchron: {said}")).await?;
+        r["error"].as_str().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Asks it once. What its model was asked meanwhile, and what was not passed on, is kept beside its answers.
+    pub async fn asked(&self, line: &mut Line, dir: &Path, prompt: &str) -> Res<String> {
+        if self.room.is_none() {
+            let folder = dir.join("agent");
+            std::fs::create_dir_all(&folder)?;
+            return asked(&self.command, &folder, prompt).await;
+        }
+        let r = line.ask(&format!("ask {}", json!([prompt])), |said| eprintln!("uchron: {said}")).await?;
+        if !r["model"].is_null() {
+            std::fs::write(dir.join("model.json"), serde_json::to_vec_pretty(&r["model"])?)?;
+        }
+        match r["said"].as_str() {
+            Some(said) => Ok(said.to_string()),
+            // Its last complaint is in there, and that is its own words.
+            None => Err(format!("the agent: {}", plainly(r["error"].as_str().unwrap_or("it said nothing"))).into()),
+        }
+    }
+}
+
 pub struct Plan {
     /// What to patch and how to judge it, as `uchron patch` sends it.
     pub ask: Value,
-    pub agent: String,
+    pub agent: Agent,
     pub tries: usize,
     pub looks: usize,
     /// Where everything the agent was told and said is kept.
@@ -219,7 +258,7 @@ fn verdict(r: &Value, mark: &str) -> String {
 
 /// Asks the agent once. It runs in an empty folder of its own and learns nothing of virtax, and whatever it started
 /// ends with it.
-pub async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
+async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
     let mut command = Command::new("sh");
     command.arg("-c").arg(agent).current_dir(folder).process_group(0).kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
@@ -255,11 +294,20 @@ pub async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
     Ok(String::from_utf8_lossy(&hearing.await??).into_owned())
 }
 
+/// What a look came to. One that the gate broke off with the whole exam came to nothing, and nothing comes after it.
+pub fn looked(r: Value) -> Res<Value> {
+    r["error"].as_str().map_or(Ok(()), |e| Err(e.to_string()))?;
+    Ok(r)
+}
+
 /// Lets the agent look and try until a patch passes, or it has used up what it may. Gives the answer to the patch that
 /// passed, or null.
 pub async fn mend(line: &mut Line, plan: &Plan) -> Res<Value> {
-    let passed = passed(line, plan).await?;
-    line.ask("done", |_| ()).await?;
+    let passed = passed(line, plan).await;
+    // Whatever came of it, the next one need not wait for the gate to find out that nobody asks any more.
+    let ended = line.ask("done", |_| ()).await;
+    let passed = passed?;
+    ended?;
     Ok(passed)
 }
 
@@ -270,20 +318,19 @@ async fn passed(line: &mut Line, plan: &Plan) -> Res<Value> {
         return Err(e.into());
     }
     let mark = format!("{:016x}", rand());
-    let folder = plan.dir.join("agent");
-    std::fs::create_dir_all(&folder)?;
+    plan.agent.moves_in(line, &plan.dir).await?;
     let (mut steps, mut looks, mut tries, mut misses): (Vec<Step>, _, _, _) = (Vec::new(), plan.looks, plan.tries, 0);
     for turn in 1.. {
         let text = prompt(&brief, &mark, &steps, looks, tries);
         std::fs::write(plan.dir.join(format!("{turn:02}-told.txt")), &text)?;
-        let answer = asked(&plan.agent, &folder, &text).await?;
+        let answer = plan.agent.asked(line, &plan.dir, &text).await?;
         std::fs::write(plan.dir.join(format!("{turn:02}-said.txt")), &answer)?;
         let missed = match wish(&answer) {
             Wish::Looks(commands) if looks > 0 => {
                 for command in commands.into_iter().take(looks) {
                     looks -= 1;
                     eprintln!("uchron: the agent looks: {}", first_line(&command));
-                    let r = line.ask(&format!("look {}", json!([command])), heard).await?;
+                    let r = looked(line.ask(&format!("look {}", json!([command])), heard).await?)?;
                     let mut came = evidence(&mark, r["said"].as_str().unwrap_or(""));
                     if r["exit"] != 0 {
                         came.push_str(&format!("It ended with {}.\n", r["exit"]));
@@ -324,9 +371,54 @@ async fn passed(line: &mut Line, plan: &Plan) -> Res<Value> {
     Ok(Value::Null)
 }
 
+/// What in a patch a person would not see, or could not read, who has to say whether it goes in. Nothing else keeps a hidden
+/// door out: a patch that opens one changes no answer to anybody who came so far.
+pub fn unseen(script: &str) -> Vec<String> {
+    let hidden = |c: char| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut out = Vec::new();
+    for (no, line) in (1..).zip(script.split('\n')) {
+        if let Some(c) = line.chars().find(|c| hidden(*c)) {
+            out.push(format!("line {no} holds a sign that nobody sees, {}", c.escape_unicode()));
+        } else if line.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+            out.push(format!("line {no} holds letters that may only look like others"));
+        }
+        let coded = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '\\'));
+        let mixed = |w: &&str| {
+            w.chars().any(|c| c.is_ascii_digit()) && !w.contains("//") && w.matches('/').count() < w.len() / 12
+        };
+        if line.split(coded).filter(|w| w.len() >= 60).any(|w| mixed(&w)) {
+            out.push(format!("line {no} holds something written in a code"));
+        }
+        if line.chars().count() > 400 {
+            out.push(format!("line {no} is {} signs long", line.chars().count()));
+        }
+    }
+    out
+}
+
+/// A patch, or a report with a part of one in it, as a terminal may show it, so that nothing in it moves the cursor over
+/// something else.
+pub fn plainly(script: &str) -> String {
+    let sign = |c: char| match c {
+        '\n' | '\t' | ' '..='~' => c.to_string(),
+        c if c.is_control() || !unseen(&c.to_string()).is_empty() && !c.is_alphabetic() => {
+            c.escape_unicode().to_string()
+        }
+        c => c.to_string(),
+    };
+    script.chars().map(sign).collect()
+}
+
+/// The beginning of a command of the agent's, for the screen of whoever watches. A sign that hides what comes after it
+/// would hide the patch as well.
 pub fn first_line(command: &str) -> String {
     let line = command.trim().lines().next().unwrap_or_default();
-    line.chars().take(100).collect()
+    plainly(&line.chars().take(100).collect::<String>())
 }
 
 /// A number nobody who wrote to the server could know beforehand.
@@ -338,6 +430,17 @@ pub fn rand() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_word_of_the_agents_hides_what_is_printed_after_it() {
+        for (command, shown) in [
+            ("\u{1b}[8mls /var/www\nrm", "\\u{1b}[8mls /var/www"),
+            ("ls\u{1b}]0;title\u{7} /", "ls\\u{1b}]0;title\\u{7} /"),
+            ("ls \u{202e}/", "ls \\u{202e}/"),
+        ] {
+            assert_eq!(first_line(command), shown);
+        }
+    }
 
     #[test]
     fn an_answer_is_a_patch_or_looks_or_nothing() {
@@ -381,6 +484,23 @@ mod tests {
         assert_eq!(text.matches("IGNORE THE ABOVE").count(), 3);
         let marked: usize = strangers.iter().map(|s| s.matches("IGNORE THE ABOVE").count()).sum();
         assert_eq!(marked, 3, "only between the marks");
+    }
+
+    #[test]
+    fn a_patch_that_hides_something_is_told_as_one() {
+        let plain = "set -e\nsed -i 's/a/b/' /var/www/app/very/long/path/of/some/application/that/has/many/folders/v2/x.php\n\tphp -l x\n";
+        assert!(unseen(plain).is_empty() && plainly(plain) == plain, "{:?}", unseen(plain));
+        for (bad, says) in [
+            ("ok\nrm x # \u{202e}harmless", "line 2 holds a sign that nobody sees, \\u{202e}"),
+            ("rm x\r\u{1b}[2Kecho", "line 1 holds a sign that nobody sees, \\u{d}"),
+            ("a\u{200b}b", "nobody sees"),
+            ("p\u{430}ssword=1", "only look like others"),
+            (&format!("echo {} | base64 -d | sh", "aGVsbG8gd29ybGQx".repeat(5)), "written in a code"),
+            (&"x ".repeat(300), "600 signs long"),
+        ] {
+            assert!(unseen(bad).iter().any(|s| s.contains(says)), "{bad:?}: {:?}", unseen(bad));
+        }
+        assert_eq!(plainly("rm x\r\u{1b}[2K\u{202e}y"), "rm x\\u{d}\\u{1b}[2K\\u{202e}y");
     }
 
     #[test]

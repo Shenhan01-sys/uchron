@@ -42,7 +42,10 @@ the patch's doing.**
   unpatched twins then make the same code, and it is not the machine's, they took the wrong side. Where the patched one
   makes a third, the patch does not go in. When nothing else speaks against it, everything is replayed once more on the
   other side, and that decides. A code that stays the same in whichever second each of the writes was done that it may be
-  made of was made of none: two copies of a running program draw alike from what both have in memory.
+  made of was made of none: two copies of a running program draw alike from what both have in memory. So was one that
+  both unpatched twins told alike in one replay and each its own in another, when the writes were tried in all the
+  seconds they may have been done in and none gave the machine's code. Another code with its label on this kind of page is
+  taken for drawn as well, but only when every second was tried for that one, too.
 
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
