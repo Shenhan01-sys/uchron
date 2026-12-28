@@ -685,6 +685,45 @@ async fn a_hole_is_not_closed_when_what_it_tells_only_stands_in_another_order() 
     assert!(said.iter().any(|s| s.contains("the hole is still open")), "{said:?}");
 }
 
+/// The page tells two things in one order, and once in a long while in the other. It does so in the history without the
+/// attack, in which the account is another as well. That one is right in the patched machine, so only the order is left,
+/// and the witness is asked until it has shown that too.
+#[tokio::test]
+async fn a_rare_order_in_the_history_without_the_attack_is_not_its_work_that_still_shows() {
+    fn all(account: &str, first: &str, second: &str) -> Response {
+        Response::own(
+            200,
+            "OK",
+            &format!("<p>pay to: <b>{account}</b></p><ul><li>star {first}</li><li>box {second}</li></ul>"),
+        )
+    }
+    let shop: Rules = |shop, req| match req.target.as_str() {
+        "/" => {
+            shop.kept_at += 1;
+            if shop.kept_at % 40 < 14 { all(&shop.account, "12", "3") } else { all(&shop.account, "3", "12") }
+        }
+        "/steal" => {
+            shop.kept_at = 14;
+            plain(shop, req)
+        }
+        _ => plain(shop, req),
+    };
+    let closes: Rules = |shop, req| match req.target.as_str() {
+        "/" => all(&shop.account, "3", "12"),
+        "/steal" => Response::own(403, "Forbidden", "no"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("rare-order");
+    day.asks(0, "/account", &format!("account={ANA}"), false);
+    day.saved(0, None);
+    day.asks(1, "/steal", &format!("account={EVE}"), true);
+    day.saved(1, None);
+    day.asks(2, "/", "", false);
+    day.told(2, &all(EVE, "3", "12"), None);
+    let (said, _) = against_in(shop, &day, &ask("none"), &open(closes).await).await;
+    assert_eq!(said, Vec::<String>::new(), "the patch is right");
+}
+
 /// The same where nobody can find out that the answer is one of several, or which: it was sent, what is rare in it is no
 /// order, or the application settled it as it started. The patched machine is the same shop, so the hole is always open.
 #[tokio::test]

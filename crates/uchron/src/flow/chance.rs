@@ -60,9 +60,10 @@ const LAG: Duration = Duration::from_millis(120);
 /// 25305, and in 28214 a page that the intruder still read had another order, and passed for one they were refused.
 /// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up. In
 /// 55989 and 56640 a second turned before a kind of page was asked for, whose code two copies of the shop drew alike.
-const ONCE_WRONG: [u64; 20] = [
+/// In 83068 the history without the attack told a page in a rare order, and the witness was not asked for that long enough.
+const ONCE_WRONG: [u64; 21] = [
     615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
-    55989, 56640,
+    55989, 56640, 83068,
 ];
 
 struct Dice(u64);

@@ -370,18 +370,24 @@ impl Unpatched {
         }
     }
 
-    /// The same for what speaks against the patch, once for each kind of page.
+    /// The same for what speaks against the patch, once for each kind of page, and once more where that is an order alone.
     async fn know_its_ways(&self, ask: &PatchAsk, candidate: &Twin) {
+        let only_order = |diffs: &[Diff]| ways::but_for_order(diffs.to_vec(), |_| true).is_empty();
         let mut asked = BTreeSet::new();
         while asked.len() < QUESTIONS {
             let judged = verdict(ask, self, candidate);
-            let shows = judged.shows.iter().filter_map(|no| self.without.as_ref()?.changed.get(no));
+            // Of a page that shows the attack's work only what the patched twin tells otherwise than the history without it.
+            // What both of them put right would be asked for in vain, and a rare order beside it not often enough.
+            let shows = judged.shows.iter().filter_map(|no| {
+                let c = self.without.as_ref()?.changed.get(no)?;
+                Some((c, judged.still.get(no).unwrap_or(&c.diffs)))
+            });
             let mut next: Vec<(&Request, &[Diff])> = Vec::new();
-            for c in judged.unexpected.values().chain(shows) {
+            for (c, diffs) in judged.unexpected.values().map(|c| (c, &c.diffs)).chain(shows) {
                 if let Some(question) = &c.question
-                    && asked.insert(report::kind(&c.target))
+                    && asked.insert((report::kind(&c.target), only_order(diffs)))
                 {
-                    next.push((question, &c.diffs));
+                    next.push((question, diffs));
                 }
             }
             if next.is_empty() {
@@ -394,8 +400,7 @@ impl Unpatched {
         // An attack whose answer tells the same in another order may have been answered as it was then. It is put to the
         // witness after everything else, and only then: whoever does something by it, does it to the witness as well.
         let judged = verdict(ask, self, candidate);
-        let only_order = |c: &&Change| ways::but_for_order(c.diffs.clone(), |_| true).is_empty();
-        for c in judged.fended.values().filter(only_order).take(QUESTIONS) {
+        for c in judged.fended.values().filter(|c| only_order(&c.diffs)).take(QUESTIONS) {
             if let Some(question) = &c.question {
                 self.left(question, &c.diffs).await;
             }

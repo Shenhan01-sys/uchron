@@ -59,8 +59,9 @@ pub struct Judged {
     pub unsure: Vec<u64>,
     /// The answers that differ because the attack never happened.
     pub undone: Vec<u64>,
-    /// Where the attack's work still shows.
+    /// Where the attack's work still shows, and what differs there from the history without it.
     pub shows: Vec<u64>,
+    pub still: BTreeMap<u64, Vec<Diff>>,
 }
 
 /// Requests, by their numbers, as somebody says them.
@@ -149,6 +150,7 @@ pub fn judge(
             match apart.get(no) {
                 Some(apart) => {
                     let of_the_attack = |d: &Diff| w.diffs.iter().any(|c| c.was == d.now && c.now == d.was);
+                    j.still.insert(*no, apart.clone());
                     (still, own) = apart.iter().cloned().partition(of_the_attack);
                     shows |= !still.is_empty();
                 }

@@ -58,6 +58,8 @@ What it can still get wrong, or miss:
   report says that a twin without it came to the same a day later.
 - When something covered the page for a while, such as a shop that was closed, whoever opened it again can be named, and not
   the one who changed what was under it before that.
+- When a link works only for somebody who is logged in, the login can be named, and not the link. So look at what they opened
+  after that as well.
 - When only somebody who logged in sees the page, the login can be what stands between a twin with the text and one without
   any page. Then it says so, and names nobody.
 
