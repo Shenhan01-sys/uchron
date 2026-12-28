@@ -62,7 +62,8 @@ impl Agent {
         }
         match r["said"].as_str() {
             Some(said) => Ok(said.to_string()),
-            None => Err(format!("the agent: {}", r["error"].as_str().unwrap_or("it said nothing")).into()),
+            // Its last complaint is in there, and that is its own words.
+            None => Err(format!("the agent: {}", plainly(r["error"].as_str().unwrap_or("it said nothing"))).into()),
         }
     }
 }
@@ -412,9 +413,11 @@ pub fn plainly(script: &str) -> String {
     script.chars().map(sign).collect()
 }
 
+/// The beginning of a command of the agent's, for the screen of whoever watches. A sign that hides what comes after it
+/// would hide the patch as well.
 pub fn first_line(command: &str) -> String {
     let line = command.trim().lines().next().unwrap_or_default();
-    line.chars().take(100).collect()
+    plainly(&line.chars().take(100).collect::<String>())
 }
 
 /// A number nobody who wrote to the server could know beforehand.
@@ -426,6 +429,17 @@ pub fn rand() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_word_of_the_agents_hides_what_is_printed_after_it() {
+        for (command, shown) in [
+            ("\u{1b}[8mls /var/www\nrm", "\\u{1b}[8mls /var/www"),
+            ("ls\u{1b}]0;title\u{7} /", "ls\\u{1b}]0;title\\u{7} /"),
+            ("ls \u{202e}/", "ls \\u{202e}/"),
+        ] {
+            assert_eq!(first_line(command), shown);
+        }
+    }
 
     #[test]
     fn an_answer_is_a_patch_or_looks_or_nothing() {

@@ -63,7 +63,7 @@ usage:
   uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
                          [--agent COMMAND|--hired] [--looks 10] [--in MACHINE] [--at-once 4] [--json] [ROOM]
   uchron hire <machine> --agent-image NAME@sha256:SUM --agent COMMAND --until TIME [--agent-with FILE]...
-                        [--model-at URL [--model-key-file FILE] [--model NAME] [--answer-tokens 16000] [--asks 200]]
+                        [--model-at URL --model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]
                         [--looks 20] [--tries 5]
   uchron hired <machine> [--check [--known SUM]] [--json]
   uchron dismiss <machine>
@@ -134,7 +134,7 @@ touches the machine, it is told no password that came through the gate, and mend
 with the command by which a person puts it in.
 
 ROOM is for an agent that you do not trust: --agent-image IMAGE [--agent-with FILE]... [--model-at URL
-[--model-key-file FILE] [--model NAME] [--answer-tokens 16000] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
+--model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]. It then lives in a machine of its own, made of that image, without any network
 device, and COMMAND runs there beside the files. What it asks http://127.0.0.1:8080, which is $UCHRON_MODEL and
 $ANTHROPIC_BASE_URL in there, uchron passes on to URL when it is a question to a model and nothing else, so many times at
 most, with the headers in the key file, such as \"x-api-key: ...\". The agent never sees them. Whoever runs that model
@@ -339,7 +339,7 @@ async fn main() {
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
         Some("audit") => audit(rest).await,
-        Some("hire") => hire(rest),
+        Some("hire") => hire(rest).await,
         Some("hired") => hired(rest),
         Some("dismiss") => dismiss(rest).await,
         Some("updates") => updates(rest).await,
@@ -809,6 +809,15 @@ fn on_paper(a: &Args, data: &Path) -> Res<(mend::Agent, usize, usize)> {
     Ok((mend::Agent { command, room: Some(json!({"hired": true})) }, number("looks"), number("tries")))
 }
 
+/// Whatever comes of this, or nothing when somebody presses Ctrl-C. What a hired agent did until then has to be written down as
+/// well. One that runs beside uchron is ended where it was started.
+async fn unless_interrupted<T>(a: &Args, work: impl Future<Output = Res<T>>) -> Res<T> {
+    tokio::select! {
+        done = work => done,
+        _ = tokio::signal::ctrl_c(), if a.flag("hired").is_some() => Err("it was interrupted".into()),
+    }
+}
+
 /// Writes into the book what a hired agent did, when it was one, and whatever came of it.
 fn written_down(a: &Args, data: &Path, work: &str, paper: &Option<Value>, dir: &Path) -> Res<()> {
     if a.flag("hired").is_none() {
@@ -819,7 +828,7 @@ fn written_down(a: &Args, data: &Path, work: &str, paper: &Option<Value>, dir: &
 }
 
 /// Writes down that an agent may work for this gate.
-fn hire(raw: &[String]) -> Res<()> {
+async fn hire(raw: &[String]) -> Res<()> {
     let known: Vec<&str> = ROOM.iter().copied().chain(["agent", "until", "looks", "tries"]).collect();
     let a = Args::parse(raw, &known, 1, false)?;
     let machine = a.word(0, "machine")?;
@@ -835,6 +844,10 @@ fn hire(raw: &[String]) -> Res<()> {
     paper["tries"] = json!(number("tries", 5)?.max(1));
     let data = a.data(machine);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&data)?;
+    // The one before is hired no more, and what it is at ends as with a dismissal.
+    if lease::dismiss(&data)? {
+        let _ = control::ask(&data.join("control.sock"), "dismiss", |_| ()).await;
+    }
     println!("{}", lease::text(&lease::hire(&data, paper, gate::now())?, 0, gate::now()));
     Ok(())
 }
@@ -902,6 +915,8 @@ fn living(a: &Args, agent: &str) -> Res<mend::Agent> {
     let key = a.flag("model-key-file").map(there).transpose()?;
     if let Some(at) = a.flag("model-at") {
         relay::Model::new(at, key.clone())?;
+        // Some search the web whatever they are asked, and some run elsewhere than the address says.
+        a.flag("model").ok_or("--model-at needs --model NAME: which one is asked is not for the agent to choose")?;
     } else if key.is_some() {
         return Err("--model-key-file needs --model-at, the address it is for".into());
     }
@@ -941,7 +956,8 @@ async fn mend(raw: &[String]) -> Res<()> {
         dir: std::fs::canonicalize(&dir)?,
     };
     let paper = lease::read(&data)?;
-    let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await;
+    let mut line = control::Line::open(&data.join("control.sock")).await?;
+    let r = unless_interrupted(&a, mend::mend(&mut line, &plan)).await;
     written_down(&a, &data, "mend", &paper, &plan.dir)?;
     let r = r?;
     let told = plan.dir.display().to_string();
@@ -1061,7 +1077,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         true => Value::Null,
         false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
     };
-    let paper = lease::read(&data)?;
+    let (paper, file) = (lease::read(&data)?, dir.join("audit.json"));
     // The verdict is there before anybody is asked for an opinion, and stays as it is.
     // Whether the agent is still hired is found out only now: when it is not, there is a verdict all the same.
     let agent = match (a.flag("hired"), a.flag("agent")) {
@@ -1079,15 +1095,19 @@ async fn audit(raw: &[String]) -> Res<()> {
         let updates = plan.updates.all.iter().map(|u| u.name.clone()).collect();
         let dir = std::fs::canonicalize(&dir)?;
         let asks = async |(agent, looks)| {
-            explain::explain(&mut line, &explain::Plan { ask, updates, agent, looks, dir }).await
+            let plan = explain::Plan { ask, updates, agent, looks, dir };
+            unless_interrupted(&a, explain::explain(&mut line, &plan)).await
         };
+        // An agent may take long, and nobody shall lose the verdict over it.
+        std::fs::write(&file, serde_json::to_vec_pretty(&r)?)?;
+        eprintln!("uchron: the verdict is there, in {}. Now the agent is asked", file.display());
         let told = match agent {
             Ok(agent) => asks(agent).await,
             Err(e) => Err(e),
         };
         r["agent"] = told.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
-    std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;
+    std::fs::write(&file, serde_json::to_vec_pretty(&r)?)?;
     written_down(&a, &data, "audit", &paper, &dir)?;
     match a.flag("json").is_some() {
         true => println!("{r}"),

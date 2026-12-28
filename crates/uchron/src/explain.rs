@@ -11,10 +11,15 @@ use crate::{
     mend::{Agent, blocks, evidence, first_line, looked, rand, what_it_did},
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// How often the agent is asked for one opinion.
 const TURNS: usize = 12;
+/// After how long it is not asked again. Somebody waits for the report.
+const WHOLE: Duration = Duration::from_secs(1_800);
 /// How many looks one answer may ask for.
 const AT_ONCE: usize = 5;
 /// How much of an opinion is told.
@@ -110,8 +115,11 @@ async fn asked(line: &mut Line, plan: &Plan) -> Res<Value> {
     }
     let mark = format!("{:016x}", rand());
     plan.agent.moves_in(line, &plan.dir).await?;
-    let (mut came, mut looks) = (String::new(), plan.looks);
+    let (mut came, mut looks, began) = (String::new(), plan.looks, Instant::now());
     for turn in 1..=TURNS {
+        if began.elapsed() > WHOLE {
+            return Err(format!("the agent had no opinion after {} minutes", WHOLE.as_secs() / 60).into());
+        }
         let text = prompt(plan, &brief, &mark, &came, looks);
         std::fs::write(plan.dir.join(format!("{turn:02}-told.txt")), &text)?;
         let answer = plan.agent.asked(line, &plan.dir, &text).await?;
@@ -148,7 +156,7 @@ pub fn text(agent: &Value) -> String {
     };
     format!(
         "Your agent {thinks}. This is an opinion, and changes nothing of the above:\n  {}",
-        agent["says"].as_str().unwrap_or("")
+        crate::mend::plainly(agent["says"].as_str().unwrap_or(""))
     )
 }
 

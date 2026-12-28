@@ -188,6 +188,31 @@ async fn within<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
+/// A disk that is being filled and has no machine yet. When nobody waits for it any more it would come all the same, and
+/// stay for good, for whatever is cleared away is found by the names of machines.
+struct LooseDisk {
+    client: Client,
+    name: Option<String>,
+}
+
+impl Drop for LooseDisk {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else { return };
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            for _ in 0..UNHURRIED.as_secs() / 5 {
+                let all = client.disks().list().await.unwrap_or_default();
+                for disk in all.into_iter().filter(|disk| disk.name == name) {
+                    if client.disk(disk.id).remove().await.is_ok() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+}
+
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
         let (nets, client) = (format!("{nets}-"), Client::from_env().await?);
@@ -576,10 +601,12 @@ impl Virt {
         // An image that nobody used here before has to be fetched.
         let disk =
             within(UNHURRIED, "a disk out of the image", self.client.disks().from_image(image).name(name).wait());
+        let mut loose = LooseDisk { client: self.client.clone(), name: Some(name.to_string()) };
         let disk = disk.await.map_err(|e| format!("{image}: {e}"))?;
         let size = virtax::Size::new(1, virtax::Bytes::gib(1));
         let made = self.client.machines().create_oci(disk.id.clone(), size).name(name);
         let made = made.command(["sleep"]).args(["infinity"]).wait();
+        loose.name = None; // from here on it goes with the machine, or below
         let made = match within(TWIN, &format!("the birth of {name}"), made).await {
             Ok(Arrival::Arrived(m)) if m.shape.nets().next().is_none() => match self.answers(m.id.as_ref()).await {
                 Ok(()) => return Ok(m.id.to_string()),

@@ -62,7 +62,7 @@ def play(seed):
         attack = next(no for no, q in journal()[0].items() if q["u"] == HOLE and not any(k == "X-Key" for k, _ in q["h"]))
         began = time.time()
         came = subprocess.run([str(os.environ["LAB_UCHRON"]), "mend", SHOP, "--data", str(DATA), "--json", "--from", point, "--attack", str(attack),
-                               "--agent-image", IMAGE, "--model-at", f"http://127.0.0.1:{AT}/v1/messages", "--answer-tokens", "1500", "--asks", "12",
+                               "--agent-image", IMAGE, "--model-at", f"http://127.0.0.1:{AT}/v1/messages", "--model", "lab", "--answer-tokens", "1500", "--asks", "12",
                                "--looks", "8", "--tries", "4", "--agent-with", str(LAB / "hired_agent.py"), "--agent", "python3 hired_agent.py 600"],
                               capture_output=True, text=True, timeout=1500)
         print(came.stderr[-6000:], came.stdout, flush=True)

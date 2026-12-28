@@ -41,6 +41,9 @@ impl Plan {
         if let Some(model) = &mut model {
             model.name = word("model_name");
             model.longest = v["longest"].as_u64().unwrap_or(ANSWER);
+            if model.name.is_none() {
+                return Err("an agent does not choose its model itself: say which".into());
+            }
         }
         Ok(Plan {
             image: word("image").ok_or("a room needs an image")?,
@@ -118,7 +121,17 @@ impl Exam {
             ]);
         }
         let asked = self.flow.virt.tell(&room.id, &room.agent, HOME, &env, text.as_bytes());
-        let mut answer = match tokio::time::timeout(PATIENCE, asked).await {
+        let broken = async {
+            match &room.model {
+                Some((relay, _)) => relay.breaks().await,
+                None => std::future::pending().await,
+            }
+        };
+        let asked = tokio::select! {
+            asked = tokio::time::timeout(PATIENCE, asked) => asked,
+            () = broken => Ok(Err("it was stopped".into())),
+        };
+        let mut answer = match asked {
             Err(_) => json!({"error": "it did not answer in time"}),
             Ok(Err(e)) => json!({"error": e.to_string()}),
             Ok(Ok((Some(0), said, _))) => json!({"said": said}),

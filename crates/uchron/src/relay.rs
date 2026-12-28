@@ -12,7 +12,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -36,6 +36,12 @@ pub const ANSWER: u64 = 16_000;
 /// How many connections may be open at a time, and how many bytes one piece may have.
 const OPEN: usize = 16;
 const PIECE: usize = 1 << 20;
+/// How much may come on the line that belongs to no open connection: the rest of what somebody said who was answered
+/// already. And how many connections may be refused. An agent that floods the line gets no further than that.
+const STRAY: usize = 64 << 20;
+const ENOUGH: u64 = 1_000;
+/// So many numbers may be left out before a connection speaks, for they do not begin to speak in the order they came.
+const LEFT_OUT: u32 = 256;
 /// How many refusals are kept for the report.
 const KEPT: usize = 50;
 /// What a request to a model may hold. All of it is words, numbers, and tools that the agent runs itself.
@@ -184,9 +190,11 @@ pub struct Relay {
     tally: Option<PathBuf>,
     asked: AtomicU64,
     refused: Mutex<Vec<String>>,
+    refusals: AtomicU64,
     listens: tokio::sync::Notify,
     /// The line to it carried something that the helper never says.
     broken: AtomicBool,
+    breaks: tokio::sync::Notify,
     /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
     clean: Box<dyn Fn(&mut Value) + Send + Sync>,
     /// Where everything that was asked and told is kept.
@@ -210,8 +218,10 @@ impl Relay {
             tally,
             asked,
             refused,
+            refusals: AtomicU64::new(0),
             listens,
             broken: AtomicBool::new(false),
+            breaks: Default::default(),
             clean: Box::new(clean),
             dir: dir.into(),
         }))
@@ -227,6 +237,14 @@ impl Relay {
         self.broken.load(SeqCst)
     }
 
+    /// Waits until that happens.
+    pub async fn breaks(&self) {
+        let breaks = self.breaks.notified();
+        if !self.broken() {
+            breaks.await;
+        }
+    }
+
     /// How often the model was asked, and what was not passed on.
     pub fn told(&self) -> Value {
         let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,6 +252,7 @@ impl Relay {
     }
 
     fn refuse(&self, status: u16, why: String) -> Response {
+        self.refusals.fetch_add(1, SeqCst);
         let mut all = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         if all.len() < KEPT {
             all.push(why.chars().take(200).collect());
@@ -243,25 +262,62 @@ impl Relay {
 
     /// Carries the agent's connections until the line ends. `heard` is what the helper beside it writes, `say` what it
     /// reads.
-    pub async fn serve(self: &Arc<Self>, mut heard: mpsc::Receiver<Vec<u8>>, say: mpsc::Sender<Vec<u8>>) -> Res<()> {
+    pub async fn serve(self: &Arc<Self>, heard: mpsc::Receiver<Vec<u8>>, say: mpsc::Sender<Vec<u8>>) -> Res<()> {
+        let served = self.carry(heard, say).await;
+        if served.is_err() {
+            self.broken.store(true, SeqCst);
+            self.breaks.notify_waiters();
+        }
+        served
+    }
+
+    /// The helper is in the agent's hands, and so may say anything. What is kept for a connection goes when that is
+    /// answered, whether or not the helper ends it, and there are never more than so many.
+    async fn carry(self: &Arc<Self>, mut heard: mpsc::Receiver<Vec<u8>>, say: mpsc::Sender<Vec<u8>>) -> Res<()> {
         let (mut open, mut buf) = (HashMap::<u32, DuplexStream>::new(), Vec::new());
+        // The highest number so far, and those below it that have not spoken yet.
+        let (mut last, mut silent, mut stray) = (0u32, BTreeSet::new(), 0);
         let mut at_work = tokio::task::JoinSet::new();
-        while let Some(more) = heard.recv().await {
-            buf.extend(more);
-            while let Some((no, piece)) = next_piece(&mut buf).inspect_err(|_| self.broken.store(true, SeqCst))? {
-                while at_work.try_join_next().is_some() {}
-                if no == 0 {
-                    self.listens.notify_one();
+        loop {
+            let more = tokio::select! {
+                Some(done) = at_work.join_next() => {
+                    open.remove(&done?);
                     continue;
                 }
-                if piece.is_empty() {
-                    // It said all it had to, and may still wait for the answer.
-                    if let Some(mut theirs) = open.remove(&no) {
-                        let _ = theirs.shutdown().await;
-                    }
+                more = heard.recv() => match more {
+                    Some(more) => more,
+                    None => return Ok(()),
+                },
+            };
+            buf.extend(more);
+            let mut at = 0;
+            while let Some((no, piece)) = piece_at(&buf, &mut at)? {
+                while let Some(done) = at_work.try_join_next() {
+                    open.remove(&done?);
+                }
+                if stray > STRAY || self.refusals.load(SeqCst) > ENOUGH {
+                    return Err("the agent floods the line to its model".into());
+                }
+                if no == 0 {
+                    self.listens.notify_one();
+                    stray += 8 + piece.len();
                     continue;
                 }
                 if let Entry::Vacant(new) = open.entry(no) {
+                    if no > last {
+                        silent.extend(no.saturating_sub(LEFT_OUT).max(last + 1)..no);
+                        last = no;
+                        while silent.len() > LEFT_OUT as usize {
+                            silent.pop_first();
+                        }
+                    } else if !silent.remove(&no) {
+                        stray += 8 + piece.len(); // it was answered, whatever else it says
+                        continue;
+                    }
+                    if piece.is_empty() {
+                        self.refuse(400, "a connection that asked nothing".into());
+                        continue;
+                    }
                     if at_work.len() >= OPEN {
                         self.refuse(429, format!("more than {OPEN} connections at a time"));
                         let _ = say.send(pieced(no, &[])).await;
@@ -269,17 +325,22 @@ impl Relay {
                     }
                     let (theirs, ours) = tokio::io::duplex(PIECE);
                     let (relay, say) = (self.clone(), say.clone());
-                    at_work.spawn(async move { relay.one(no, ours, say).await });
+                    at_work.spawn(async move {
+                        relay.one(no, ours, say).await;
+                        no
+                    });
                     new.insert(theirs);
                 }
-                if let Some(theirs) = open.get_mut(&no)
-                    && theirs.write_all(&piece).await.is_err()
-                {
-                    open.remove(&no); // it was answered, whatever else it says
+                let Some(theirs) = open.get_mut(&no) else { continue };
+                // Without any it said all it had to, and may still wait for the answer.
+                let ends = piece.is_empty();
+                let told = if ends { theirs.shutdown().await } else { theirs.write_all(piece).await };
+                if ends || told.is_err() {
+                    open.remove(&no);
                 }
             }
+            buf.drain(..at);
         }
-        Ok(())
     }
 
     /// Answers one connection, which asks one thing.
@@ -439,19 +500,17 @@ fn pieced(no: u32, piece: &[u8]) -> Vec<u8> {
     [&no.to_be_bytes()[..], &(piece.len() as u32).to_be_bytes(), piece].concat()
 }
 
-/// Takes the first piece out of what came so far, when all of it is there.
-fn next_piece(buf: &mut Vec<u8>) -> Res<Option<(u32, Vec<u8>)>> {
-    let word = |at: usize| buf.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+/// The piece that begins at this place in what came so far, when all of it is there, and goes on to behind it.
+fn piece_at<'a>(buf: &'a [u8], at: &mut usize) -> Res<Option<(u32, &'a [u8])>> {
+    let rest = &buf[*at..];
+    let word = |at: usize| rest.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let (Some(no), Some(length)) = (word(0), word(4)) else { return Ok(None) };
     let length = length as usize;
     if length > PIECE {
         return Err("the helper beside the agent says something else than it should".into());
     }
-    if buf.len() < 8 + length {
-        return Ok(None);
-    }
-    let piece = buf[8..8 + length].to_vec();
-    buf.drain(..8 + length);
+    let Some(piece) = rest.get(8..8 + length) else { return Ok(None) };
+    *at += 8 + length;
     Ok(Some((no, piece)))
 }
 
@@ -460,6 +519,13 @@ mod tests {
     use super::*;
     use crate::secrets::Secrets;
     use tokio::net::TcpListener;
+
+    fn next_piece(buf: &mut Vec<u8>) -> Res<Option<(u32, Vec<u8>)>> {
+        let mut at = 0;
+        let found = piece_at(buf, &mut at)?.map(|(no, piece)| (no, piece.to_vec()));
+        buf.drain(..at);
+        Ok(found)
+    }
 
     /// A folder of its own for each test, gone when that is over.
     struct Dir(PathBuf);
@@ -743,6 +809,58 @@ mod tests {
         letters[at..at + 2].copy_from_slice(b"\xff\xfe");
         assert!(said(&relay, vec![letters]).await[0].starts_with("HTTP/1.1 400"));
         assert!(heard.lock().unwrap().is_empty(), "the model heard of none of them");
+    }
+
+    /// Everything that is kept for connections is gone when they are answered, though nobody ends them.
+    #[tokio::test]
+    async fn an_agent_that_floods_the_line_takes_no_memory_and_is_stopped() {
+        let whole = |no: u32| pieced(no, &vec![b'x'; PIECE]);
+        let good = post("/v1/messages", "", &words("hi").to_string());
+        type Floods = Box<dyn Fn(u32) -> Vec<u8> + Send>;
+        let floods: [(&str, Floods); 5] = [
+            ("one after the other, and none is ended", Box::new(whole)),
+            ("one that goes on and on", Box::new(move |_| whole(1))),
+            ("nothing at all, again and again", Box::new(|no| pieced(no, &[]).repeat(1 << 16))),
+            ("that somebody listens", Box::new(|_| pieced(0, &[]).repeat(1 << 16))),
+            ("a request that is refused, again and again", Box::new(|no| pieced(no, b"GET / HTTP/1.1\r\n\r\n"))),
+        ];
+        for (n, (what, flood)) in floods.into_iter().enumerate() {
+            let (_dir, relay) = relay(&format!("relay-flood-{n}"), "http://127.0.0.1:9/v1/messages", None, 9);
+            let ((hear, heard), (say, mut back)) = (mpsc::channel(1), mpsc::channel::<Vec<u8>>(16));
+            let (of, waits) = (relay.clone(), relay.clone());
+            let served = tokio::spawn(async move { of.serve(heard, say).await.map_err(|e| e.to_string()) });
+            let told = tokio::spawn(async move { waits.breaks().await });
+            tokio::spawn(async move { while back.recv().await.is_some() {} });
+            let mut sent = 0;
+            while sent < 20_000 && hear.send(flood(sent + 1)).await.is_ok() {
+                sent += 1;
+            }
+            assert!(sent < 20_000, "{what}: nobody stops it");
+            assert!(served.await.unwrap().is_err() && relay.broken(), "{what}");
+            tokio::time::timeout(Duration::from_secs(1), told).await.expect(what).unwrap();
+        }
+        // An honest one may have a hundred answered at a time, whichever of them speaks first, and says the rest of a
+        // request that was refused before all of it was read.
+        let (_dir, relay) = relay("relay-many", "http://127.0.0.1:9/v1/files", None, 9);
+        let ((hear, heard), (say, mut back)) = (mpsc::channel(1), mpsc::channel::<Vec<u8>>(400));
+        let of = relay.clone();
+        tokio::spawn(async move { of.serve(heard, say).await.map_err(|e| e.to_string()) });
+        for no in (1..=100u32).map(|no| if no % 2 == 0 { no - 1 } else { no + 1 }) {
+            hear.send([pieced(no, &good), pieced(no, b"and more"), pieced(no, &[])].concat()).await.unwrap();
+            let mut buf = Vec::new();
+            loop {
+                buf.extend(back.recv().await.unwrap());
+                let mut ended = false;
+                while let Some((of, piece)) = next_piece(&mut buf).unwrap() {
+                    assert_eq!(of, no);
+                    ended = piece.is_empty();
+                }
+                if ended {
+                    break;
+                }
+            }
+        }
+        assert!(!relay.broken());
     }
 
     #[test]

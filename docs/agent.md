@@ -33,7 +33,8 @@ said, and the command by which a person puts the patch in.
 
 ```console
 $ uchron mend shop --from 'last tuesday' --attack 58 --agent-image docker.io/library/python:3.12-slim \
-    --agent-with agent.py --agent 'python3 agent.py' --model-at https://api.example/v1/messages --model-key-file key
+    --agent-with agent.py --agent 'python3 agent.py' --model-at https://api.example/v1/messages \
+    --model small-1 --model-key-file key
 ```
 
 With `--agent-image` the agent does not run beside uchron but in a machine of its own, made of that image, with the files you
@@ -49,14 +50,20 @@ as a request and passes on one kind only: a question to the one model you named.
 - tools that the provider runs itself, such as a search on the web, for those go out from there to wherever they are told;
 - pictures and documents by their address, for the same reason;
 - any field that uchron does not know;
-- more questions than `--asks`, longer answers than `--answer-tokens`, and another model than `--model`.
+- more questions than `--asks`, and longer answers than `--answer-tokens`.
+
+Which model is asked you say with `--model`, whatever the agent names. Mind what you name: some models search the web for every
+question, and a program on your own computer, such as Ollama, may have some of its models run elsewhere.
+
+The agent can take that small program over and say on the line whatever it likes. Uchron keeps nothing for longer than it takes to
+answer, and one that floods the line ends the work by that.
 
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.
 
 **What this does not stop.** Whoever runs that model reads what the agent reads: pages, and the files of the copy. Passwords
-that came through the gate are taken out, but an agent that writes one backwards gets it past that. Only a model on your own
-computers keeps your data with you. And a patch can hold a door that nobody has knocked at yet. No answer that anybody got so
+that came through the gate are taken out, but an agent that writes one backwards gets it past that. Only a model that runs on
+your own computers keeps your data with you. And a patch can hold a door that nobody has knocked at yet. No answer that anybody got so
 far is changed by that, so it passes the exam. In our lab it did, as it had to. That is why `mend` never puts a patch in:
 it prints it whole, says when there are signs in it that nobody can see, and leaves it to you.
 
@@ -64,7 +71,7 @@ it prints it whole, says when there are signs in it that nobody can see, and lea
 
 ```console
 $ uchron hire shop --agent-image registry.example/auditor@sha256:… --agent auditor --until 2027-01-31 \
-    --model-at https://api.example/v1/messages --model-key-file key --asks 200
+    --model-at https://api.example/v1/messages --model small-1 --model-key-file key --asks 200
 $ uchron audit shop --hired
 $ uchron hired shop
 $ uchron dismiss shop
@@ -76,11 +83,12 @@ each time before it starts anything:
 - **which one:** the image by its fingerprint, for behind a mere name there may be something else tomorrow, and the same for each file;
 - **until when**, by the clock of the gate's computer;
 - **how much:** `--asks` counts for all of that time, and each question is written down before it goes out. Times
-  `--answer-tokens`, that is the most it can have the model write for you;
+  `--answer-tokens`, that is the most it can have the model write for you. What it asks is paid for as well, and one question
+  may have 8 MiB;
 - **who reads your data:** the host of the model, which `hired` shows in capitals.
 
 It ends when the time is over, when you say `dismiss`, and for that job when anybody asks for an undo. In our lab the agent's
-machine was gone 0.2 to 0.6 seconds after the first two, and an undo began within 0.3. What it had found until then stays.
+machine was gone 0.2 to 0.6 seconds after the first two, and an undo began within 0.4. Hiring another one ends it, too. What it had found until then stays.
 
 Everything it was told, said and asked its model is kept in the folder of that job, and a line in `hired-book` holds the
 paper and a SHA-256 of each file, chained to the line before it. `uchron hired shop --check` reads all of it again and finds a

@@ -14,8 +14,13 @@ use std::{
 };
 
 const PAPER: &str = "hired.json";
-/// One line for each time that a hired agent asked its model. It is written before the model is asked.
+/// One line for each time that a hired agent asked its model. It is written before the model is asked. Each paper has its own:
+/// an agent that was dismissed a moment ago may still ask, and that is not on the account of the next one.
 const ASKED: &str = "hired-asks";
+
+fn tally(dir: &Path, paper: &Value) -> PathBuf {
+    dir.join(format!("{ASKED}-{:.0}", paper["since"].as_f64().unwrap_or(0.0) * 1e3))
+}
 
 /// Whether an image is named by what is in it. A name alone is whatever its owner puts there tomorrow.
 fn pinned(image: &str) -> bool {
@@ -56,18 +61,20 @@ pub fn read(dir: &Path) -> Res<Option<Value>> {
 
 /// How often it asked its model so far.
 pub fn asked(dir: &Path) -> u64 {
-    fs::read(dir.join(ASKED)).map_or(0, |text| text.iter().filter(|b| **b == b'\n').count() as u64)
+    let Ok(Some(paper)) = read(dir) else { return 0 };
+    fs::read(tally(dir, &paper)).map_or(0, |text| text.iter().filter(|b| **b == b'\n').count() as u64)
 }
 
 /// Tells whether somebody was hired. What they found stays where it is.
 pub fn dismiss(dir: &Path) -> Res<bool> {
-    let gone = |name: &str| match fs::remove_file(dir.join(name)) {
+    let tally = read(dir).ok().flatten().map(|paper| tally(dir, &paper));
+    let gone = |file: &Path| match fs::remove_file(file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         done => Ok(done.is_ok()),
     };
     // First the paper: without it nobody is started, whatever becomes of the rest.
-    let hired = gone(PAPER)?;
-    gone(ASKED)?;
+    let hired = gone(&dir.join(PAPER))?;
+    tally.map_or(Ok(false), |tally| gone(&tally))?;
     Ok(hired)
 }
 
@@ -99,7 +106,7 @@ pub fn plan(dir: &Path, gate: &str, now: f64) -> Res<Value> {
         }
     }
     paper["asks"] = json!(paper["asks"].as_u64().unwrap_or(0).saturating_sub(asked(dir)));
-    paper["tally"] = json!(dir.join(ASKED));
+    paper["tally"] = json!(tally(dir, &paper));
     Ok(paper)
 }
 
@@ -210,14 +217,17 @@ mod tests {
         let dir = Dir::new("asks");
         assert!(hire(&dir.0, paper(&dir), 200.0).is_err(), "until now is no time at all");
         hire(&dir.0, paper(&dir), 100.0).unwrap();
-        fs::write(dir.0.join(ASKED), "a\nb\n").unwrap();
+        let paper_of = |at: f64| tally(&dir.0, &json!({"since": at}));
+        fs::write(paper_of(100.0), "a\nb\n").unwrap();
         assert_eq!(plan(&dir.0, "shop", 100.0).unwrap()["asks"], 1);
-        fs::write(dir.0.join(ASKED), "a\nb\nc\nd\n").unwrap();
+        fs::write(paper_of(100.0), "a\nb\nc\nd\n").unwrap();
         assert_eq!(plan(&dir.0, "shop", 100.0).unwrap()["asks"], 0);
         let told = text(&read(&dir.0).unwrap().unwrap(), asked(&dir.0), 100.0);
         assert!(told.contains("whoever runs model.example.") && told.contains("4 of 3 are gone"), "{told}");
         assert!(text(&read(&dir.0).unwrap().unwrap(), 0, 300.0).contains("its time is over"));
-        hire(&dir.0, paper(&dir), 100.0).unwrap();
-        assert_eq!(asked(&dir.0), 0);
+        hire(&dir.0, paper(&dir), 101.0).unwrap();
+        // The one before asks once more, for it was only just told that it is dismissed.
+        fs::write(paper_of(100.0), "a\n").unwrap();
+        assert_eq!((asked(&dir.0), plan(&dir.0, "shop", 101.0).unwrap()["asks"].clone()), (0, json!(3)));
     }
 }

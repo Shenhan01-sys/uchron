@@ -238,6 +238,8 @@ async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWri
 fn room(flow: &Flow, text: &str, sitting: &Sitting) -> Res<crate::flow::room::Plan> {
     let mut v: Value = serde_json::from_str(text)?;
     if v["hired"] == true {
+        // First of all: whoever dismisses it while its files are read would find nobody to stop.
+        sitting.hired_until(f64::INFINITY);
         let mut paper = lease::plan(flow.dir(), flow.name(), now())?;
         paper["dir"] = v["dir"].clone();
         sitting.hired_until(paper["until"].as_f64().unwrap_or(0.0));
