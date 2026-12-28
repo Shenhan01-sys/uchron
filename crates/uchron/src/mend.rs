@@ -293,6 +293,12 @@ async fn asked(agent: &str, folder: &Path, prompt: &str) -> Res<String> {
     Ok(String::from_utf8_lossy(&hearing.await??).into_owned())
 }
 
+/// What a look came to. One that the gate broke off with the whole exam came to nothing, and nothing comes after it.
+pub fn looked(r: Value) -> Res<Value> {
+    r["error"].as_str().map_or(Ok(()), |e| Err(e.to_string()))?;
+    Ok(r)
+}
+
 /// Lets the agent look and try until a patch passes, or it has used up what it may. Gives the answer to the patch that
 /// passed, or null.
 pub async fn mend(line: &mut Line, plan: &Plan) -> Res<Value> {
@@ -323,7 +329,7 @@ async fn passed(line: &mut Line, plan: &Plan) -> Res<Value> {
                 for command in commands.into_iter().take(looks) {
                     looks -= 1;
                     eprintln!("uchron: the agent looks: {}", first_line(&command));
-                    let r = line.ask(&format!("look {}", json!([command])), heard).await?;
+                    let r = looked(line.ask(&format!("look {}", json!([command])), heard).await?)?;
                     let mut came = evidence(&mark, r["said"].as_str().unwrap_or(""));
                     if r["exit"] != 0 {
                         came.push_str(&format!("It ended with {}.\n", r["exit"]));

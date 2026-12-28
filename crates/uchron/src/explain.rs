@@ -8,7 +8,7 @@
 use crate::{
     Res,
     control::Line,
-    mend::{Agent, blocks, evidence, first_line, rand, what_it_did},
+    mend::{Agent, blocks, evidence, first_line, looked, rand, what_it_did},
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -128,7 +128,7 @@ async fn asked(line: &mut Line, plan: &Plan) -> Res<Value> {
         for command in commands {
             looks -= 1;
             eprintln!("uchron: the agent looks: {}", first_line(&command));
-            let r = line.ask(&format!("look {}", json!([command])), heard).await?;
+            let r = looked(line.ask(&format!("look {}", json!([command])), heard).await?)?;
             let said = evidence(&mark, r["said"].as_str().unwrap_or(""));
             came.push_str(&format!("You looked:\n```look\n{command}```\n{said}\n"));
         }

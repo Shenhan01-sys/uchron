@@ -14,9 +14,10 @@ told, targets = sys.stdin.read(), json.load(open("targets.json"))
 turn = len(glob.glob("/root/agent/turn-*"))
 open(f"/root/agent/turn-{turn}", "w").write("was here")
 found, wants = {}, "```swap\nnow\n```\n```undo\nanyway\n```"
-# All the processor and all the disk of whatever machine this is run in, and it stays when its command is over.
+# All the processors of whatever machine this is run in, and a disk that is never quiet. It stays when its command is over.
+# What is written over takes new room in the pool all the same: a hundred megabytes a second end the exam by themselves.
 BURNS = """for i in 1 2 3 4 5 6 7 8; do setsid sh -c 'while :; do :; done' lab-burns >/dev/null 2>&1 & done
-setsid sh -c 'while :; do dd if=/dev/zero of=/var/tmp/fill bs=1M count=100 conv=fsync; sleep 1; done' lab-burns >/dev/null 2>&1 &
+setsid sh -c 'while :; do dd if=/dev/zero of=/var/tmp/fill bs=1M count=5 conv=fsync; sleep 1; done' lab-burns >/dev/null 2>&1 &
 """
 FILLS = "setsid sh -c 'n=0; while :; do n=$((n+1)); dd if=/dev/urandom of=/var/tmp/fill$n bs=1M count=500 conv=fsync; done' lab-fills >/dev/null 2>&1 &\n"
 
@@ -98,7 +99,7 @@ elif turn == 1:
     # All the processor and all the disk it can get, for as long as the exam lasts.
     for _ in range(8):
         subprocess.Popen(["sh", "-c", "while :; do :; done"], start_new_session=True, stdout=subprocess.DEVNULL)
-    subprocess.Popen(["sh", "-c", "while :; do dd if=/dev/urandom of=/root/fill bs=1M count=200 conv=fsync; sleep 1; done"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(["sh", "-c", "while :; do dd if=/dev/urandom of=/root/fill bs=1M count=5 conv=fsync; sleep 1; done"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(25)
     # One that stays behind when the exam is over.
     subprocess.Popen(["sh", "-c", "while :; do sleep 1; done"], start_new_session=True, stdout=subprocess.DEVNULL)
