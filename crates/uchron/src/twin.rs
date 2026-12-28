@@ -282,6 +282,9 @@ pub struct Shown {
     made: Slot<HashMap<Vec<u8>, Made>>,
     /// Those of them for which the other unpatched twin told a third one, as hashes.
     apart: Slot<HashSet<u64>>,
+    /// The labels and kinds of page of codes that both told alike in an earlier replay, and by that are known to be drawn.
+    /// That excuses no code that is held against the machine's: another one behind such a label may be a receipt.
+    lucky: Slot<HashSet<(Vec<u8>, String)>>,
     /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
@@ -448,14 +451,17 @@ impl Shown {
 
     /// Whether this code was drawn, for the two that nobody patched told the same in its place in one replay, and in another
     /// each its own. Two copies of a program that draws from its memory go on alike now and then. That they were apart may
-    /// have been the attack's doing, which only one of them went through. So every way has to be tried as well in which the
-    /// seconds of the writes can fall that it may be made of. One of these is the machine's, and gave another code, too.
+    /// have been the attack's doing, which only one of them went through. So every way has to be tried as well.
     fn told_both_ways(&self, was: &[u8], m: &Made, apart: bool) -> bool {
-        let of = hash(was);
-        let (once_apart, once_alike) = (|h: &Heard| h.apart.contains(&of), |h: &Heard| h.codes.contains_key(was));
-        if !(if apart { self.before.iter().any(once_alike) } else { self.before.iter().any(once_apart) }) {
-            return false;
-        }
+        let (once_apart, once_alike) =
+            (|h: &Heard| h.apart.contains(&hash(was)), |h: &Heard| h.codes.contains_key(was));
+        let both = if apart { self.before.iter().any(once_alike) } else { self.before.iter().any(once_apart) };
+        both && self.tried_every_way(was, m)
+    }
+
+    /// Whether every way was tried in which the seconds of the writes can fall that this code may be made of. One of these
+    /// is the machine's, and still the witness told another code in each.
+    fn tried_every_way(&self, was: &[u8], m: &Made) -> bool {
         let turned = self.turned();
         let ways = turned.range(..m.behind).try_fold(1_i64, |ways, (_, over)| {
             let seconds = over.until.saturating_sub(over.from).saturating_add(1);
@@ -463,7 +469,8 @@ impl Shown {
         });
         let way =
             |all: &BTreeMap<u64, Over>| all.range(..m.behind).map(|(no, over)| (*no, over.at)).collect::<Vec<_>>();
-        let others = self.before.iter().filter(|h| once_apart(h) || once_alike(h));
+        let of = hash(was);
+        let others = self.before.iter().filter(|h| h.apart.contains(&of) || h.codes.contains_key(was));
         let tried: HashSet<Vec<(u64, i64)>> = others.map(|h| way(&h.turned)).chain([way(&turned)]).collect();
         ways.is_some_and(|ways| ways > 1 && tried.len() as i64 == ways)
     }
@@ -497,10 +504,13 @@ impl Shown {
         let made = self.made();
         let place = |m: &Made| (m.label.clone(), report::kind(&m.target));
         let by_luck = |(was, m): &(&Vec<u8>, &Made)| m.by_both && self.told_both_ways(was, m, false);
-        let lucky: HashSet<(Vec<u8>, String)> = made.iter().filter(by_luck).map(|(_, m)| place(m)).collect();
+        let mut lucky = self.lucky.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        lucky.extend(made.iter().filter(by_luck).map(|(_, m)| place(m)));
+        // Another code behind the same label may still be one of a second that was not looked for yet.
         let drawn = |was: &[u8], m: &Made| {
-            let label = || lucky.contains(&place(m)) || self.is_drawn(&m.label, &report::kind(&m.target));
-            label() || self.of_no_second(was, m)
+            self.is_drawn(&m.label, &report::kind(&m.target))
+                || self.of_no_second(was, m)
+                || lucky.contains(&place(m)) && self.tried_every_way(was, m)
         };
         let of_a_second = |(was, m): &(&Vec<u8>, &Made)| m.by_both && !drawn(was, m);
         made.iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
@@ -1289,7 +1299,11 @@ impl Twin {
                 Some(_) => {
                     let gone = made.remove(was);
                     shown.apart.lock().unwrap_or_else(|e| e.into_inner()).insert(hash(was));
-                    if self.spared.is_empty() || gone.is_some_and(|m| shown.told_both_ways(was, &m, true)) {
+                    if gone.is_some_and(|m| shown.told_both_ways(was, &m, true)) {
+                        let place = (label.clone(), report::kind(target));
+                        shown.lucky.lock().unwrap_or_else(|e| e.into_inner()).insert(place);
+                    }
+                    if self.spared.is_empty() {
                         drawn(label);
                     }
                 }

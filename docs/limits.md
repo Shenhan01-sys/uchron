@@ -20,7 +20,9 @@
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
   Uchron then takes such a code, and those made of it later, for drawn ones. It does not notice a patch that spoils
-  nothing else.
+  nothing else. The same goes for a receipt that is made of a second and stands behind the same label as a drawn code, on
+  the same kind of page: when every page of a shop calls either of them `code`, one that was seen to be drawn stands for
+  both, and a patch that spoils only such a receipt may go in.
 - **Give back a number that the attack took.** An application that counts its orders gave the intruder number 11, and an
   honest visitor 12. Without the attack that visitor has 11, and whoever asks for 12 gets the next one's. Where a visitor
   who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody

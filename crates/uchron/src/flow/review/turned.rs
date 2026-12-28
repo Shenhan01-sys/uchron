@@ -346,3 +346,53 @@ async fn a_code_on_a_page_that_somebody_accepts_does_not_stop_a_patch() {
     assert_eq!((odd("none"), odd("0"), odd("path:/order"), odd("path:/other")), (vec![0], vec![], vec![], vec![0]));
     assert_eq!(twins[0].made_otherwise(), Some(0), "an exam sees it before there is any patch");
 }
+
+/// Every form of a shop is one kind of page, and all that they hold is called `code`: one that is drawn, or the receipt of an
+/// order. Two copies draw one of them alike in the first replay only. That is no excuse for a patch that spoils receipts:
+/// neither for an old one, on a page that shows what the attack did as well, nor for that of an order whose second was not
+/// looked for yet.
+#[tokio::test]
+async fn a_receipt_is_not_excused_with_a_drawn_code_that_has_the_same_label() {
+    fn forms(shop: &mut Shop, req: &Request, closed: bool, salt: &str, from: u64) -> Response {
+        let code = |code: &str, more: String| text(&format!("<input name=code value={code}a7>{more}"));
+        match req.target.as_str() {
+            "/steal" if closed => return Response::own(403, "Forbidden", "no"),
+            "/steal" => shop.account = EVE.into(),
+            "/order" => {
+                shop.asked = shop.now as u64;
+                shop.orders.push(format!("{:016x}", hash(format!("{salt} {}", shop.now).as_bytes())));
+            }
+            "/form/8" => return code(&shop.orders[0], format!("<p>pay to: <b>{}</b></p>", shop.account)),
+            "/form/9" => return code(shop.orders.last().unwrap(), String::new()),
+            "/form/2" => {
+                let other = shop.account == EVE && shop.asked != TURN as u64;
+                let drawn = hash(format!("drawn {from} {other} {}", shop.asked).as_bytes());
+                return code(&format!("{drawn:016x}"), String::new());
+            }
+            _ => {}
+        }
+        text("saved")
+    }
+    let machine: Rules = |shop, req| forms(shop, req, false, "", 100);
+    let copy: Rules = |shop, req| forms(shop, req, false, "", 0);
+    let closes: Rules = |shop, req| forms(shop, req, true, "", 500);
+    let spoils: Rules = |shop, req| forms(shop, req, true, "spoilt", 500);
+    // When each came and was answered, and the second in which the machine did it.
+    let attack = [(-0.02, 0.03, -1.0, "/order"), (0.2, 0.21, 0.0, "/steal"), (0.3, 0.31, 0.0, "/form/2")];
+    let old = [&[(-5.0, -4.99, -5.0, "/order")][..], &attack, &[(0.4, 0.41, 0.0, "/form/8")]].concat();
+    let next = [&attack[..], &[(9.98, 10.03, 9.0, "/order"), (10.2, 10.21, 10.0, "/form/9")]].concat();
+    for (story, steps) in [("old", old), ("next", next)] {
+        for (patch, patched, good) in [("closes", closes, true), ("spoils", spoils, false)] {
+            let (day, mut there) = (Day::new(&format!("one-label-{story}-{patch}")), Shop::default());
+            for (no, (at, until, second, target)) in (0..).zip(&steps) {
+                there.now = (TURN + second) as i64;
+                let (method, body) = if target.starts_with("/form") { ("GET", "") } else { ("POST", "x") };
+                day.asks_at(no, TURN + at, target, body, *target == "/steal");
+                day.journal.answer(no, Some(TURN + until), 0.0, &machine(&mut there, &request(method, target)), None);
+            }
+            let (against, blamed, _) = examined_day(&day, [copy, patched], 9).await;
+            assert_eq!(against.is_empty(), good, "{story}, {patch}: {against:?}");
+            assert!(good || blamed == [steps.len() as u64 - 1], "{story}, {patch}: {blamed:?}");
+        }
+    }
+}
