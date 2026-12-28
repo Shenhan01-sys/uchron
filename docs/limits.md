@@ -34,9 +34,11 @@
   and then. The report shows what became of each, and points at those that still got a 200. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
-- **See two words trade places in the answer to a write**, when other pages of the application are known to tell the same two
-  now in one order and then in another. "From Ana to Bob" and "from Bob to Ana" are then the same to it. Such an answer
-  cannot be asked for again.
+- **See two values trade places on a page that is never in one order.** When an application tells the same things now in one
+  order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
+  intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a
+  patch that says no and does it all the same goes in. In a list that keeps its order it does not. In the answer to a
+  write, which cannot be asked for again, it is enough that other pages are known to tell those words in both orders.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give
