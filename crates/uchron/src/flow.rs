@@ -240,11 +240,20 @@ struct Unpatched {
     sways: std::sync::Mutex<Sways>,
     /// The one that was heard last. When the last requests raise the next doubt, it goes on from where it is.
     second: Mutex<Option<Twin>>,
+    /// Where the witness was asked already whether it wavers.
+    looked: BTreeSet<u64>,
 }
 
 impl Unpatched {
     fn new(control: Twin, without: Option<Twin>, window: Window) -> Self {
-        Unpatched { control: control.strict(), without, window, sways: Default::default(), second: Mutex::new(None) }
+        Unpatched {
+            control: control.strict(),
+            without,
+            window,
+            sways: Default::default(),
+            second: Mutex::new(None),
+            looked: BTreeSet::new(),
+        }
     }
 
     fn swayed(&self) -> Sways {
@@ -359,7 +368,10 @@ impl Unpatched {
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
     /// cannot be asked for again. But where it differs in an order alone, and other pages of the application are known by
     /// then to tell the same words now in one order and then in another, that is no difference either.
-    async fn know_itself(&mut self) {
+    ///
+    /// Only the witness is asked, and what the gate does is nothing to it. So while visitors wait, `held`, it is not asked
+    /// once more what it was asked a moment before.
+    async fn know_itself(&mut self, held: bool) {
         if self.control.changed.values().filter(|c| c.question.is_some()).count() > QUESTIONS {
             return;
         }
@@ -367,7 +379,13 @@ impl Unpatched {
             std::mem::take(&mut self.control.changed).into_iter().partition(|(_, c)| c.question.is_some());
         for (no, mut change) in asked.into_iter().chain(unasked) {
             change.diffs = match &change.question {
-                Some(question) => self.left(question, &change.diffs).await,
+                Some(question) if held && self.looked.contains(&no) => {
+                    self.swayed().left(&question.target, change.diffs)
+                }
+                Some(question) => {
+                    self.looked.insert(no);
+                    self.left(question, &change.diffs).await
+                }
                 None => self.swayed().left_unasked(change.diffs),
             };
             if !change.diffs.is_empty() {
@@ -1768,7 +1786,7 @@ impl Flow {
         mut candidate: Option<&mut Twin>,
     ) -> Res<(Option<String>, Option<Held>)> {
         let mut held = None;
-        unpatched.know_itself().await;
+        unpatched.know_itself(false).await;
         if !unpatched.control.changed.is_empty() && unpatched.control.askable() {
             self.look_meanwhile(up, unpatched, candidate.as_deref_mut()).await?;
         }
@@ -2050,7 +2068,7 @@ impl Flow {
         if until != self.gate.next_number() {
             return Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
         }
-        unpatched.know_itself().await;
+        unpatched.know_itself(true).await;
         self.ask_the_machine(up, None, unpatched, candidate).await?;
         Ok(Ok(until))
     }
@@ -2068,7 +2086,7 @@ impl Flow {
         if let Some(candidate) = candidate.as_deref_mut() {
             unpatched.teach(candidate);
         }
-        unpatched.know_itself().await;
+        unpatched.know_itself(false).await;
         self.ask_the_machine(up, Some(&self.gate), unpatched, candidate).await
     }
 

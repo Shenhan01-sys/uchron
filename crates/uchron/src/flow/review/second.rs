@@ -60,7 +60,7 @@ async fn a_fraud_is_cancelled(day: &Day) -> (Vec<String>, Twin, Open) {
     let mut candidate = day.twin("candidate", &patched);
     tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
     unpatched.teach(&mut candidate);
-    unpatched.know_itself().await;
+    unpatched.know_itself(false).await;
     assert!(unpatched.control.changed.is_empty(), "{:?}", told(&unpatched.control));
     unpatched.know(&ask, &mut candidate).await;
     (verdict(&ask, &unpatched, &candidate).against, candidate, patched)

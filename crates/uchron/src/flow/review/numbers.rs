@@ -50,7 +50,7 @@ async fn after(name: &str, visits: &[(&str, &str, bool)]) -> (Judged, Vec<String
     let mut candidate = day.twin("candidate", &shops[2]);
     tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
     unpatched.teach(&mut candidate);
-    unpatched.know_itself().await;
+    unpatched.know_itself(false).await;
     assert!(unpatched.control.changed.is_empty(), "{:?}", told(&unpatched.control));
     unpatched.know(&ask, &mut candidate).await;
     let holds = shops[2].shop.lock().unwrap().orders.clone();

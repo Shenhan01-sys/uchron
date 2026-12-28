@@ -870,7 +870,7 @@ async fn history(seed: u64) -> Outcome {
                 tokio::try_join!(unpatched.catch_up(&tail, stop), candidate.catch_up(&tail, stop)).unwrap();
             }
             unpatched.teach(&mut candidate);
-            unpatched.know_itself().await;
+            unpatched.know_itself(false).await;
             let sways = unpatched.swayed();
             let agreed = unpatched.control.ask_both(&up(), Some(&gate), &window, &sways).await.unwrap();
             early.extend(agreed.iter().map(|(no, c)| {
