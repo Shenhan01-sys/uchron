@@ -31,9 +31,10 @@ MAIL = Path(tempfile.mkdtemp())
 
 def night(name, updates):
     """One audit as a timer starts it, and whether anybody heard of it."""
+    # On a slow server the twins are hardly faster than the visitors who keep coming, and one rehearsal took seven minutes.
     letter, began, pool = MAIL / name, time.time(), int(vx("cluster", "totals")["poolUsed"]) >> 20
     done = subprocess.run([str(UCHRON), "audit", SHOP, "--data", str(DATA), "--nightly", "--updates", str(updates), "--restart", "shop-restart",
-                           "--tell", f"cat >'{letter}'", "--json"], capture_output=True, text=True, timeout=600)
+                           "--tell", f"cat >'{letter}'", "--json"], capture_output=True, text=True, timeout=1500)
     print(done.stderr[-2000:], flush=True)
     r = json.loads(done.stdout) if done.stdout.strip() else {"error": done.stderr[-300:]}
     print(r.get("text"), flush=True)
