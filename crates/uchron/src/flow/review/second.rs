@@ -579,14 +579,20 @@ async fn a_patch_that_forgets_the_cart_for_a_moment_is_not_excused_by_news_that_
 
 // Rows that are known by a number, a date, or by what stands behind theirs.
 
-/// The number of each row, as people write lists: behind the row's own number or date, or in front of its name.
-const ROWS: [fn(usize, u64) -> String; 6] = [
+/// The number of each row, as people write lists: behind the row's own number or date, in front of its name, or in a card
+/// whose name stands in a box of its own or only in a picture or a link.
+const ROWS: [fn(usize, u64) -> String; 11] = [
     |i, n| format!("<li>#{}: {n} items</li>", [1042, 1049][i]),
     |i, n| format!("<tr><td>{n}</td><td>{}</td></tr>", ["ana", "bob"][i]),
     |i, n| format!("<li>2026-12-{} {n} items</li>", [11, 12][i]),
     |i, n| format!("<li><b>{n}</b><br>{}</li>", ["ana", "bob"][i]),
     |i, n| format!("<li><b>{n}</b> items for <a>#{}</a></li>", [1042, 1049][i]),
     |i, n| format!("<tr><td>{n}</td><td>items</td><td>{}</td></tr>", [1042, 1049][i]),
+    |i, n| format!("<div>{n} items</div><div>{}</div>", ["ana", "bob"][i]),
+    |i, n| format!("<dt>{n} items</dt><dd>{}</dd>", ["ana", "bob"][i]),
+    |i, n| format!("<li><p>{n} items</p><p>#{}</p></li>", [1042, 1049][i]),
+    |i, n| format!("<li><img src=\"/u/{}.png\"> {n} items</li>", ["ana", "bob"][i]),
+    |i, n| format!("<li>{n} items <a href=\"/u/{}\">more</a></li>", [1042, 1049][i]),
 ];
 
 /// Two rows, and a number below them.
@@ -623,6 +629,8 @@ async fn against(name: &str, told: Response, [right, bad, other]: [Rules; 3]) ->
     day.told(1, &told, None);
     let (until, ask) = (day.whole().await, ask("none"));
     let [mine, patched, other] = [open(right).await, open(bad).await, open(other).await];
+    // No two of them draw the same.
+    [&mine, &patched, &other].iter().zip(1..).for_each(|(shop, n)| shop.shop.lock().unwrap().kept_at = 1000 * n);
     let window = day.tail.lock().await.window.clone();
     let mut unpatched = Unpatched::new(day.twin("control", &mine), None, window);
     let mut candidate = day.twin("candidate", &patched).expecting(&ask.accept);
@@ -643,21 +651,34 @@ async fn against(name: &str, told: Response, [right, bad, other]: [Rules; 3]) ->
 /// The rules of each of these shops for every kind of row.
 macro_rules! each {
     ($rules:ident $(, $n:literal)*) => {
+        each!(Rules: $rules $(, $n)*)
+    };
+    ($all:ty: $rules:ident $(, $n:literal)*) => {
         [
-            $rules::<0 $(, $n)*> as Rules,
+            $rules::<0 $(, $n)*> as $all,
             $rules::<1 $(, $n)*>,
             $rules::<2 $(, $n)*>,
             $rules::<3 $(, $n)*>,
             $rules::<4 $(, $n)*>,
             $rules::<5 $(, $n)*>,
+            $rules::<6 $(, $n)*>,
+            $rules::<7 $(, $n)*>,
+            $rules::<8 $(, $n)*>,
+            $rules::<9 $(, $n)*>,
+            $rules::<10 $(, $n)*>,
         ]
     };
 }
-const LISTED: [fn(bool, u64, u64) -> Response; 6] =
-    [listed::<0>, listed::<1>, listed::<2>, listed::<3>, listed::<4>, listed::<5>];
+const LISTED: [fn(bool, u64, u64) -> Response; ROWS.len()] = each!(fn(bool, u64, u64) -> Response: listed);
 
 /// Which kinds of rows such a patch gets through with.
-async fn gets_through(name: &str, right: [Rules; 6], bad: [Rules; 6], other: [Rules; 6], below: u64) -> Vec<String> {
+async fn gets_through(
+    name: &str,
+    right: [Rules; ROWS.len()],
+    bad: [Rules; ROWS.len()],
+    other: [Rules; ROWS.len()],
+    below: u64,
+) -> Vec<String> {
     let one = async |kind: usize| {
         let all = [right[kind], bad[kind], other[kind]];
         let said = against(&format!("rows-{name}-{kind}"), LISTED[kind](false, 2, below), all).await;
@@ -685,4 +706,31 @@ async fn a_patch_that_gets_a_numbered_row_wrong_for_good_is_not_excused() {
     let right = each!(drawn_below, 2, 10);
     let good = gets_through("good", right, right, right, 14).await;
     assert_eq!(good.len(), ROWS.len(), "only these go in with a good patch: {good:#?}");
+}
+
+/// Cards in another order every time, each with a number that is drawn anew.
+fn seen(shop: &mut Shop, req: &Request) -> Response {
+    let Some(n) = time(shop, req) else { return text("saved") };
+    text(&cards(n as usize + shop.kept_at as usize))
+}
+
+fn cards(turn: usize) -> String {
+    let mut names = ["ana", "bob", "eve", "tom", "kim", "joe"];
+    let mut dice = (turn as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut drawn = |sides: usize| {
+        dice = (dice ^ dice >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((dice >> 33) % sides as u64) as usize
+    };
+    (1..names.len()).for_each(|i| names.swap(i, drawn(i + 1)));
+    let cards = names.map(|name| format!("<div><h3>{name}</h3><p>seen {} times</p></div>", 1 + drawn(90)));
+    format!("<h1>shop 1.0</h1><p>who</p>{}<p>bye now</p>", cards.concat())
+}
+
+/// Of many numbers with one name nobody can say which is which, but that they are others every time.
+#[tokio::test]
+async fn a_good_patch_gets_in_where_many_rows_tell_a_number_anew() {
+    let one = async |turn: usize| (turn, against(&format!("cards-{turn}"), text(&cards(turn * 100)), [seen; 3]).await);
+    let said = join_all((1..=12).map(one)).await;
+    let refused: Vec<_> = said.into_iter().filter(|(_, said)| !said.is_empty()).collect();
+    assert!(refused.is_empty(), "{refused:#?}");
 }

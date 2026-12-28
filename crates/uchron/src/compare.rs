@@ -183,10 +183,16 @@ pub struct Diff {
     pub stays: Stays,
 }
 
-/// Whether a value stands between the same words and numbers in both answers. Where an icon with its number changed places with
-/// another one it does not, for the label is that of the first answer. Two differences are not other ones for that.
+/// What a value has around it in both answers. A habit is that of the first answer, and where an icon with its number changed
+/// places with another one that is not the name of the number which stands there now. Two differences are not other ones for
+/// that.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Stays(pub bool);
+pub struct Stays {
+    /// Whether it goes by the same name in both, which other values may go by as well.
+    pub named: bool,
+    /// Whether it stands between the same words and numbers in both.
+    pub in_place: bool,
+}
 
 impl PartialEq for Stays {
     fn eq(&self, _: &Self) -> bool {
@@ -458,10 +464,13 @@ pub fn around(page: &[u8], d: &Diff) -> Option<String> {
 const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
 /// And those between the cells of a row.
 const CELLS: [&[u8]; 2] = [b"td", b"th"];
+/// And those that surely end one.
+const ROWS: [&[u8]; 2] = [b"li", b"tr"];
 
 /// All that stands beside a value in its row, as it is there: before it up to the word that a person would read as its name,
 /// and behind it to the end of the row. Unlike in a label a number is told in full, for rows may be known by one, such as
-/// `#1042: 2 items`, and unlike in a unit so is what follows it, as in `2 items for ana`.
+/// `#1042: 2 items`, and unlike in a unit so is what follows it, as in `2 items for ana`. A card may tell its name in a box
+/// of its own, in a picture or in a link, so what is written in tags counts, and so does the next box with a text.
 fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
     const NEAR: usize = 200;
     let first = at.saturating_sub(NEAR);
@@ -475,10 +484,10 @@ fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
                 match *w {
                     b">" => in_tag = true,
                     b"<" => in_tag = false,
-                    _ if in_tag || w.iter().all(u8::is_ascii_whitespace) => {}
+                    w if w.iter().all(u8::is_ascii_whitespace) => {}
                     w => {
                         before.push(w);
-                        if w.len() >= 2 && w[0].is_ascii_alphabetic() {
+                        if !in_tag && w.len() >= 2 && w[0].is_ascii_alphabetic() {
                             break;
                         }
                     }
@@ -493,7 +502,7 @@ fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
         rest = &rest[end..];
     }
     // Behind a value that stands alone in its row the next one begins, and that tells where it stands as well.
-    let (mut text, mut marked) = (false, inside.is_some());
+    let (mut text, mut marked, mut boxes) = (false, inside.is_some(), 0);
     while let [w, more @ ..] = rest {
         rest = more;
         match *w {
@@ -501,9 +510,15 @@ fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
                 marked = true;
                 let name = more.iter().find(|w| **w != b"/");
                 if text && !name.is_some_and(|name| INLINE.contains(name) || CELLS.contains(name)) {
-                    break;
+                    boxes += 1;
+                    if boxes == 2 || name.is_some_and(|name| ROWS.contains(name)) {
+                        break;
+                    }
+                    text = false;
                 }
-                rest = more.iter().position(|w| *w == b">").map_or(&[], |end| &more[end + 1..]);
+                let end = more.iter().position(|w| *w == b">").unwrap_or(more.len());
+                after.extend(more[..end].iter().filter(|w| !w.iter().all(u8::is_ascii_whitespace)));
+                rest = more.get(end + 1..).unwrap_or_default();
             }
             b"\n" | b"}" if text && !marked => break,
             b">" => {}
@@ -512,6 +527,11 @@ fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
         }
     }
     (before, after)
+}
+
+/// A word without the `s` that many of a thing have: `1 time` and `7 times` count the same.
+pub fn singular(word: &[u8]) -> &[u8] {
+    word.strip_suffix(b"s").filter(|one| one.len() >= 3).unwrap_or(word)
 }
 
 /// What a number at `at` counts: what is written on to it, or the word after it. A number in bold ends before its unit
@@ -756,12 +776,15 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), at: place, ..Diff::default() });
         } else {
             let both = shape(&x).filter(|s| shape(&y).as_ref() == Some(s));
-            let unit = both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(&a, at));
-            let habit = both.and_then(|s| {
-                let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
-                Some((label(&a, at)?, counts.unwrap_or(s)))
-            });
-            let stays = Stays(habit.is_some() && beside(&a, at) == beside(&b, there));
+            let unit = |words: &[&[u8]], at| both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(words, at));
+            let habit = |words: &[&[u8]], at| {
+                let (s, unit) = (both.clone()?, unit(words, at));
+                let counts = unit.filter(|_| s == b"#").map(|u| [b"# ", singular(u.as_bytes())].concat());
+                Some((label(words, at)?, counts.unwrap_or(s)))
+            };
+            let (unit, habit, then) = (unit(&a, at), habit(&a, at), habit(&b, there));
+            let named = habit.is_some() && habit == then;
+            let stays = Stays { named, in_place: named && beside(&a, at) == beside(&b, there) };
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place, stays });
         }
     }
@@ -1083,12 +1106,19 @@ mod tests {
     fn what_stands_beside_a_number_is_all_of_its_row_that_tells_which_one_it_is() {
         // Each asks for the 7.
         for (page, before, after) in [
-            ("<p>all</p><li>#1042: 7 items</li><li>#1049: 3 items</li>", "all # 1042 :", "items"),
-            ("<p>all</p><li>2026-12-11 7 items</li><li>2026-12-12 3 items</li>", "all 2026-12-11", "items"),
-            ("<li>ana has 7</li><li>bob has 3</li>", "has", "bob has 3"),
-            ("<li><b>7</b> for <a href=x>#1042</a>, late</li><li>3</li>", "", "for # 1042 , late"),
-            ("<li>7<br>ana</li><li>3</li>", "", "ana"),
-            ("<tr>\n<td>7</td>\n<td>items</td>\n<td>1042</td>\n</tr><tr><td>3</td></tr>", "", "items 1042"),
+            ("<p>all</p><li>#1042: 7 items</li><li>#1049: 3 items</li>", "all / p li # 1042 :", "items"),
+            ("<p>all</p><li>2026-12-11 7 items</li><li>2026-12-12 3 items</li>", "all / p li 2026-12-11", "items"),
+            ("<li>ana has 7</li><li>bob has 3</li>", "has", "/ li li bob has 3"),
+            (
+                "<li><b>7</b> for <a href=x>#1042</a>, late</li><li>3</li>",
+                "li b",
+                "/ b for a href = x # 1042 / a , late",
+            ),
+            ("<li>7<br>ana</li><li>3</li>", "li", "br ana"),
+            ("<tr>\n<td>7</td>\n<td>items</td>\n<td>1042</td>\n</tr>", "tr td", "/ td td items / td td 1042 / td"),
+            ("<div>7 items</div><div>ana</div><div>3 items</div>", "div", "items / div div ana"),
+            ("<li><img src=\"/u/ana.png\"> 7 items</li>", "li img src = \" / u / ana . png \"", "items"),
+            ("<li>7 items</li><li>ana</li>", "li", "items"),
             (
                 "<li data-n=7 data-id=1042>it</li><li data-n=3 data-id=1049>it</li>",
                 "< li data-n =",

@@ -106,10 +106,12 @@ fn in_a_row(diffs: &[Diff], d: &Diff) -> bool {
 }
 
 /// Whether everything stands where it stood, so that a number that is another one now is the same one. When a word is gone
-/// in one place and there in another, or a number of a row, things may have changed places.
+/// in one place and there in another, or a number of a row, things may have changed places. So they have when a long number
+/// did that, for rows are known by such, as in `#1042: 2 items`, and small ones meet by chance.
 fn in_order(diffs: &[Diff], moved: &[Diff]) -> bool {
+    const LONG: usize = 3;
     let of = |part: fn(&Diff) -> &String| -> HashSet<Vec<u8>> {
-        let loose = diffs.iter().filter(|d| d.habit.is_none() || in_a_row(diffs, d));
+        let loose = diffs.iter().filter(|d| d.habit.is_none() || part(d).len() >= LONG || in_a_row(diffs, d));
         loose.flat_map(|d| compare::words(part(d).as_bytes())).filter(|w| !blank(w)).map(<[u8]>::to_vec).collect()
     };
     moved.is_empty() && of(|d| &d.was).is_disjoint(&of(|d| &d.now))
@@ -118,7 +120,7 @@ fn in_order(diffs: &[Diff], moved: &[Diff]) -> bool {
 /// Whether a number that changed between two pages is known by what it goes by, whatever else changed places there: it
 /// stands between the same words in both, and no other number that changed does.
 fn known_by_name(diffs: &[Diff], d: &Diff) -> bool {
-    d.stays.0 && !in_a_row(diffs, d) && diffs.iter().filter(|o| o.habit == d.habit).count() == 1
+    d.stays.in_place && !in_a_row(diffs, d) && diffs.iter().filter(|o| o.habit == d.habit).count() == 1
 }
 
 /// The numbers that changed between two pages, those first of which it is certain what they go by.
@@ -126,6 +128,28 @@ fn certain(diffs: Vec<Diff>) -> (Vec<Diff>, Vec<Diff>) {
     let (changed, moved) = apart(diffs.clone());
     let all = in_order(&diffs, &moved);
     changed.into_iter().filter(|d| d.habit.is_some()).partition(|d| all || known_by_name(&diffs, d))
+}
+
+/// The numbers of which it is certain that they go by a name whose number is drawn anew, although many rows share that name
+/// and all changed places, as in cards that each say `seen 7 times`. When a page has the same words as before but for its
+/// numbers, and tells one number less often, then that one was given up for another. Where every place that told it has one
+/// name, and has it still, it was given up there. Rows that change places tell the same numbers as before, and where one of
+/// that name does, only some of them are drawn.
+fn drawn_anew(diffs: &[Diff]) -> Vec<Diff> {
+    let mut balance = Balance::new();
+    diffs.iter().for_each(|d| weigh(&mut balance, d, 1));
+    let mut names = Balance::new();
+    for (word, n) in balance.iter().filter(|(word, _)| !word[0].is_ascii_digit()) {
+        *names.entry(compare::singular(word)).or_default() += n;
+    }
+    if names.values().any(|n| *n != 0) {
+        return Vec::new();
+    }
+    let told = |d: &Diff, number: &str| compare::words(d.was.as_bytes()).contains(&number.as_bytes());
+    let less = |d: &Diff| balance.get(d.was.as_bytes()).is_some_and(|n| *n > 0);
+    let given_up =
+        |d: &&Diff| d.stays.named && diffs.iter().all(|o| if o.habit == d.habit { less(o) } else { !told(o, &d.was) });
+    diffs.iter().filter(given_up).cloned().collect()
 }
 
 /// In how many places a page changed just so.
@@ -260,6 +284,7 @@ impl Sway {
         let (mut changed, places) = apart(count.clone());
         // Another number may stand in the place of one that changed places with it, and that one is not other every time.
         changed.retain(|d| d.habit.is_none());
+        changed.extend(drawn_anew(&count));
         changed.extend(certain(count).0);
         let Unrest { changed, moved } = self.unknown(Unrest { changed, moved: words_of(&places) });
         self.moved.extend(moved);
@@ -462,6 +487,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_number_that_many_rows_tell_anew_is_known_although_they_change_places() {
+        // Rows in another order every time, each with a number of its own that is drawn anew.
+        type Row = fn(&str, usize) -> String;
+        let rows: [Row; 4] = [
+            |name, n| format!("<div><h3>{name}</h3><p>seen {n} times</p></div>"),
+            |name, n| format!("<div><h3>{name}</h3><p>seen {n} time{}</p></div>", if n < 30 { "" } else { "s" }),
+            |name, n| format!("{{\"name\":\"{name}\",\"seen\":{n}}},"),
+            |name, n| format!("<li>{name} came in {n} times</li>"),
+        ];
+        let names = ["ana", "bob", "eve", "tom", "kim", "joe"];
+        let list = |row: Row, turn: usize, what: &str| {
+            let one = |i: usize| row(names[(i * [1, 5][turn % 2] + turn) % 6], 1 + (turn * 37 + i * 11) % 90);
+            // And a code that is another one every time: known as such from the second answer on.
+            let code = format!("{:016x}", (turn as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let form = format!("<input name=csrf value={code}>");
+            format!("<h1>shop</h1>{form}<p>{what}</p>{}<p>bye now</p>", (0..6).map(one).collect::<String>())
+        };
+        for row in rows {
+            let mut sways = Sways::default();
+            (1..8).for_each(|turn| sways.learn("/", &between(&list(row, turn, "open"), &list(row, turn + 1, "open"))));
+            let left = |what: &str| sways.left("/", between(&list(row, 20, "open"), &list(row, 33, what)).diffs).len();
+            assert_eq!(left("open"), 0, "{}", row("ana", 7));
+            assert!(left("closed") > 0, "{}", row("ana", 7));
+        }
+        // Of rows with a name each only one draws its number anew, and another one stands in its place then.
+        let page = |turn: usize, bob: usize| {
+            let row = |i: usize| match (i + turn) % 3 {
+                0 => format!("<li>ana {} tasks</li>", 10 + turn * 7 % 50),
+                1 => format!("<li>bob {bob} tasks</li>"),
+                _ => "<li>eve 5 tasks</li>".to_string(),
+            };
+            format!("<h1>shop</h1><ul>{}</ul>", (0..3).map(row).collect::<String>())
+        };
+        let mut sways = Sways::default();
+        for turn in 1..12 {
+            sways.learn("/", &between(&page(turn, 3), &page(turn + 1, 3)));
+            sways.learn("/", &between(&page(turn, 3), &page(turn + 3, 3)));
+        }
+        // For once ana had as many as bob, so that only his place tells another number now.
+        let two = |a: &str, b: &str| format!("<h1>shop</h1><ul><li>{a} tasks</li><li>{b} tasks</li></ul>");
+        sways.learn("/", &between(&two("bob 3", "ana 3"), &two("ana 9", "bob 3")));
+        for turn in 3..6 {
+            let left = |bob| sways.left("/", between(&page(turn, 3), &page(turn + 3, bob)).diffs).len();
+            assert_eq!(left(3), 0, "what ana has is other every time");
+            assert!(left(0) > 0, "and what bob has is not");
+        }
+        // Three rows with one name for their number, of which one draws it. The others keep theirs, wherever they stand.
+        let page = |turn: usize, bob: usize| {
+            let row = |i: usize| match (i + turn) % 3 {
+                0 => format!("<li>ana came in {} times</li>", 10 + turn * 7 % 50),
+                1 => format!("<li>bob came in {bob} times</li>"),
+                _ => "<li>eve came in 5 times</li>".to_string(),
+            };
+            format!("<h1>shop</h1><ul>{}</ul>", (0..3).map(row).collect::<String>())
+        };
+        let mut sways = Sways::default();
+        (1..12).for_each(|turn| sways.learn("/", &between(&page(turn, 3), &page(turn + 1, 3))));
+        assert!(!sways.left("/", between(&page(3, 3), &page(6, 0)).diffs).is_empty(), "what bob has is no other");
+        // But not when a row went and another one came, for its number was never drawn.
+        for row in rows {
+            let page = |all: [(&str, usize); 2]| format!("<h1>shop</h1>{}", all.map(|(name, n)| row(name, n)).concat());
+            let mut sways = Sways::default();
+            sways.learn("/", &between(&page([("ana", 5), ("bob", 7)]), &page([("bob", 7), ("eve", 9)])));
+            let bad = between(&page([("ana", 5), ("bob", 7)]), &page([("ana", 0), ("bob", 7)]));
+            assert!(!sways.left("/", bad.diffs).is_empty(), "{}", row("ana", 5));
+        }
+    }
+
     /// What is learned of the numbers in these answers to one question: what each goes by.
     fn learned(pages: &[String]) -> Vec<String> {
         let all = 0..pages.len();
@@ -518,6 +612,8 @@ mod tests {
             ("<li>ana 5</li><li>bob 7</li>", "<li>bob 7</li><li>eve 9</li>"),
             ("<i>* 5</i><i># 7</i>", "<i># 7</i><i>+ 9</i>"),
             ("5 7", "7 9"),
+            ("<li>#1042: 5 new</li><li>#1049: 7 new</li>", "<li>#1049: 7 new</li><li>#1056: 9 new</li>"),
+            ("<li>#1042: 5 new</li><li>#1049: 7 new</li>", "<li>#1035: 9 new</li><li>#1042: 5 new</li>"),
         ] {
             assert!(learned(&[list(one), list(other)]).is_empty(), "{one}: {:?}", learned(&[list(one), list(other)]));
         }
