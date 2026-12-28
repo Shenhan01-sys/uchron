@@ -1398,42 +1398,77 @@ impl Twin {
         sways: &Sways,
     ) -> io::Result<Vec<u64>> {
         let (mut open, mut same): (Vec<&(u64, Request)>, Vec<u64>) = (questions.iter().collect(), Vec::new());
+        // While the gate is shut everybody waits for all of the witness's questions together. When it is open the machine has
+        // visitors to serve.
+        let hurry = gate.is_none() && self.strict;
         for pause in pauses {
             tokio::time::sleep(*pause).await;
-            self.set_clock(other.clock.read().await?).await?;
-            let mut still = Vec::new();
-            for question in open {
-                let (no, request) = question;
-                let asked = other.translate(request).unwrap_or_else(|| request.clone());
-                let turn = match gate {
-                    Some(gate) => Some(gate.turn_to_read().await),
-                    None => None,
-                };
-                let t0 = other.clock.read().await?;
-                let theirs = gate::forward(other.addr, &asked, self.largest).await?;
-                let t1 = other.clock.read().await?;
-                drop(turn);
-                window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
-                let mine = self.send(request).await;
-                let mut diffs =
-                    self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0, self.known(*no));
-                diffs.retain(|d| !self.accepted(*no, d, accept));
-                let diffs = sways.left(&request.target, diffs);
-                if diffs.is_empty() {
-                    same.push(*no);
-                } else {
-                    still.push(question);
-                    if let Some(c) = self.changed.get_mut(no) {
-                        c.still = diffs;
+            // What one visitor asked for several times is asked once then.
+            let mut asked: Vec<(&Request, Vec<u64>)> = Vec::new();
+            for (no, request) in open {
+                match asked.iter_mut().find(|(r, _)| hurry && *r == request) {
+                    Some((_, all)) => all.push(*no),
+                    None => asked.push((request, vec![*no])),
+                }
+            }
+            let mut still = HashSet::new();
+            for some in asked.chunks(if hurry { self.at_once } else { 1 }) {
+                // For the few of each time, or the last ones would be asked long after the moment at which this clock is held.
+                self.set_clock(other.clock.read().await?).await?;
+                let told = join_all(some.iter().map(|(r, _)| self.ask_beside(other, gate, r, window, hurry))).await;
+                for ((request, all), told) in some.iter().zip(told) {
+                    let (theirs, mine) = told?;
+                    for no in all {
+                        let mut diffs =
+                            self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0, self.known(*no));
+                        diffs.retain(|d| !self.accepted(*no, d, accept));
+                        let diffs = sways.left(&request.target, diffs);
+                        if diffs.is_empty() {
+                            same.push(*no);
+                        } else {
+                            still.insert(*no);
+                            if let Some(c) = self.changed.get_mut(no) {
+                                c.still = diffs;
+                            }
+                        }
                     }
                 }
             }
+            let still = questions.iter().filter(|(no, _)| still.contains(no)).collect();
             open = still;
             if open.is_empty() {
                 break;
             }
         }
         Ok(same)
+    }
+
+    /// What the other machine and this twin say to one question: one after the other, or when somebody waits, both at once.
+    async fn ask_beside(
+        &self,
+        other: &Upstream,
+        gate: Option<&gate::Gate>,
+        request: &Request,
+        window: &Window,
+        hurry: bool,
+    ) -> io::Result<(Response, Response)> {
+        let asked = other.translate(request).unwrap_or_else(|| request.clone());
+        let theirs = async {
+            let _turn = match gate {
+                Some(gate) => Some(gate.turn_to_read().await),
+                None => None,
+            };
+            let t0 = other.clock.read().await?;
+            let theirs = gate::forward(other.addr, &asked, self.largest).await?;
+            let t1 = other.clock.read().await?;
+            window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
+            io::Result::Ok(theirs)
+        };
+        if !hurry {
+            return Ok((theirs.await?, self.send(request).await));
+        }
+        let (theirs, mine) = tokio::join!(theirs, self.send(request));
+        Ok((theirs?, mine))
     }
 
     /// What it told there otherwise than the original.

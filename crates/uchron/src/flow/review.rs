@@ -1143,6 +1143,7 @@ async fn an_undo_that_goes_on_after_a_lost_answer_does_nothing_twice() {
 
 mod blame;
 mod held;
+mod hurry;
 mod last;
 mod numbers;
 mod order;
