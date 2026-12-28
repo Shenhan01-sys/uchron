@@ -23,8 +23,59 @@ the end there is one of these:
 
 It never swaps. "Put them in" ends with the command that does so. So does "look first", unless it is not enough to leave
 those requests out, and then they go in from before them. An update that the command leaves out is named, with the reason. With `--updates FOLDER` it takes the `.deb`
-files that are in there instead. So it can run every night, and a job that only passes on what does not exit with 0 is quiet
-until there is something to read.
+files that are in there instead.
+
+## Every night
+
+```console
+$ uchron audit shop --nightly --tell 'mail -s "uchron: shop" me@example.com'
+$ uchron seen shop                  # what earlier nights found and is still open
+$ uchron seen shop 31877            # I have looked at that one
+```
+
+An audit starts a day back. Asked every night, it would tell of a break-in once: the night after starts behind it, with the
+thief's work in every twin, finds nothing, and says to put the updates in on top of that. `--nightly` is for this.
+
+- **What a night found stays open and comes first,** until the machine that answers is one that never got the request. The gate
+  has it in its own reports whether it is: a swap left the request out, or the machine comes from one that did. An undo opens
+  it again. An update that went in by itself closes the hole, and undoes nothing, so it closes nothing here.
+- **Or until somebody has looked:** `uchron seen` closes the requests that it names, and no update with them.
+- **As long as something is open there is no command that puts updates in on top of it.** The one that is given leaves out all
+  that is open. When that was never rehearsed together it comes without `--swap`, and says so.
+- **An update that broke something** stays named until it is not offered any more, or until a night that had those requests
+  again found nothing.
+- **`--tell` gets the report when it holds something new:** another verdict on an update, also "put them in", another request,
+  another kind of page, a request without an answer, another reason why nothing is known, something that was closed or opened.
+  Otherwise it gets one a week. Whoever hears nothing for longer than that has no audit any more.
+- **It exits with** 1 when this night could not tell, whatever is open besides, with 3 when something is open or to be looked at,
+  and else with 0.
+
+Told means that the command ended with 0 within a minute. `curl` does so for an answer of 500 as well, unless it is called with
+`--fail`, and `mail` when the letter is queued. The report tells how to get into your server: send it only to who may know.
+
+With systemd, `/etc/systemd/system/uchron-audit.service` and `uchron-audit.timer`:
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/uchron audit shop --nightly --data /var/lib/uchron/shop --tell 'curl --fail -sS --data-binary @- https://…'
+SuccessExitStatus=3
+
+[Timer]
+OnCalendar=03:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+`[Service]` goes into the first, the rest into the second. `Persistent=true` catches up on a night that the computer slept
+through. Cron does not.
+
+What it does not do: it looks no further back than a day, so what was done before the first night, or shows its effect more
+than a day after it was done, is not found by it. Give `--from` by day for that. What did not come in as a request blinds the
+nights that have to replay across it, one or two, and the report names the requests that no night could try. No agent is asked
+at night.
 
 ## How it finds what it began with
 

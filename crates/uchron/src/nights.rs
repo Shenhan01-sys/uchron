@@ -398,8 +398,7 @@ impl Nights {
                 let why: String = p["why"].as_str().unwrap_or("?").chars().filter(|c| !c.is_ascii_digit()).collect();
                 stands.insert(format!("not known: {why}"));
             }
-            let looks = list(&p["look_at"]["requests"]);
-            came.extend(list(&p["roots"]).chain(looks).map(|no| format!("request {no}")));
+            came.extend(list(&p["roots"]).map(|no| format!("request {no}")));
             came.extend(list(&p["groups"]).map(page));
             came.extend(list(&p["unanswered"]).map(|no| format!("unanswered {no}")));
         }
@@ -752,6 +751,9 @@ mod tests {
             "pnt_440 is from before another machine took the place of the one it holds",
         );
         assert_eq!(kept.open(), [70]);
+        // Nor from one that starts before the other took its place, whatever was said of it.
+        kept.swap(10, ("shop-candidate-7", "shop-candidate-10"), (439, 520), &[], "");
+        assert_eq!(kept.open(), [70]);
         kept.answers("shop-candidate-7");
         fs::write(kept.0.join("serving.json"), "{").unwrap();
         assert_eq!(kept.open(), [70]);
@@ -783,6 +785,11 @@ mod tests {
         kept.answers("shop");
         assert_eq!(kept.open(), [70]);
         assert!(text(&kept.read(), &[50]).contains("--attack 70 "));
+        // Without a line of its own it does not get that of the old one, which leaves out somebody else.
+        new["put_in"] = Value::Null;
+        kept.night(&new);
+        let told = text(&kept.read(), &[50]);
+        assert!(told.contains("There is no command") && !told.contains("uchron patch"), "{told}");
     }
 
     #[test]
