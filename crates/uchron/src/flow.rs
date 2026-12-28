@@ -1632,15 +1632,16 @@ impl Flow {
     ) -> Res<Verdict> {
         tokio::try_join!(unpatched.ready(), candidate.ready())?;
         say(to, format!("all twins answer; the patch runs in {}", candidate.name));
+        let last = AtomicBool::new(false);
         let work = async {
             let v = self.examine(ask, birth, unpatched, candidate, to).await?;
             if !v.clear || !ask.swap {
                 return Ok(v);
             }
-            self.swap_in(ask, birth, unpatched, candidate, v, to).await
+            self.swap_in(ask, birth, unpatched, candidate, v, &last, to).await
         };
         tokio::select! {
-            verdict = work => verdict,
+            verdict = sitting::but_for(work, &last, || self.overflow()) => verdict,
             never = self.tell_how_far(birth, to) => match never {},
         }
     }
@@ -1792,6 +1793,8 @@ impl Flow {
         unpatched: &mut Unpatched,
         candidate: &mut Twin,
         examined: Verdict,
+        // Set for as long as the twin may be put in, and nothing may come in between.
+        last: &AtomicBool,
         to: &Say,
     ) -> Res<Verdict> {
         let (up, patch, mut longest) = (&birth.up, examined.patch, examined.held);
@@ -1807,6 +1810,7 @@ impl Flow {
             self.look_meanwhile(up, unpatched, Some(candidate)).await?;
             let closed = self.shut_behind(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
+            last.store(true, SeqCst);
             let (came, held) = self.gate.held(closed, || self.last_moment(ask, up, c, k, kept)).await;
             if longest.as_ref().is_none_or(|l| l.whole() < held.whole()) {
                 longest = Some(held);
@@ -1833,6 +1837,7 @@ impl Flow {
                     break;
                 }
                 Last::Doubt => {
+                    last.store(false, SeqCst);
                     say(to, "the last requests raise a doubt: the gate is open while it is looked into".to_string());
                     let weighed = self.weigh(ask, birth, unpatched, candidate, Value::Null, to).await?;
                     if !weighed.clear {

@@ -49,11 +49,10 @@ def play(seed):
     shop, _ = begin()
     updates = Path(tempfile.mkdtemp())
     old, new = shop_tools("1.0", updates / "before"), shop_tools("1.1", updates / "tools")
-    put = lambda folder: inside(shop, "sh", "-c", "cat >/root/tools.deb && dpkg -i /root/tools.deb && shop-restart && sleep 1",
-                                stdin=next(folder.glob("*.deb")).read_bytes())
-    put(old)
+    put = lambda folder, then: inside(shop, "sh", "-c", f"cat >/root/tools.deb && dpkg -i /root/tools.deb && {then}", stdin=next(folder.glob("*.deb")).read_bytes())
+    put(old, "shop-restart && sleep 1")
     disks, seen, stop, all_of = loose_disks(), {}, threading.Event(), {}
-    gate = open_gate("--every", "5s")
+    gate = open_gate("--every", "10s")
     try:
         visitor = lambda no: Visitor(no, ("127.0.0.1", PORT), Ledger(), threading.Event())
         warm_up(visitor(7))
@@ -68,8 +67,9 @@ def play(seed):
         time.sleep(10)
         all_of["found"] = night("found", new)
         came = [r["no"] for r in uchron("requests", "--json", "--only", f"path:{HOLE}").get("requests") or []]
-        # The update goes in by itself, and what the intruder did stays.
-        put(new)
+        # The update goes in by itself, and what the intruder did stays. PHP reads the page anew each time, so nothing has to
+        # be started again under the visitors.
+        put(new, "true")
         # The next night starts behind the intruder, by the points that are left by then.
         until = time.time() + 3.5 * DAY
         ready = lambda all: any(p["next"] > came[0] and p["at"] <= time.time() - DAY - 6 for p in all)
@@ -97,6 +97,13 @@ def play(seed):
         wrong = subprocess.run([str(UCHRON), "seen", SHOP, str(came[0] + 1), "--data", str(DATA)], capture_output=True, text=True)
         looked = subprocess.run([str(UCHRON), "seen", SHOP, str(came[0]), "--data", str(DATA)], capture_output=True, text=True)
         all_of["looked at"] = night("looked at", new)
+        # Copies that write without end. All machines share a pool, and the shop has to write on.
+        before, began = len(ledger.took), time.time()
+        filler = uchron("patch", "--json", "--from", "now", "--", "n=0; while :; do n=$((n+1)); dd if=/dev/urandom of=/var/tmp/fill$n bs=1M count=500 conv=fsync; done")
+        time.sleep(5)
+        filled = {"seconds": round(time.time() - began, 1), "slowest": max((t[0] for t in ledger.took[before:]), default=None),
+                  "answered": len(ledger.took) - before, "left": [m["name"] for m in machines() if "candidate" in m["name"] or "control" in m["name"]]}
+        log("the filler is done:", filler.get("error"), filled)
         last = uchron("status").get("machine")
         go_home()
         stop.set()
@@ -133,6 +140,8 @@ def play(seed):
         "N24 only somebody who has looked closes that one": listed.returncode == 3 and str(came[0]) in listed.stdout and wrong.returncode == 1
             and looked.returncode == 0 and is_open["looked at"] == [] and codes["looked at"] == 0,
         "N27 the same night again is not told": not heard["behind it again"],
+        "N41 copies that fill the pool are ended before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in (filler.get("error") or "")
+            and filled["answered"] >= 20 and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "N33 no visitor's request failed": not ledger.failed and requests.keys() == answered.keys(),
         "N33 nobody waited for more than four seconds": slowest is not None and slowest < 4,
         "N33 no twin had a way out, and nothing is left": len(seen) >= 8 and all(out and not any(out) for _, out in seen.values())
@@ -142,7 +151,7 @@ def play(seed):
         "nights": {k: {"verdict": verdict[k], "why": (r.get("night") or {}).get("why") or r.get("error"), "told": heard[k], "exit": codes[k], "open": is_open[k],
                        "first": (r.get("night") or {}).get("first"), "until": (r.get("night") or {}).get("until"), "seconds": r["seconds"]} for k, r in all_of.items()},
         "points_left": there, "slowest_request_s": slowest, "line": lines, "put_in": put_in.returncode, "first": first, "undo": undone.get("error"),
-        "left": left, "kept_by_undo": sorted(kept_by_undo), "twins_seen": len(seen)}
+        "filled": filled, "filler": filler.get("error"), "left": left, "kept_by_undo": sorted(kept_by_undo), "twins_seen": len(seen)}
 
 
 if __name__ == "__main__":

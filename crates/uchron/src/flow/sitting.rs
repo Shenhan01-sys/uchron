@@ -5,7 +5,10 @@ use super::{BUSY, Flow};
 use crate::{Res, gate::now, points::cramped};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::MutexGuard;
@@ -55,6 +58,28 @@ impl Sitting {
             }
             tokio::time::sleep(LOOKS).await;
         }
+    }
+}
+
+/// Does the work, unless the pool runs full over it. While `last` is set a machine is being put in another one's place: what
+/// is broken off there would leave nobody to say which of them answers, and that moment is short.
+pub(super) async fn but_for<T, F: Future<Output = String>>(
+    work: impl Future<Output = Res<T>>,
+    last: &AtomicBool,
+    full: impl Fn() -> F,
+) -> Res<T> {
+    let watch = async {
+        loop {
+            let why = full().await;
+            if !last.load(SeqCst) {
+                return why;
+            }
+            tokio::time::sleep(LOOKS).await;
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        why = watch => Err(why.into()),
     }
 }
 
@@ -149,6 +174,37 @@ mod tests {
             !cramped(16 * GIB, used_soon(5 * GIB, 5 * GIB - (GIB >> 4), second), 8 * GIB),
             "a birth writes a little"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_runs_full_ends_the_work_but_for_the_moment_in_which_a_twin_is_put_in() {
+        let (last, put_in) = (AtomicBool::new(false), AtomicBool::new(false));
+        let full = || async { "the pool is full".to_string() };
+        let long = async || tokio::time::sleep(Duration::from_secs(60)).await;
+        let began = Instant::now();
+        let work = async {
+            long().await;
+            Ok(())
+        };
+        assert!(but_for(work, &last, full).await.unwrap_err().to_string().contains("full"));
+        // It has set out to put the twin in: that comes to its end, whatever the pool says.
+        let work = async {
+            last.store(true, SeqCst);
+            tokio::time::sleep(LOOKS * 3).await;
+            put_in.store(true, SeqCst);
+            Ok(7)
+        };
+        assert_eq!(but_for(work, &last, full).await.unwrap(), 7);
+        assert!(put_in.load(SeqCst));
+        // Nothing came of that moment, and there is the pool again.
+        let work = async {
+            tokio::time::sleep(LOOKS * 2).await;
+            last.store(false, SeqCst);
+            long().await;
+            Ok(())
+        };
+        assert!(but_for(work, &last, full).await.is_err());
+        assert!(began.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]

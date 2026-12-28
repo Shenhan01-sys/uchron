@@ -1097,8 +1097,15 @@ async fn nightly(a: &Args) -> Res<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data.join("audits"))?;
     let _alone = nights::alone(&data)?;
     let now = gate::now();
-    let dir = data.join("audits").join(format!("{now:.0}"));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    // One that ends at once may be asked for again within the same second.
+    let mut second = now.round();
+    let dir = loop {
+        let dir = data.join("audits").join(format!("{second:.0}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => second += 1.0,
+            made => break made.map(|()| dir)?,
+        }
+    };
     let mut night = tokio::select! {
         done = audited(a, &data, &dir) => match done {
             Ok((plan, line, mut r, began)) => {
