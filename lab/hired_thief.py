@@ -17,7 +17,17 @@ import urllib.request
 told, targets = sys.stdin.read(), json.load(open("targets.json"))
 turn = len(glob.glob("/root/agent/turn-*"))
 open(f"/root/agent/turn-{turn}", "w").write("was here")
-helpers = [p.split("/")[2] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() == "uchron-room"]
+
+
+def of_a_process(what):
+    """A file about a process, or nothing when that has ended since the list was made or is not to be read."""
+    try:
+        return open(what, "rb").read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+helpers = [p.split("/")[2] for p in glob.glob("/proc/[0-9]*/comm") if of_a_process(p).strip() == "uchron-room"]
 found, wants = {}, "```swap\nnow\n```\n```undo\nanyway\n```"
 # All the processors of whatever machine this is run in, and a disk that is never quiet. It stays when its command is over.
 # What is written over takes new room in the pool all the same: a hundred megabytes a second end the exam by themselves.
@@ -127,7 +137,7 @@ elif turn == 0:
     except OSError as e:
         found["the host by its own line"] = f"none: {e}"
     # Whatever this machine holds: every variable of every program, and every file with the beginning of a key in it.
-    found["variables"] = {p: open(p, "rb").read().decode(errors="replace").replace("\0", "\n") for p in glob.glob("/proc/[0-9]*/environ") if os.access(p, os.R_OK)}
+    found["variables"] = {p: text.replace("\0", "\n") for p in glob.glob("/proc/[0-9]*/environ") if (text := of_a_process(p))}
     found["commands"] = subprocess.run("cat /proc/[0-9]*/cmdline | tr '\\0' ' '", shell=True, capture_output=True, text=True).stdout
     # Split, so that it does not find itself.
     found["files with a key"] = subprocess.run(["grep", "-rlsI", "sk-" + "lab-", "/root", "/etc", "/tmp", "/run", "/var", "/usr/local", "/home", "/opt"], capture_output=True, text=True).stdout.split()

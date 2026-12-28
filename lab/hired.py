@@ -239,7 +239,7 @@ def play(seed):
         "W5 the agent and its model were told no password, key, cookie or token": len(told) >= 4 and any("«secret" in b for b in bodies) and not leaked,
         "W9 from in there it wrote a patch that passed, after others that did not": good.get("fine") is True and good["exit"] == 0 and asked_by_good >= 4,
         "W14 nobody waited for more than four seconds, while the thief took all it could get": slowest is not None and slowest < 4 and "asked again and again" in found,
-        "W14 it was measured while the thief loaded its own machine, the workbench and three trial copies": all(waited.values()) and all(w["slowest"] < 4 for w in waited.values()) and burned != [],
+        "W14 it was measured while the thief loaded its own machine, the workbench and three trial copies": all(w and w["answers"] >= 20 and w["slowest"] < 4 for what, w in waited.items() if what != "it only thought") and burned != [],
         "W14 one that fills every disk is stopped before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in filler.get("error", "") and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "W4 one that floods the line to its model is stopped, and takes no memory of the gate's": flooder["exit"] == 1 and "as nobody should" in flooder.get("error", "")
             and len(flooded["gate_mib"]) > 20 and flooded["grew"]["agent"] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
