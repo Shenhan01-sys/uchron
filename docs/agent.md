@@ -62,16 +62,19 @@ be hidden the model is told only that it was left out. They are read one after t
 Of one job at most 1 GiB of questions and answers is kept, and then nothing more is asked.
 
 Before the agent hears anything, uchron goes through the last 50,000 requests and remembers every password, key, cookie and
-token in them. The first 200,000 are told as numbers, the same one for the same value. Of up to ten million more only the words
-are remembered, and are left out without a number: a value with a blank in it is then hidden word by word, and words shorter
-than four letters are not. If more than that went through your gate, and somebody may send them for no other reason, the agent is
+token in them. The first 200,000 are told as numbers, the same one for the same value. Of up to 14 million more only the words
+are remembered, and are left out without a number. Such a word is hidden where it stands by itself, between blanks, quotes, brackets
+or one of `, ; : = < > & |`, and not inside a path or a longer word, as in `/reset/WORD`, `session_WORD` or `WORD@host`; and words
+shorter than four letters are not hidden, so `ab:cd:ef:12` stays as it is. If more than that went through your gate, and somebody may send them for no other reason, the agent is
 told nothing at all, and `mend` or the agent's part of an audit ends with an error that says so.
 
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.
 
 **What this does not stop.** Whoever runs that model reads what the agent reads: pages, and the files of the copy. Passwords
-that came through the gate are taken out, but an agent that writes one backwards gets it past that. Only a model that runs on
+that came through the gate are taken out of all that is said in a question. What only makes a question one stays as it is: its
+settings, the names of tools and calls, signatures of the model, and pictures. An honest agent has nothing of yours to put
+there. One that means harm can write a password backwards anyway, and gets it past all of this. Only a model that runs on
 your own computers keeps your data with you. And a patch can hold a door that nobody has knocked at yet. No answer that anybody got so
 far is changed by that, so it passes the exam. In our lab it did, as it had to. That is why `mend` never puts a patch in:
 it prints it whole, says when there are signs in it that nobody can see, and leaves it to you.

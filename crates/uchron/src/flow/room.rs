@@ -90,7 +90,7 @@ impl Exam {
             virt.put(&id, "/usr/local/bin", HELPER, &helper).await?;
             virt.exec(&id, &format!("chmod 755 /usr/local/bin/{HELPER}"), None).await?;
             let secrets = self.secrets.clone();
-            let clean = move |v: &mut Value| secrets.lock().unwrap_or_else(|e| e.into_inner()).clean_all(v);
+            let clean = move |v: &mut Value| secrets.lock().unwrap_or_else(|e| e.into_inner()).clean_question(v);
             let relay = Relay::new(at.clone(), plan.asks, plan.tally.clone(), &plan.dir.join("asks"), clean)?;
             let (say, heard) = virt.line(&id, &[&format!("/usr/local/bin/{HELPER}"), &PORT.to_string()]).await?;
             let carries = relay.clone();

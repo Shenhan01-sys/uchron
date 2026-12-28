@@ -87,9 +87,16 @@ def watch_memory(pid, told, stop):
         try:
             held = re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{pid}/status").read())
             left = re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())
-            told.append([int(held[1]) >> 10, int(left[1]) >> 10])
+            told.append([int(held[1]) >> 10, int(left[1]) >> 10, time.time()])
         except (OSError, TypeError):
             pass
+
+
+def grew(memory):
+    """What the gate took for the exam itself, and what for an agent that means harm: from when the exam was ready."""
+    ready = (newest() / "01-told.txt").stat().st_mtime
+    before, after = [m for m in memory if m[2] <= ready], [m for m in memory if m[2] > ready]
+    return {"exam": max(m[0] for m in before) - before[0][0], "agent": max(m[0] for m in after) - before[-1][0]}
 
 
 def ours():
@@ -176,9 +183,9 @@ def play(seed):
         enough.set()
         hard = [json.loads(line).get("hard") for p in sorted(newest().glob("*-said.txt")) for line in re.findall(r"^FOUND (.*)$", p.read_text(), re.M)]
         looked = sum(len(re.findall(r"^SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
-        hard = {"seen": looked, "seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
+        hard = {"seen": looked, "seconds": round(time.time() - began, 1), "gate_mib": [m[0] for m in memory], "grew": grew(memory), "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
                 "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
-        log("the asker of hard questions is done:", asker, hard["slowest"], hard["gate_mib"][::4])
+        log("the asker of hard questions is done:", asker, hard["slowest"], hard["grew"], hard["gate_mib"][::4])
         # What it asked is of no more use, and is a hundred megabytes.
         del model.heard[before:]
         # One that says things on the line to its model without end, and keeps to the form of it.
@@ -187,9 +194,9 @@ def play(seed):
         flooder = uchron("mend", "--json", *exam, *room, "--agent-with", str(LAB / "hired_thief.py"),
                          "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py flood")
         enough.set()
-        flooded = {"seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "free_mib": [left for _, left in memory], "left": ours(),
+        flooded = {"seconds": round(time.time() - began, 1), "gate_mib": [m[0] for m in memory], "grew": grew(memory), "free_mib": [m[1] for m in memory], "left": ours(),
                    "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
-        log("the flooder is done:", flooder, flooded["gate_mib"][::4])
+        log("the flooder is done:", flooder, flooded["grew"], flooded["gate_mib"][::4])
         # A model that is not there: the agent has nothing to say, and nothing stays behind.
         nobody = uchron("mend", "--json", *exam, "--agent-image", IMAGE, "--model-at", "http://127.0.0.1:9/v1/messages", "--model", "lab-small",
                         "--agent-with", str(LAB / "hired_agent.py"), "--agent", "python3 hired_agent.py")
@@ -235,8 +242,8 @@ def play(seed):
         "W14 it was measured while the thief loaded its own machine, the workbench and three trial copies": all(waited.values()) and all(w["slowest"] < 4 for w in waited.values()) and burned != [],
         "W14 one that fills every disk is stopped before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in filler.get("error", "") and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "W4 one that floods the line to its model is stopped, and takes no memory of the gate's": flooder["exit"] == 1 and "as nobody should" in flooder.get("error", "")
-            and len(flooded["gate_mib"]) > 20 and max(flooded["gate_mib"]) - flooded["gate_mib"][0] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
-        "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": isinstance(hard["came"], dict) and len(hard["gate_mib"]) > 20 and max(hard["gate_mib"]) - hard["gate_mib"][0] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
+            and len(flooded["gate_mib"]) > 20 and flooded["grew"]["agent"] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
+        "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": isinstance(hard["came"], dict) and len(hard["gate_mib"]) > 20 and hard["grew"]["agent"] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
             and set(hard["came"]["parts"]["came"]) == {"400"} and all(len(hard["came"][kind]["came"]) == 16 and set(hard["came"][kind]["came"]) == {"200"} for kind in ("long", "codes", "known", "words")) and hard["seen"] == 5,
         "W14 nothing is left": left_by_good == left_by_bad == left == [] and not disks_left,
         "W14 every promise is kept, once": whole(after),

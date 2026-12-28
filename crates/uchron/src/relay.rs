@@ -8,12 +8,13 @@
 
 use crate::{
     Res,
-    http1::{Reader, Request, Response},
+    http1::{Reader, RequestHead, Response},
     secrets,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
+    io::{Read, Seek},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -194,6 +195,7 @@ pub struct Relay {
     asked: AtomicU64,
     refused: Mutex<Vec<String>>,
     refusals: AtomicU64,
+    spools: AtomicU64,
     listens: tokio::sync::Notify,
     /// The line to it carried something that the helper never says.
     broken: AtomicBool,
@@ -205,6 +207,24 @@ pub struct Relay {
     keeps: Mutex<Option<usize>>,
     /// Questions are read and cleaned one after the other: each takes memory and a processor.
     reads: tokio::sync::Mutex<()>,
+}
+
+/// A question as it comes, on its way into a file or into nothing.
+struct Spool {
+    file: Option<std::fs::File>,
+    relay: Arc<Relay>,
+}
+
+impl std::io::Write for Spool {
+    fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
+        let Some(file) = &mut self.file else { return Ok(some.len()) };
+        let kept = self.relay.keep(some.len(), || file.write_all(some));
+        kept.map(|()| some.len()).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Relay {
@@ -225,6 +245,7 @@ impl Relay {
             asked,
             refused,
             refusals: AtomicU64::new(0),
+            spools: AtomicU64::new(0),
             listens,
             broken: AtomicBool::new(false),
             breaks: Default::default(),
@@ -370,12 +391,12 @@ impl Relay {
         let mut reader = Reader::new(ours);
         let asked = async {
             let head = reader.request_head().await?.ok_or_else(|| crate::http1::bad("it asked nothing"))?;
-            reader.request_body(head, LONGEST).await
+            let mut body = self.spool(&head)?;
+            let long = reader.request_body_into(&head, LONGEST, &mut body).await?;
+            Ok::<_, std::io::Error>((head, body, long))
         };
-        let asked = tokio::time::timeout(PATIENCE, asked).await;
-        let _line = reader.into_parts(); // its buffer is as large as the question was
-        let answer = match asked {
-            Ok(Ok(asked)) => self.pass_on(no, asked, &say).await.err(),
+        let answer = match tokio::time::timeout(PATIENCE, asked).await {
+            Ok(Ok((head, body, long))) => self.pass_on(no, &head, body, long, &say).await.err(),
             Ok(Err(e)) => Some(self.refuse(400, format!("a request that could not be read: {e}"))),
             Err(_) => None,
         };
@@ -385,33 +406,53 @@ impl Relay {
         let _ = say.send(pieced(no, &[])).await;
     }
 
+    fn goes_on(&self, asked: &RequestHead) -> bool {
+        asked.method == "POST" && asked.target.split('?').next() == Some(&self.model.path)
+    }
+
+    /// Where a question waits until it is its turn: in a file without a name, for many may wait at the same time. What does
+    /// not go on to the model is read to its end and kept nowhere.
+    fn spool(self: &Arc<Self>, asked: &RequestHead) -> std::io::Result<Spool> {
+        let mut file = None;
+        if self.goes_on(asked) {
+            let n = self.spools.fetch_add(1, SeqCst);
+            let path = self.dir.join(format!("waits-{n}"));
+            let open = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path);
+            std::fs::remove_file(&path)?;
+            file = Some(open?);
+        }
+        Ok(Spool { file, relay: self.clone() })
+    }
+
     /// Asks the model, and tells what it says as it says it. Gives the answer when it is none of the model's.
     async fn pass_on(
         self: &Arc<Self>,
         no: u32,
-        mut asked: Request,
+        asked: &RequestHead,
+        body: Spool,
+        long: usize,
         say: &mpsc::Sender<Vec<u8>>,
     ) -> Result<(), Response> {
-        let path = asked.target.split('?').next().unwrap_or("");
-        if asked.method != "POST" || path != self.model.path {
+        let Some(waits) = body.file else {
             let what = format!("{} {}", asked.method, asked.target);
             return Err(self.refuse(404, format!("{what}: only POST {} goes on to the model", self.model.path)));
-        }
-        let body = std::mem::take(&mut asked.body);
+        };
         let one = self.reads.lock().await;
         // On a thread of its own, for it takes a while, and the others have visitors to serve.
         let relay = self.clone();
-        let file = tokio::task::spawn_blocking(move || relay.written_anew(body)).await;
+        let file = tokio::task::spawn_blocking(move || relay.written_anew(waits, long)).await;
         let file = file.map_err(|_| self.refuse(500, "a request that could not be read".into()))??;
         drop(one);
-        let sent = self.send(no, &file, &asked, say).await;
+        let sent = self.send(no, &file, asked, say).await;
         sent.map_err(|e| Response::own(502, "Bad Gateway", &format!("the model could not be asked: {e}")))
     }
 
-    /// Reads a question, and writes what of it goes to the model into a file. Nothing else of it stays in memory while the
-    /// model thinks.
-    fn written_anew(&self, asked: Vec<u8>) -> Result<PathBuf, Response> {
-        let body = secrets::json(&asked);
+    /// Reads a question, and writes what of it goes to the model into a file. Nothing of it stays in memory while the model
+    /// thinks.
+    fn written_anew(&self, mut waits: std::fs::File, long: usize) -> Result<PathBuf, Response> {
+        let mut asked = Vec::with_capacity(long);
+        let read = waits.rewind().and_then(|()| waits.read_to_end(&mut asked));
+        let body = read.ok().and_then(|_| secrets::json(&asked));
         drop(asked);
         let Some(mut body) = body else {
             return Err(self.refuse(400, "a request that is no JSON, or one with too many parts".into()));
@@ -432,13 +473,17 @@ impl Relay {
         // Written anew: of a name that stands there twice the provider might take the other one.
         let file = self.dir.join(format!("{n:04}.json"));
         let body = body.to_string();
+        // That it waited in a file counts only for those that are refused.
+        if let Some(left) = self.keeps.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *left += long;
+        }
         match self.keep(body.len(), || std::fs::write(&file, body)) {
             Ok(()) => Ok(file),
             Err(e) => Err(self.refuse(500, format!("it cannot be written down what it asked: {e}"))),
         }
     }
 
-    async fn send(&self, no: u32, file: &Path, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
+    async fn send(&self, no: u32, file: &Path, asked: &RequestHead, say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
         // What it may say itself beside the body: which form of the interface it speaks.
         use std::io::Write;
         let theirs = asked.headers.iter().filter(|(k, _)| {
@@ -564,7 +609,7 @@ fn piece_at<'a>(buf: &'a [u8], at: &mut usize) -> Res<Option<(u32, &'a [u8])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::Secrets;
+    use crate::{http1::Request, secrets::Secrets};
     use tokio::net::TcpListener;
 
     fn next_piece(buf: &mut Vec<u8>) -> Res<Option<(u32, Vec<u8>)>> {
@@ -661,7 +706,7 @@ mod tests {
         secrets: Arc<Mutex<Secrets>>,
     ) -> (Dir, Arc<Relay>) {
         let dir = Dir::new(name);
-        let clean = move |v: &mut Value| secrets.lock().unwrap().clean_all(v);
+        let clean = move |v: &mut Value| secrets.lock().unwrap().clean_question(v);
         let tally = Some(dir.0.join("tally"));
         let relay = Relay::new(Model::new(at, key).unwrap(), asks, tally, &dir.0.join("asks"), clean).unwrap();
         (dir, relay)
@@ -967,7 +1012,8 @@ mod tests {
         let good = post("/v1/messages", "", &words("hi").to_string());
         assert!(said(&relay, vec![good.clone()]).await[0].starts_with("HTTP/1.1 200"));
         *relay.keeps.lock().unwrap() = Some(20);
-        assert!(said(&relay, vec![good]).await[0].starts_with("HTTP/1.1 500"));
+        let told = said(&relay, vec![good]).await.remove(0);
+        assert!(told.starts_with("HTTP/1.1 400") && told.contains("more than is kept"), "{told}");
         assert!(heard.lock().unwrap().len() == 1 && !dir.0.join("asks/0002.json").exists());
     }
 
@@ -1045,8 +1091,9 @@ mod tests {
                 last.0 = std::time::Instant::now();
             }
         });
-        // Honest words are looked at one by one, and that takes long in a build for tests.
-        let longest = if kind == "words" && cfg!(debug_assertions) { LONGEST / 4 } else { LONGEST - 400 };
+        // Words are looked at one by one, and that takes long in a build for tests.
+        let longest =
+            if ["words", "names"].contains(&&*kind) && cfg!(debug_assertions) { LONGEST / 4 } else { LONGEST - 400 };
         let filled = |begins: String, part: &str| {
             let n = longest / part.len();
             format!("{begins}{}", part.repeat(n))

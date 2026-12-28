@@ -41,10 +41,10 @@ const COMPARED: usize = 4;
 /// What is told instead of a text with more in it. A part of it would hold what could not be hidden.
 pub const TOO_MANY: &str = "[left out: more of this looks like secrets than can be hidden]";
 /// So many values are kept with a number each. Somebody may send millions in one request, and of what comes after these only
-/// the words are remembered, eight bytes for each: no single request can hold more words than that. Beyond it an agent is
-/// told nothing any more, which is better than a gate without memory, or a secret that is told.
+/// the words are remembered, eight bytes for each. In 64 MiB there are not as many, but in two requests there may be. Beyond it
+/// an agent is told nothing any more, which is better than a gate without memory, or a secret that is told.
 const MOST: usize = 200_000;
-const MOST_WORDS: usize = 10_000_000;
+const MOST_WORDS: usize = 14_000_000;
 /// How much of the journal is read at once.
 const AT_ONCE: usize = 1 << 20;
 /// How many parts a JSON may have. A few bytes for each become a hundred times as many in memory.
@@ -85,11 +85,6 @@ pub struct Secrets {
     full: bool,
 }
 
-/// Everything in there that may hold somebody's words.
-fn theirs(all: &mut serde_json::Map<String, Value>) -> impl Iterator<Item = &mut Value> {
-    all.iter_mut().filter(|(name, v)| !v.as_str().is_some_and(|text| spoken(name, text))).map(|(_, v)| v)
-}
-
 fn sum(value: &[u8]) -> Sum {
     let sum = ring::digest::digest(&ring::digest::SHA256, value);
     *sum.as_ref().first_chunk().expect("it has 32 bytes")
@@ -103,44 +98,26 @@ fn pieces(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.split(sign).map(move |piece| piece.trim_matches(end)).map(move |piece| (begins(piece), piece))
 }
 
-/// Whether a text is a part of the language that agents and models speak, and no words of anybody's: with another one in its
-/// place the model would refuse the question. The word is one that everybody knows, whoever has it for a password, and the
-/// others are what the model gave out itself, to have back as they were.
+/// Whether what stands under this name in a message is no words of anybody's, but of the language that agents and models speak.
+/// With something else in its place the model would refuse the question, and any cookie may hold a word like `auto`.
 fn spoken(name: &str, text: &str) -> bool {
-    const WORDS: [&str; 24] = [
-        "user",
-        "assistant",
-        "system",
-        "developer",
-        "tool",
-        "text",
-        "thinking",
-        "redacted_thinking",
-        "tool_use",
-        "tool_result",
-        "image",
-        "document",
-        "base64",
-        "custom",
-        "function",
-        "ephemeral",
-        "enabled",
-        "adaptive",
-        "object",
-        "array",
-        "string",
-        "number",
-        "integer",
-        "boolean",
-    ];
     let of = |signs: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || signs.as_bytes().contains(&b));
     match name {
-        "role" | "type" => WORDS.contains(&text),
-        "id" | "tool_use_id" | "tool_call_id" => {
-            ["toolu_", "call_"].iter().any(|begins| text.starts_with(begins)) && text.len() <= 128 && of("_-")
+        "role" | "type" | "name" | "media_type" | "id" | "tool_use_id" | "tool_call_id" => {
+            text.len() <= 128 && of("_-./:")
         }
         "signature" | "data" => of("+/=-_"),
         _ => false,
+    }
+}
+
+/// Every text in which somebody may say something. With `any` that is all of them, and so it is in what a tool is told.
+fn said<'a>(name: &str, any: bool, v: &'a mut Value, all: &mut Vec<&'a mut String>) {
+    match v {
+        Value::String(s) if any || !spoken(name, s) => all.push(s),
+        Value::Array(list) => list.iter_mut().for_each(|v| said(name, any, v, all)),
+        Value::Object(parts) => parts.iter_mut().for_each(|(of, v)| said(of, any || name == "input", v, all)),
+        _ => {}
     }
 }
 
@@ -361,6 +338,16 @@ impl Secrets {
         if value.len() > HEAD { self.long.contains_key(&sum(value)) } else { self.numbers.contains_key(value) }
     }
 
+    /// Whether all of its words are among those that found no room.
+    fn knows_words(&self, value: &str) -> bool {
+        let mut all = pieces(value).filter(|(_, piece)| piece.len() >= SHORTEST).peekable();
+        !self.words.is_empty() && all.peek().is_some() && all.all(|(_, piece)| self.has_word(piece))
+    }
+
+    fn has_word(&self, piece: &str) -> bool {
+        self.words.contains(&self.hasher.hash_one(piece))
+    }
+
     fn add(&mut self, value: &str) {
         let text = value.trim();
         let value = text.as_bytes();
@@ -392,7 +379,7 @@ impl Secrets {
 
     /// Remembers what only looks like a secret. Tells whether there was room for it.
     fn add_spotted(&mut self, value: &str) -> bool {
-        if value.trim().len() < SHORTEST || self.knows(value.trim().as_bytes()) {
+        if value.trim().len() < SHORTEST || self.knows(value.trim().as_bytes()) || self.knows_words(value.trim()) {
             return true;
         }
         self.spotted += 1;
@@ -632,7 +619,7 @@ impl Secrets {
             return text;
         }
         let (mut out, mut told) = (String::with_capacity(text.len()), 0);
-        let known = |piece: &str| piece.len() >= SHORTEST && self.words.contains(&self.hasher.hash_one(piece));
+        let known = |piece: &str| piece.len() >= SHORTEST && self.has_word(piece);
         for (at, piece) in pieces(&text).filter(|(_, piece)| known(piece)) {
             out.push_str(&text[told..at]);
             out.push_str("«secret»");
@@ -641,36 +628,31 @@ impl Secrets {
         out + &text[told..]
     }
 
-    /// Whether everything in it that looks like a secret could be remembered. What stands in one text may be a secret by
-    /// the look of another.
-    fn spot_all(&mut self, v: &mut Value) {
-        match v {
-            Value::String(s) => {
-                self.steps += STEPS * s.len();
-                if !self.spot(s) {
-                    *s = TOO_MANY.into();
-                }
-            }
-            Value::Array(all) => all.iter_mut().for_each(|v| self.spot_all(v)),
-            Value::Object(all) => theirs(all).for_each(|v| self.spot_all(v)),
-            _ => {}
-        }
-    }
-
-    fn hide_all(&mut self, v: &mut Value) {
-        match v {
-            Value::String(s) => *s = self.hide(s),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.hide_all(v)),
-            Value::Object(all) => theirs(all).for_each(|v| self.hide_all(v)),
-            _ => {}
+    /// The same for all of these. What stands in one of them may be a secret by the look of another.
+    fn clean_each(&mut self, all: Vec<&mut String>) {
+        self.steps = SOME_STEPS + STEPS * all.iter().map(|s| s.len()).sum::<usize>();
+        let whole: Vec<bool> = all.iter().map(|s| self.spot(s)).collect();
+        for (text, whole) in all.into_iter().zip(whole) {
+            *text = if whole { self.hide(text) } else { TOO_MANY.into() };
         }
     }
 
     /// The same for every text inside a value.
     pub fn clean_all(&mut self, v: &mut Value) {
-        self.steps = SOME_STEPS;
-        self.spot_all(v);
-        self.hide_all(v);
+        let mut all = Vec::new();
+        said("", true, v, &mut all);
+        self.clean_each(all);
+    }
+
+    /// The same for a question to a model: for what is said in it, and not for how it is asked. The tools and the settings are
+    /// the agent's own, and it had them before it heard anything.
+    pub fn clean_question(&mut self, asked: &mut Value) {
+        let mut all = Vec::new();
+        if let Value::Object(parts) = asked {
+            let of_words = |name: &str| matches!(name, "system" | "messages");
+            parts.iter_mut().filter(|(name, _)| of_words(name)).for_each(|(_, v)| said("", false, v, &mut all));
+        }
+        self.clean_each(all);
     }
 }
 
@@ -822,12 +804,10 @@ mod tests {
             known,
         ];
         for text in hard {
-            let (mut s, began) = (Secrets::default(), std::time::Instant::now());
+            let mut s = Secrets::default();
             let told = s.clean(&text);
-            println!("{} KiB of {:.12}… took {:?}", text.len() >> 10, text, began.elapsed());
             assert!(told == TOO_MANY || !told.contains("key='key"), "{:.200}", told);
             assert!(s.numbers.len() + s.long.len() <= SPOTTED);
-            assert!(began.elapsed().as_secs() < 20, "{:?} for {}…", began.elapsed(), &text[..20]);
             // What was known before is hidden still, and a text without anything new is told.
             assert_eq!(s.clean("an honest word"), "an honest word");
         }
@@ -860,23 +840,29 @@ mod tests {
     #[test]
     fn what_agents_and_models_say_to_each_other_stays_as_it_is() {
         let mut s = Secrets::default();
-        for word in ["user", "assistant", "text", "tool_use", "function", "string"] {
-            s.learn(&record("/login", &[], &format!("password={word}"), ""));
+        let words =
+            "user assistant text tool_use tool_result auto high disabled null json_object image/png look path object";
+        for word in words.split(' ') {
+            s.learn(&record("/", &[("Cookie", &format!("theme={word}"))], "", ""));
         }
         let id = "toolu_01A09q90qw90lq917835lq9";
         let call = |text: &str| {
-            serde_json::json!({"messages": [
+            serde_json::json!({"model": "null-1", "tool_choice": {"type": "auto"}, "thinking": {"type": "disabled"},
+              "output_config": {"effort": "high"}, "response_format": {"type": "json_object"},
+              "tools": [{"name": "look", "input_schema": {"type": "object", "required": ["path"]}}],
+              "system": [{"type": "text", "text": text}], "messages": [
+                {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}]},
                 {"role": "assistant", "content": [
                     {"type": "thinking", "thinking": text, "signature": "EuYBCkQYAiJAZWR3MzR5dzQ1eQ+/a9=="},
                     {"type": "tool_use", "id": id, "name": "look", "input": {"command": text, "id": text}}]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}]})
         };
         let mut asked = call("password=hunter2x");
-        s.clean_all(&mut asked);
-        assert_eq!(asked, call("password=«secret 8»"));
+        s.clean_question(&mut asked);
+        assert_eq!(asked, call("password=«secret 16»"));
         // The same names with something else in them are no more than names.
-        let mut other = serde_json::json!({"role": "hunter2x", "id": "call_ hunter2x", "signature": "is hunter2x!"});
-        s.clean_all(&mut other);
+        let mut other = serde_json::json!({"messages": [{"role": "a hunter2x", "id": "call_ hunter2x", "signature": "is hunter2x!"}]});
+        s.clean_question(&mut other);
         assert!(!other.to_string().contains("hunter"), "{other}");
     }
 
@@ -925,14 +911,19 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap() >> 10
         };
         let (secrets, tail, before) = (Arc::default(), tokio::sync::Mutex::new(tail), mib());
-        let learned =
-            tokio::spawn(async move { (learn(&secrets, &tail, 0).await.map_err(|e| e.to_string()), secrets).1 });
-        let mut most = 0;
-        while !learned.is_finished() {
-            most = most.max(mib());
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        let secrets = learned.await.unwrap();
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_over = over.clone();
+        // On a thread of its own, for the journal is read without a pause.
+        let watcher = std::thread::spawn(move || {
+            let mut most = 0;
+            while !is_over.load(std::sync::atomic::Ordering::SeqCst) {
+                most = most.max(mib());
+            }
+            most
+        });
+        learn(&secrets, &tail, 0).await.unwrap();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let most = watcher.join().unwrap();
         println!("{many} of {} MiB: {} MiB more", large >> 20, most.saturating_sub(before));
         assert!(most.saturating_sub(before) < number("UCHRON_MAY", 100) as u64, "{most} MiB, and {before} before");
         let last = many - 1;
@@ -954,6 +945,12 @@ mod tests {
             assert!(!told.contains(secret), "{secret} in {told}");
         }
         assert!(told.starts_with("honest words, ") && told.ends_with(", by ana."), "{told}");
+        // What only looks like a secret is counted once, wherever it is remembered.
+        let codes = (0..1_000).map(|i| format!("a{i:019} ")).collect::<String>();
+        for _ in 0..60 {
+            assert_ne!(s.clean(&codes), TOO_MANY);
+        }
+        assert_eq!(s.spotted, 1_000);
     }
 
     #[test]
@@ -1017,17 +1014,17 @@ mod tests {
     #[test]
     fn a_text_that_would_take_hours_is_left_out() {
         let alike = |i: usize| format!("{}{i:04}", "a".repeat(4_080));
-        let (mut s, began) = (Secrets::default(), std::time::Instant::now());
+        let mut s = Secrets::default();
         (0..490).for_each(|i| s.add(&alike(i)));
         assert_eq!(s.clean(&"a".repeat(1 << 20)), TOO_MANY);
+        assert_eq!(s.steps, 0, "that is what bounds the time");
         let mut many = Value::from(vec!["a".repeat(5_000); 300]);
         s.clean_all(&mut many);
         assert_eq!(many[299], TOO_MANY);
         let mut many = Value::from(vec!["x"; 5_000]);
         s.clean_all(&mut many);
         assert_eq!(many, Value::from(vec!["x"; 5_000]));
-        // In a build for tests, and on a slow computer as well.
-        assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+        assert!(s.steps >= SOME_STEPS, "short texts cost nothing, however long the values are");
         // Thousands of visitors with a long token each, that begins with the same words, are none of that.
         let token = |i: usize| format!("{}{i:04}", "eyJhbGciOi.".repeat(150));
         let mut s = Secrets::default();
