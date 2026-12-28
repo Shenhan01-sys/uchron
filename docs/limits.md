@@ -52,6 +52,9 @@
   by asking for a page a few times. An answer to something that was sent cannot be asked for again. Where nobody ever opened
   a page and more than 20 answers tell such a thing, the replay cannot be trusted. Before it gives up it asks for pages
   that somebody opened later. When opening one of them changes something, the replay cannot be trusted either.
+- **Trust every replay after a page came late.** While visitors wait, uchron never asks for two pages of one visitor at
+  once, whom it knows by a cookie or credentials that stay the same. Where an application knows them by something else
+  and shows what they looked at last, the replay may not be trusted. Then nothing is swapped.
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.

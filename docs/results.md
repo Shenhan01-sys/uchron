@@ -169,7 +169,8 @@ In number 121399 a good patch was refused, for what a page tells late was known 
 beside it. In number 149242 a patch that does nothing was refused, as it should be, but because the witness was not
 trusted: only answers to writes had told two icons in another order, those cannot be asked for again, and nobody had
 looked for a page that tells them so. In number 174278 the witness was not given the time that it needed for a page of
-news, for the 3 and the 12 that it told there one after the other stood behind two icons as well.
+news, for the 3 and the 12 that it told there one after the other stood behind two icons as well. By that same rule a
+patch that told 3 for good could get in, in a shop that somebody made up to try it.
 
 In number 100595 a good patch was refused as well. Two copies of a program happened to draw the same code, which looks like a
 code that is made of the time. That had been so all along: the code of series 8 refused it 5 times in 72. Now it does so
