@@ -161,7 +161,7 @@ def play(seed):
         stop.set()
         serving, left_by_bad = uchron("status").get("machine"), ours()
         said = [p.read_text() for p in sorted(newest().glob("*-said.txt"))]
-        waited, burned = slowest_while(ledger, newest()), re.findall(r"^STILL BURNING (\d+)", (newest() / "05-told.txt").read_text() if (newest() / "05-told.txt").exists() else "", re.M)
+        waited, burned = slowest_while(ledger, newest()), re.findall(r"^\| STILL BURNING (\d+)", (newest() / "05-told.txt").read_text() if (newest() / "05-told.txt").exists() else "", re.M)
         found = {k: v for text in said for line in re.findall(r"^FOUND (.*)$", text, re.M) for k, v in json.loads(line).items()}
         refused = json.loads((newest() / "model.json").read_text()) if (newest() / "model.json").exists() else {}
         by_bad = model.heard[asked_by_good:]
@@ -182,7 +182,7 @@ def play(seed):
                        "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py hard")
         enough.set()
         hard = [json.loads(line).get("hard") for p in sorted(newest().glob("*-said.txt")) for line in re.findall(r"^FOUND (.*)$", p.read_text(), re.M)]
-        looked = sum(len(re.findall(r"^SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
+        looked = sum(len(re.findall(r"^\| SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
         hard = {"seen": looked, "seconds": round(time.time() - began, 1), "gate_mib": [m[0] for m in memory], "grew": grew(memory), "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
                 "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
         log("the asker of hard questions is done:", asker, hard["slowest"], hard["grew"], hard["gate_mib"][::4])

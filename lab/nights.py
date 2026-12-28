@@ -186,7 +186,7 @@ def play(seed):
     }, {"kind": "nights", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "nights": {k: {"verdict": verdict[k], "why": (r.get("night") or {}).get("why") or r.get("error"), "told": heard[k], "exit": codes[k], "open": is_open[k], "open_updates": broke[k],
                        "first": (r.get("night") or {}).get("first"), "until": (r.get("night") or {}).get("until"), "seconds": r["seconds"], "pool_mib": r["pool_mib"]} for k, r in all_of.items()},
-        "points_left": there, "slowest_request_s": slowest, "line": lines, "put_in": put_in.returncode, "first": first, "undo": undone.get("error"),
+        "points_left": there, "slowest_request_s": slowest, "longest_audit_s": max(r["seconds"] for r in all_of.values()), "line": lines, "put_in": put_in.returncode, "first": first, "undo": undone.get("error"),
         "filled": filled, "filler": filler.get("error"), "left": left, "kept_by_undo": sorted(kept_by_undo), "twins_seen": len(seen)}
 
 

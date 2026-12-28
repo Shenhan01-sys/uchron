@@ -202,3 +202,39 @@ async fn numbers_that_stay_other_in_one_place_say_nothing_of_the_same_two_in_ano
     witness.catch_up(&day.tail, until).await.unwrap();
     assert_eq!(witness.changed.keys().collect::<Vec<_>>(), [&0], "the news are the same as soon as they are there");
 }
+
+/// The same on one page: its icons stay the other way round, and once its news are late as well. That the page was told
+/// otherwise before is no answer to this.
+#[tokio::test]
+async fn a_page_that_stays_other_in_one_place_is_still_given_time_for_another() {
+    fn page(flipped: bool, news: u64) -> Response {
+        let mut icons = ["<i class=star>* 3</i>", "<i class=box># 12</i>"];
+        icons.rotate_left(usize::from(flipped));
+        Response::own(200, "OK", &format!("<p>{}</p><p>there are <b>{news}</b> new</p>", icons.concat()))
+    }
+    fn late(shop: &mut Shop, req: &Request) -> Response {
+        if req.method == "POST" {
+            (shop.asked, shop.changes) = (0, 1);
+            return Response::own(200, "OK", "saved");
+        }
+        if req.target == "/about" {
+            return Response::own(200, "OK", "a shop");
+        }
+        shop.asked += 1;
+        page(false, if shop.changes == 0 || shop.asked <= 6 { 3 } else { 12 })
+    }
+    let day = Day::new("order-one-page");
+    day.asks(0, "/", "", false);
+    day.told(0, &page(true, 3), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    day.asks(2, "/", "", false);
+    day.asks(3, "/about", "", false); // read side by side, and each of them is asked for only once at first
+    day.told(2, &page(true, 12), None);
+    day.told(3, &Response::own(200, "OK", "a shop"), None);
+    let (until, shop) = (day.whole().await, open(late).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    let left: Vec<_> = witness.changed.iter().map(|(no, c)| (*no, c.diffs.len())).collect();
+    assert_eq!(left, [(0, 6), (2, 6)], "what is left is what the icons make");
+}
