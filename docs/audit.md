@@ -41,8 +41,10 @@ thief's work in every twin, finds nothing, and says to put the updates in on top
   has it in its own reports whether it is: a swap left the request out, or the machine comes from one that did. An undo opens
   it again. An update that went in by itself closes the hole, and undoes nothing, so it closes nothing here.
 - **Or until somebody has looked:** `uchron seen` closes the requests that it names, and no update with them.
-- **As long as something is open there is no command that puts updates in on top of it.** The one that is given leaves out all
-  that is open. When that was never rehearsed together it comes without `--swap`, and says so.
+- **As long as something is open there is no command that puts updates in on top of it.** The one that is given leaves out every
+  request that is open. When that was never rehearsed together it comes without `--swap`, and says so. While an update is open
+  there is none at all, from the night on that found it, for which requests to leave out nobody knows. `uchron seen` that one,
+  and the command is there.
 - **An update that changed more than comes down to a few requests** stays open as well, with the pages, for whoever used a hole
   four times or more looks just like that. It closes when another night had those requests again and they came out as they were,
   or named the few that it begins with, or when `uchron seen` names the update. That it went in closes nothing.
@@ -53,9 +55,12 @@ thief's work in every twin, finds nothing, and says to put the updates in on top
 - **It exits with** 1 when this night could not tell, whatever is open besides, with 3 when something is open or to be looked at,
   and else with 0.
 
-Told means that the command ended with 0 within a minute. What it leaves running then may run on, and of one that failed or took
-longer nothing is left. `curl` does so for an answer of 500 as well, unless it is called with
-`--fail`, and `mail` when the letter is queued. The report tells how to get into your server: send it only to who may know.
+Told means that the command ended with 0 within a minute. `curl` does so for an answer of 500 as well, unless it is called with
+`--fail`, and `mail` when the letter is queued. What the command leaves running then may run on, but a `systemd` service like the
+one below ends that with itself, so there it has to wait until it is through, as `curl` does. Of one that failed or took longer
+nothing is left. Then the next night tells what is still open. What only this one had to say, a request without an answer or
+one that was in no audit, is in its folder under `audits`. The report tells how to get into your server: send it only to who may
+know.
 
 With systemd, `/etc/systemd/system/uchron-audit.service` and `uchron-audit.timer`:
 

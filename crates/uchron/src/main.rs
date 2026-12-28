@@ -1136,7 +1136,10 @@ async fn nightly(a: &Args) -> Res<()> {
         told = Some(match nights::tell(command, &text).await {
             Ok(()) => nights::told_of(&data, &news).map(|()| true)?,
             Err(e) => {
-                eprintln!("uchron: this night was not told, and the next one tells it again: {e}");
+                eprintln!(
+                    "uchron: this night was not told: {e}. What is still open the next one tells again, and the rest is in {}",
+                    dir.display()
+                );
                 false
             }
         });

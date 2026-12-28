@@ -170,7 +170,7 @@ def play(seed):
         "N24 only somebody who has looked closes that one": listed.returncode == 3 and str(came[0]) in listed.stdout and wrong.returncode == 1
             and looked.returncode == 0 and is_open["looked at"] == [] and codes["looked at"] == 0,
         "N42 whoever used the hole five times is told, and no request is named": verdict["often"] == "breaks" and codes["often"] == 3 and heard["often"]
-            and is_open["often"] == [] and len(broke["often"]) == 1 and broke["often"][0].startswith("shop-tools "),
+            and "--swap" not in json.dumps(of("often")) and is_open["often"] == [] and len(broke["often"]) == 1 and broke["often"][0].startswith("shop-tools "),
         "N42 the update that went in does not close that": verdict["often, and it went in"] == "nothing" and codes["often, and it went in"] == 3
             and broke["often, and it went in"] == broke["often"] and (after.get("text") or "").startswith("STILL OPEN.") and f"uchron seen {SHOP} shop-tools" in after["text"],
         "N42 only somebody who has looked closes it": looked_often.returncode == 0 and broke["often, looked at"] == [] and codes["often, looked at"] == 0,

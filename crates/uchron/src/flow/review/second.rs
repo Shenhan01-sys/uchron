@@ -487,3 +487,70 @@ async fn open_wide(rules: Rules) -> Open {
     });
     Open { addr, ..inner }
 }
+
+// A number that comes late, beside others that never do.
+
+/// The front page: two icons with their numbers, and the news, which are written behind the scenes.
+fn front(flipped: bool, stars: u64, cart: u64, news: u64) -> Response {
+    let (a, b) = (format!("<i class=star>* {stars}</i>"), format!("<i class=box># {cart}</i>"));
+    let icons = if flipped { format!("{b}{a}") } else { format!("{a}{b}") };
+    text(&format!("<h1>shop 1.0</h1><p>{icons}</p><ul><li>{news} new</li></ul>"))
+}
+
+/// Which time it is that the front page is asked for since the last write.
+fn time(shop: &mut Shop, req: &Request) -> Option<u64> {
+    if req.method != "GET" {
+        (shop.changes, shop.asked) = (shop.changes + 1, 0);
+        return None;
+    }
+    shop.asked += 1;
+    Some(shop.asked)
+}
+
+/// A patch after which the cart is empty in the first `N` answers after a write.
+fn forgets_the_cart<const N: u64>(shop: &mut Shop, req: &Request) -> Response {
+    let changes = shop.changes;
+    time(shop, req).map_or(text("saved"), |n| front(false, 2, if n <= N { 0 } else { 3 }, 2 + changes))
+}
+
+/// The witness that is heard once more has its icons the other way round for a while, and its news come late. Two became
+/// three there in two places. The cart is not what was late.
+#[tokio::test]
+async fn a_patch_that_forgets_the_cart_for_a_moment_is_not_excused_by_news_that_come_late() {
+    let right: Rules = |shop, req| time(shop, req).map_or(text("saved"), |_| front(false, 2, 3, 2 + 1));
+    let late: Rules = |shop, req| match time(shop, req) {
+        Some(1) => front(false, 2, 3, 2),
+        Some(2) => front(true, 2, 3, 2),
+        Some(3) => front(true, 2, 3, 3),
+        Some(_) => front(false, 2, 3, 3),
+        None => text("saved"),
+    };
+    let bad: [Rules; 4] = [forgets_the_cart::<1>, forgets_the_cart::<2>, forgets_the_cart::<4>, forgets_the_cart::<8>];
+    for (i, bad) in bad.into_iter().enumerate() {
+        let day = Day::new(&format!("forgets-{i}"));
+        day.asks(0, "/note", "x", false);
+        day.saved(0, None);
+        day.asks(1, "/", "", false);
+        day.told(1, &front(false, 2, 3, 3), None);
+        let (until, ask) = (day.whole().await, ask("none"));
+        let [mine, patched, other] = [open(right).await, open(bad).await, open(late).await];
+        let window = day.tail.lock().await.window.clone();
+        let mut unpatched = Unpatched::new(day.twin("control", &mine), None, window);
+        let mut candidate = day.twin("candidate", &patched).expecting(&ask.accept);
+        tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
+        unpatched.teach(&mut candidate);
+        unpatched.know_itself(false).await;
+        unpatched.know(&ask, &mut candidate).await;
+        assert!(!verdict(&ask, &unpatched, &candidate).against.is_empty(), "{i}");
+        if let Some(doubt) = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap() {
+            let mut second = unpatched.listening(&ask, &candidate, &doubt, day.twin("second", &other));
+            second.catch_up(&day.tail, doubt.until).await.unwrap();
+            let heard = second.heard();
+            unpatched.agree(&ask, &mut candidate, &doubt.told, &heard);
+            unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
+        } else {
+            panic!("{i}: nobody was heard once more");
+        }
+        assert!(!verdict(&ask, &unpatched, &candidate).against.is_empty(), "{i}: it may go in");
+    }
+}

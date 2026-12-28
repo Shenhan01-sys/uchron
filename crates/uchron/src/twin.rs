@@ -1622,8 +1622,12 @@ impl Twin {
     pub fn heard(&mut self) -> BTreeSet<u64> {
         for (no, target, original, turned, said) in std::mem::take(&mut self.hearing.said) {
             let learn = |a: &Response, b: &Response| {
-                let Unrest { mut changed, moved } = Unrest::of(compare::answers(a, b, &self.hearing.window).diffs);
-                changed.retain(|d| d.habit.is_some());
+                let all = compare::answers(a, b, &self.hearing.window).diffs;
+                let twice = |d: &Diff| all.iter().filter(|o| (&o.was, &o.now) == (&d.was, &d.now)).count() > 1;
+                let Unrest { mut changed, moved } = Unrest::of(all.clone());
+                // Where an icon gives its place to another, 2 becomes 3 as well as where the news come late. Which of them
+                // is the late one cannot be told, and the other one's number must not pass for one.
+                changed.retain(|d| d.habit.is_some() && (moved.is_empty() || !twice(d)));
                 self.learn_moments(changed.iter());
                 (!moved.is_empty(), !changed.is_empty())
             };
@@ -4014,5 +4018,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Pages of small numbers behind signs that change places, and a number that comes late. Only that one may pass for late.
+    /// It is known in all but a few, where a sign's number changed in the same way.
+    #[test]
+    fn no_other_number_passes_for_a_late_one_where_words_changed_places() {
+        let mut dice = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = move |sides: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice >> 20) % sides
+        };
+        let (mut pages, mut known) = (0, 0);
+        for most in [5, 12] {
+            for _ in 0..1500 {
+                let values: Vec<u64> = (0..2 + roll(3)).map(|_| roll(most)).collect();
+                let (from, to) = (roll(most), roll(most));
+                if from == to {
+                    continue;
+                }
+                let page = |order: &[usize], values: &[u64], news: u64| {
+                    let icons: String =
+                        order.iter().map(|i| format!("<i>{} {}</i>", ["*", "#", "+", "@"][*i], values[*i])).collect();
+                    Response::own(200, "OK", &format!("<h1>shop</h1><p>{icons}</p><ul><li>{news} new</li></ul>"))
+                };
+                let plain: Vec<usize> = (0..values.len()).collect();
+                let (mut order, steps) = (plain.clone(), 3 + roll(3));
+                let (turns, mut said) = (1 + roll(steps - 1), Vec::new());
+                for step in 0..steps {
+                    if step > 0 && roll(2) == 0 {
+                        order.swap(roll(values.len() as u64) as usize, roll(values.len() as u64) as usize);
+                    }
+                    said.push(page(&order, &values, if step < turns { from } else { to }));
+                }
+                let shown = Shown::from(0);
+                let mut second = Twin::new("second", "s".into(), String::new(), "127.0.0.1:9".parse().unwrap(), 9, 0)
+                    .going_by(&shown);
+                second.hearing.said.push((37, "/news".into(), Response::own(200, "OK", "another"), 0.0, said));
+                second.heard();
+                let right = page(&plain, &values, to);
+                let excused = |now: &Response| {
+                    let diffs = compare::answers(&right, now, &Window::default()).diffs;
+                    !diffs.is_empty() && diffs.iter().all(|d| second.momentary(d))
+                };
+                pages += 1;
+                known += u32::from(excused(&page(&plain, &values, from)));
+                for i in 0..values.len() {
+                    for wrong in [values[i] + 1, values[i] + 7, 0] {
+                        let mut other = values.clone();
+                        other[i] = wrong;
+                        assert!(!excused(&page(&plain, &other, to)), "{values:?} with {wrong} at {i}, {from} to {to}");
+                    }
+                }
+            }
+        }
+        assert!(known * 100 >= pages * 95, "{known} of {pages}");
     }
 }

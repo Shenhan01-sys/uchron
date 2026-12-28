@@ -449,7 +449,7 @@ fn unit(words: &[&[u8]], at: usize) -> Option<String> {
 /// and digits have no digit. Numbers are never codes.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
     // In base 64 some signs are written as three.
-    let long = |s: &[u8]| s.len() - 2 * s.iter().filter(|b| **b == b'%').count();
+    let long = |s: &[u8]| s.len().saturating_sub(2 * s.iter().filter(|b| **b == b'%').count());
     let word = |s: &[u8]| s.iter().all(|b| word_byte(*b)) || base64_length(s) == Ok(s.len());
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
     let letters = |s: &[u8]| s.iter().all(u8::is_ascii_alphabetic);
@@ -841,6 +841,7 @@ mod tests {
 
     #[test]
     fn a_random_code_that_happens_to_have_no_letter_is_one_all_the_same() {
+        assert!(!random_like(b"%", b"%%"));
         let told = |x: &str, y: &str| bytes(x.as_bytes(), y.as_bytes(), &Window::default());
         let out = told("i_like_gitea=7788138244053833; Path=/", "i_like_gitea=8db01b40a0d58dbb; Path=/");
         assert_eq!((out.codes.len(), out.diffs.len()), (1, 0));
