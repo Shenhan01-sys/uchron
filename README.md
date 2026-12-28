@@ -75,6 +75,9 @@ twin does as well is the application's way, and what only the patched one does i
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and
   uchron refused.
+- **[An agent you do not trust](docs/agent.md#one-that-you-do-not-trust) gets a virtax machine without a network device.** All it
+  can reach is its model, through uchron, which holds the key and passes on questions and nothing else. Such an agent may
+  be somebody else's: you [hire](docs/agent.md#somebody-elses-for-hire) it for this server and until a day, and no longer.
 - **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both while the gate is shut, twins born
   as pairs, and both swapped and undone together.
 

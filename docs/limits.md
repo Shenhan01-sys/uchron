@@ -51,6 +51,10 @@
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
+- **Keep a copy from using up the disk while a patch of yours runs in it.** All machines of a cluster write into one pool. When
+  that is full, the writes of every machine wait, the one with your visitors too. While an agent is at work uchron looks at
+  the pool and ends that in time. A command that you give to `uchron patch`, and the updates that `uchron audit` puts in, are
+  only started when there is room, and not watched after that.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
   visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
   busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.
