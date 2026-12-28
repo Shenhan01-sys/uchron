@@ -17,6 +17,11 @@ journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a 
 let in. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
 answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
+An exam takes memory for as long as it runs. It keeps the answers that differ, up to 256 MiB of them for each twin, and every
+name that a twin gave to something the application makes up. In twelve exams of our lab, in histories that had 2,200 to 3,200
+requests at the end of the round, the gate grew by 36 to 109 MiB. An agent whose questions are as large and as hard to read
+as they may be added 61 to 69 MiB to that.
+
 A point costs virtax's pool what the machine wrote since the last one. In our lab, with virtax 0.1.23, about 137 MiB of
 that stayed taken for as long as the machine's disk lives, even after the point is let go of, for the layers of a disk that
 hold data were not merged yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody
