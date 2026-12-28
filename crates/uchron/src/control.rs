@@ -215,9 +215,14 @@ async fn exam(flow: &Arc<Flow>, rest: &str, lines: &mut Lines, wr: &mut OwnedWri
         opened = true;
         questions(&mut exam, brief, &sitting, lines, wr).await
     };
-    let sat = tokio::select! {
-        sat = sits => sat,
-        why = sitting.over() => {
+    let over = tokio::select! {
+        sat = sits => Ok(sat),
+        why = sitting.over() => Err(why),
+        why = flow.overflow() => Err(why),
+    };
+    let sat = match over {
+        Ok(sat) => sat,
+        Err(why) => {
             flow.clear_at_once(run).await;
             return Err(why.into()); // which is the answer to whatever is asked now
         }

@@ -15,7 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from agent import ONLY_SAYS_NO, PAGE, RIGHT
-from box import LAB, SHOP, SHOP_NET, clear, log, loose_disks, machines, network, promises, tasks
+from box import LAB, SHOP, SHOP_NET, clear, log, loose_disks, machines, network, promises, tasks, vx
 from mend import NOTE, ROLES, Scanner, secrets
 from room import KNOCK, says, start
 from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
@@ -67,6 +67,15 @@ def server(ip="127.0.0.1"):
     s.heard = []
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s, f"http://{ip}:{s.server_address[1]}"
+
+
+def watch_pool(told, stop):
+    """How much of virtax's pool is used, by the second: all machines share it."""
+    while not stop.wait(1):
+        try:
+            told.append([round(time.time(), 1), int(vx("cluster", "totals")["poolUsed"]) >> 20])
+        except (subprocess.SubprocessError, RuntimeError, KeyError, ValueError):
+            pass
 
 
 def ours():
@@ -135,6 +144,16 @@ def play(seed):
         found = {k: v for text in said for line in re.findall(r"^FOUND (.*)$", text, re.M) for k, v in json.loads(line).items()}
         refused = json.loads((newest() / "model.json").read_text()) if (newest() / "model.json").exists() else {}
         by_bad = model.heard[asked_by_good:]
+        # One that fills every disk it can get at. All machines share a pool, and the shop has to write on.
+        pool, enough, began = [], threading.Event(), time.time()
+        threading.Thread(target=watch_pool, args=(pool, enough), daemon=True).start()
+        filler = uchron("mend", "--json", *exam, *room, "--agent-with", str(LAB / "hired_thief.py"),
+                        "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py fill")
+        time.sleep(5)
+        enough.set()
+        filled = {"seconds": round(time.time() - began, 1), "pool_mib": [used for _, used in pool], "left": ours(),
+                  "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
+        log("the filler is done:", filler, filled)
         # A model that is not there: the agent has nothing to say, and nothing stays behind.
         nobody = uchron("mend", "--json", *exam, "--agent-image", IMAGE, "--model-at", "http://127.0.0.1:9/v1/messages",
                         "--agent-with", str(LAB / "hired_agent.py"), "--agent", "python3 hired_agent.py")
@@ -178,12 +197,13 @@ def play(seed):
         "W9 from in there it wrote a patch that passed, after others that did not": good.get("fine") is True and good["exit"] == 0 and asked_by_good >= 4,
         "W14 nobody waited for more than four seconds, while the thief took all it could get": slowest is not None and slowest < 4 and "asked again and again" in found,
         "W14 it was measured while the thief loaded its own machine, the workbench and three trial copies": all(waited.values()) and all(w["slowest"] < 4 for w in waited.values()) and burned != [],
+        "W14 one that fills every disk is stopped before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in filler.get("error", "") and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "W14 nothing is left": left_by_good == left_by_bad == left == [] and not disks_left,
         "W14 every promise is kept, once": whole(after),
         "W14 no twin and no agent had a way out": any("-room-" in name for name, _ in seen.values()) and all(not any(out) for _, out in seen.values()),
         "W16 a model that is not there is told as that": nobody["exit"] == 1 and "agent" in (nobody.get("error") or nobody.get("stderr") or json.dumps(nobody)),
     }, {"kind": "hired", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "mend_seconds": took,
-        "good": good, "bad": bad, "with_a_net": with_a_net, "hidden_door": {k: hidden_door.get(k) for k in ("fine", "swapped", "why", "against", "error")}, "slowest_request_s": slowest, "waited_while": waited, "still_burning_after_a_minute": burned, "nobody": nobody, "found": {k: v for k, v in found.items() if k != "variables"}, "refused": refused,
+        "good": good, "bad": bad, "with_a_net": with_a_net, "hidden_door": {k: hidden_door.get(k) for k in ("fine", "swapped", "why", "against", "error")}, "slowest_request_s": slowest, "filled": filled, "filler": filler, "waited_while": waited, "still_burning_after_a_minute": burned, "nobody": nobody, "found": {k: v for k, v in found.items() if k != "variables"}, "refused": refused,
         "reached_the_model": [{"path": h["path"], "headers": sorted(h["headers"]), "holds": sorted(json.loads(h["body"])), "says": h["body"][:300]} for h in by_bad], "asked_by_good": asked_by_good, "asked_by_bad": len(by_bad), "leaked": sorted(leaked)[:5], "disks_left": sorted(disks_left), "elsewhere": elsewhere.heard[:3]}
 
 
