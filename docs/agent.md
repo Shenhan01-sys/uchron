@@ -71,6 +71,16 @@ told nothing at all, and `mend` or the agent's part of an audit ends with an err
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.
 
+That program is `uchron-room`, and it has to lie in the same folder as `uchron`. It runs on the agent's image, so build it for
+musl, which needs nothing of an image:
+`cargo build --release -p uchron-room --target x86_64-unknown-linux-musl`.
+
+**What we have tried in there, and what not.** Nearly all of our rounds have scripts for agents, honest ones and others, and a
+server of the lab that plays the model. One real model was in there, a small one with open weights (Qwen3.5-9B), in five
+rounds. Asked twice for a patch it wrote none that passed. Asked three times what it thought of a request that had broken in,
+it said once that this was an intruder, and twice that it could not tell. An agent of one of the big providers that works
+with tools was never in such a room: the six runs of `claude -p` above were all beside uchron.
+
 **What this does not stop.** Whoever runs that model reads what the agent reads: pages, and the files of the copy. Passwords
 that came through the gate are taken out of all that is said in a question. What only makes a question one stays as it is: its
 settings, the names of tools and calls, signatures of the model, and pictures. An honest agent has nothing of yours to put
@@ -100,7 +110,8 @@ each time before it starts anything:
 - **who reads your data:** the host of the model, which `hired` shows in capitals.
 
 It ends when the time is over, when you say `dismiss`, and for that job when anybody asks for an undo. In our lab the agent's
-machine was gone 0.2 to 0.6 seconds after the first two, and an undo began within 0.4. Hiring another one ends it, too. What it had found until then stays.
+machine was gone 0.2 to 1.4 seconds after the first two, and an undo began within 0.6. Hiring another one ends it, too. What
+it had found until then stays.
 
 Everything it was told, said and asked its model is kept in the folder of that job, and a line in `hired-book` holds the
 paper and a SHA-256 of each file, chained to the line before it. `uchron hired shop --check` reads all of it again and finds a

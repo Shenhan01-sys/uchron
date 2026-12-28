@@ -60,9 +60,10 @@ working in it:
 - a receipt that the shop makes right before a second is over, and hands out right behind that: a patch that spoils only
   receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
-- agents that nobody trusts, each in a machine of its own without a network. One is honest and has to find the patch from in
-  there. The others are scripts that mean harm: they knock at every door, ask the model for what they may not, fill the disks,
-  flood the line, and ask the hardest questions there are, while the shop has to go on as if nothing were;
+- agents that nobody trusts, each in a machine of its own without a network. All of them are scripts, and so is the model that
+  answers them. An honest one has to get to the patch from in there, by asking that model. The others mean harm: they knock at
+  every door we could think of, ask the model for what they may not, fill the disks, flood the line, and ask the hardest
+  questions we could think of, while the shop has to go on as if nothing were;
 - an agent for hire: none may start without a paper, and its machine must be gone within ten seconds when it is dismissed,
   when its time is over, or when somebody wants to undo a swap. One letter changed in what was written down must be noticed;
 - security updates held against the hours before: one that closes a hole nobody came through, the one Ubuntu pulled back, one
