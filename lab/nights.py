@@ -172,7 +172,7 @@ def play(seed):
         "N42 whoever used the hole five times is told, and no request is named": verdict["often"] == "breaks" and codes["often"] == 3 and heard["often"]
             and is_open["often"] == [] and len(broke["often"]) == 1 and broke["often"][0].startswith("shop-tools "),
         "N42 the update that went in does not close that": verdict["often, and it went in"] == "nothing" and codes["often, and it went in"] == 3
-            and broke["often, and it went in"] == broke["often"] and (after.get("text") or "").startswith("STILL OPEN.") and "uchron seen shop shop-tools" in after["text"],
+            and broke["often, and it went in"] == broke["often"] and (after.get("text") or "").startswith("STILL OPEN.") and f"uchron seen {SHOP} shop-tools" in after["text"],
         "N42 only somebody who has looked closes it": looked_often.returncode == 0 and broke["often, looked at"] == [] and codes["often, looked at"] == 0,
         "N27 the same night again is not told": not heard["behind it again"],
         "N41 copies that fill the pool are ended before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in (filler.get("error") or "")
