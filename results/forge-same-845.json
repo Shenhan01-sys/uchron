@@ -1,0 +1,375 @@
+{
+ "kind": "forge same",
+ "seed": 845,
+ "requests": 209,
+ "failed": [],
+ "promises": [
+  {
+   "promised": 47,
+   "missing": 0,
+   "doubled": 0
+  },
+  {
+   "promised": 57,
+   "missing": 0,
+   "doubled": 0
+  }
+ ],
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "replayed": 173,
+ "changed": [
+  0,
+  0
+ ],
+ "seconds": 34.560277571,
+ "visitors_waited_ms": 168.79551700000002,
+ "undo_waited_ms": 2312.367891,
+ "first_changes": [],
+ "undo": {
+  "agreed": [],
+  "answer_seconds": 1.299750353,
+  "asked_again": 0,
+  "asked_behind": 0,
+  "at_once": 1,
+  "changed": 9,
+  "changes": [
+   {
+    "differences": 1,
+    "first": [
+     "61ms",
+     "28ms"
+    ],
+    "method": "GET",
+    "no": 173,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/src/branch/main/README.md",
+    "told": [
+     [
+      "61ms",
+      "28ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "868ms",
+     "33ms"
+    ],
+    "method": "GET",
+    "no": 176,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop",
+    "told": [
+     [
+      "868ms",
+      "33ms"
+     ],
+     [
+      "83ms",
+      "5ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "664ms",
+     "24ms"
+    ],
+    "method": "GET",
+    "no": 178,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/1",
+    "told": [
+     [
+      "664ms",
+      "24ms"
+     ],
+     [
+      "207ms",
+      "5ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "552ms",
+     "9ms"
+    ],
+    "method": "GET",
+    "no": 179,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "552ms",
+      "9ms"
+     ],
+     [
+      "100ms",
+      "3ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "419ms",
+     "24ms"
+    ],
+    "method": "GET",
+    "no": 181,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "419ms",
+      "24ms"
+     ],
+     [
+      "194ms",
+      "9ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "857ms",
+     "13ms"
+    ],
+    "method": "GET",
+    "no": 183,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "857ms",
+      "13ms"
+     ],
+     [
+      "10ms",
+      "8ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "649ms",
+     "27ms"
+    ],
+    "method": "GET",
+    "no": 184,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop",
+    "told": [
+     [
+      "649ms",
+      "27ms"
+     ],
+     [
+      "11ms",
+      "10ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "529ms",
+     "65ms"
+    ],
+    "method": "GET",
+    "no": 185,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/src/branch/main/README.md",
+    "told": [
+     [
+      "529ms",
+      "65ms"
+     ],
+     [
+      "38ms",
+      "5ms"
+     ]
+    ]
+   },
+   {
+    "differences": 2,
+    "first": [
+     "344ms",
+     "23ms"
+    ],
+    "method": "GET",
+    "no": 187,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/owner/shop/issues/new",
+    "told": [
+     [
+      "344ms",
+      "23ms"
+     ],
+     [
+      "33ms",
+      "3ms"
+     ]
+    ]
+   }
+  ],
+  "clock_seconds": 0.04758932,
+  "compare_seconds": 0.037069711,
+  "groups": [
+   {
+    "accept": "179,181,183,187",
+    "count": 4,
+    "example": [
+     "552ms",
+     "9ms"
+    ],
+    "first": 179,
+    "only_these_carry": [],
+    "reads": "Version Page 9ms Template",
+    "requests": [
+     179,
+     181,
+     183,
+     187
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop/issues/new"
+   },
+   {
+    "accept": "173,185",
+    "count": 2,
+    "example": [
+     "61ms",
+     "28ms"
+    ],
+    "first": 173,
+    "only_these_carry": [],
+    "reads": "Version Page 28ms Template",
+    "requests": [
+     173,
+     185
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop/src/branch/main/README.md"
+   },
+   {
+    "accept": "176,184",
+    "count": 2,
+    "example": [
+     "868ms",
+     "33ms"
+    ],
+    "first": 176,
+    "only_these_carry": [],
+    "reads": "Version Page 33ms Template",
+    "requests": [
+     176,
+     184
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop"
+   },
+   {
+    "accept": "178",
+    "count": 1,
+    "example": [
+     "664ms",
+     "24ms"
+    ],
+    "first": 178,
+    "only_these_carry": [],
+    "reads": "Version Page 24ms Template",
+    "requests": [
+     178
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": "ms",
+    "what": "GET /owner/shop/issues/1"
+   }
+  ],
+  "machine": "lab-shop",
+  "made_anew": [],
+  "moments": 0,
+  "never_arrived": 0,
+  "original_seconds": 10.38763952255249,
+  "replay_seconds": 1.398903949,
+  "replayed": 18,
+  "role": "old",
+  "side_by_side": 0,
+  "slowest_ms": 308.20735,
+  "slowest_no": 175,
+  "spared": 0,
+  "timestamps_explained": 0,
+  "unanswered": [],
+  "unknown": 0
+ },
+ "checks": {
+  "no visitor's request failed": true,
+  "the control twin answered exactly like the forge": true,
+  "swapped in, exit code 0": true,
+  "the machine that answers runs the version it should": true,
+  "nothing changed": true,
+  "the new machine kept every promise, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "undo swapped back": true,
+  "every promise is kept in the end, once": true
+ },
+ "passed": true
+}
