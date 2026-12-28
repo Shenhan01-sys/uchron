@@ -13,6 +13,11 @@ pub fn day() -> f64 {
     *DAY.get_or_init(|| told().unwrap_or(86400.0))
 }
 
+/// What the gate says of a point that it does not know, or let go of.
+pub fn unknown(id: &str) -> String {
+    format!("no point {id} in this journal")
+}
+
 /// When to take a point, and for how long to keep it.
 pub struct Plan {
     /// `None` when points are only taken by hand.

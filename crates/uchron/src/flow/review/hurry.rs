@@ -38,15 +38,26 @@ async fn serves(changes: u64, own: Arc<Busy>, all: Arc<Busy>) -> SocketAddr {
     addr
 }
 
-/// Five visitors were shown a page twice that the machine tells otherwise by now, and so does the witness. Gives which of
-/// the ten are settled, how often the machine was asked, and how many requests both had at once, with the gate shut or not.
-async fn settled(name: &str, shut: bool, machine: u64) -> (usize, usize, usize) {
+/// Five visitors, each of whom opened the front page twice.
+fn five(no: u64) -> (u64, String) {
+    (no % 5, "/".into())
+}
+
+/// Visitors were shown ten pages that the machine tells otherwise by now, and so does the twin. Gives how many of the ten
+/// are settled, how often the machine was asked, and how many requests both had at once, with the gate shut or not. The
+/// twin is the witness or, when not `strict`, a patched one.
+async fn settled(
+    name: &str,
+    shut: bool,
+    strict: bool,
+    machine: u64,
+    opened: fn(u64) -> (u64, String),
+) -> (usize, usize, usize) {
     let day = Day::new(name);
     for no in 0..10 {
-        let headers =
-            vec![("Host".into(), b"shop".to_vec()), ("Cookie".into(), format!("sid=v{}", no % 5).into_bytes())];
-        let req =
-            Request { method: "GET".into(), target: "/".into(), version: 1, headers, body: Vec::new(), framed: false };
+        let (who, target) = opened(no);
+        let headers = vec![("Host".into(), b"shop".to_vec()), ("Cookie".into(), format!("sid=v{who}").into_bytes())];
+        let req = Request { method: "GET".into(), target, version: 1, headers, body: Vec::new(), framed: false };
         day.journal.request(no, Some(AT + no as f64 / 1000.0), 0.0, false, &req, "shop").unwrap();
         day.told(no, &page("1.0", ANA, 1), None);
     }
@@ -55,10 +66,12 @@ async fn settled(name: &str, shut: bool, machine: u64) -> (usize, usize, usize) 
     let window = day.tail.lock().await.window.clone();
     let (shop, twin) =
         (serves(machine, own.clone(), all.clone()).await, serves(2, Default::default(), all.clone()).await);
-    let twin = Twin::new("control", "control".into(), String::new(), twin, helper.clock, 0).at_once(4);
-    let mut unpatched = Unpatched::new(twin.going_by(&day.shown), None, window.clone());
-    unpatched.catch_up(&day.tail, until).await.unwrap();
-    assert_eq!(unpatched.control.changed.len(), 10, "{name}: what the visitors were told is not told any more");
+    let mut twin = Twin::new("control", "control".into(), String::new(), twin, helper.clock, 0).at_once(4);
+    if strict {
+        twin = twin.going_by(&day.shown).strict();
+    }
+    twin.catch_up(&day.tail, until).await.unwrap();
+    assert_eq!(twin.changed.len(), 10, "{name}: what the visitors were told is not told any more");
     all.most.store(0, SeqCst);
     let up = || {
         let clock = crate::clock::Clock::new(SocketAddr::new(shop.ip(), helper.clock), 1);
@@ -66,19 +79,37 @@ async fn settled(name: &str, shut: bool, machine: u64) -> (usize, usize, usize) 
     };
     let (journal, _) = Journal::open(&day.journal.path().with_file_name("gate"), name, "mch", "ip").unwrap();
     let gate = Gate::new(up(), journal, 0, 1 << 20);
-    let same = unpatched.control.ask_both(&up(), (!shut).then_some(&gate), &window, &Sways::default()).await.unwrap();
-    assert_eq!(unpatched.control.changed.len(), 10 - same.len());
+    let same = twin.ask_both(&up(), (!shut).then_some(&gate), &window, &Sways::default()).await.unwrap();
+    assert_eq!(twin.changed.len(), 10 - same.len());
     (same.len(), own.asked.load(SeqCst), all.most.load(SeqCst))
 }
 
 #[tokio::test]
 async fn while_visitors_wait_the_machine_and_the_witness_are_asked_several_things_at_once() {
-    assert_eq!(settled("hurry-shut", true, 2).await, (10, 5, 8), "each visitor's page once, four and four at once");
-    assert_eq!(settled("hurry-open", false, 2).await, (10, 10, 1), "the machine has visitors, too");
+    let done = settled("hurry-shut", true, true, 2, five).await;
+    assert_eq!(done, (10, 5, 8), "each visitor's page once, four and four at once");
+    let done = settled("hurry-open", false, true, 2, five).await;
+    assert_eq!(done, (10, 10, 1), "the machine has visitors, too");
 }
 
 /// To ask once for a page that somebody opened twice settles both or neither.
 #[tokio::test]
 async fn what_the_two_do_not_agree_on_stays_open_however_it_is_asked() {
-    assert_eq!(settled("hurry-other", true, 3).await, (0, 25, 8), "five pages, five times");
+    assert_eq!(settled("hurry-other", true, true, 3, five).await, (0, 25, 8), "five pages, five times");
+}
+
+/// A shop that shows what somebody looked at last would show another thing than the twin.
+#[tokio::test]
+async fn two_pages_of_one_visitor_are_never_asked_for_at_once() {
+    let one =
+        settled("hurry-one", true, true, 2, |no| (1, format!("/thing-{}", ["a", "b", "c", "d"][no as usize % 4])));
+    assert_eq!(one.await, (10, 4, 2), "one visitor's four pages, one after the other, of both at once");
+    let two = settled("hurry-two", true, true, 2, |no| (no % 2, format!("/thing-{}", ["a", "b"][no as usize / 5])));
+    assert_eq!(two.await, (10, 4, 4), "and two visitors side by side");
+}
+
+/// It may be the patch that cannot stand two at once, or tells something else every other time.
+#[tokio::test]
+async fn a_patched_twin_is_asked_one_thing_after_the_other_and_each_as_often_as_somebody_asked() {
+    assert_eq!(settled("hurry-patched", true, false, 2, five).await, (10, 10, 1));
 }

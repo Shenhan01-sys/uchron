@@ -1055,18 +1055,12 @@ async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &
 /// it began with.
 async fn audited(a: &Args, data: &Path, dir: &Path) -> Res<(audit::Plan, control::Line, Value, Value)> {
     let (machine, audits) = (a.word(0, "machine")?, data.join("audits"));
-    let mut ask = asking(a)?;
+    let ask = asking(a)?;
     let updates = match a.flag("updates") {
         Some(folder) => audit::updates(Path::new(folder), gate::now())?,
         None => audit::updates(&newest_updates(data, a.flag("in"), &audits, dir).await?, gate::now())?,
     };
     let mut line = control::Line::open(&data.join("control.sock")).await?;
-    let mut next = Value::Null;
-    if a.flag("from").is_none() {
-        let points = line.ask("points", |_| ()).await?;
-        next = points["next"].clone();
-        ask["from"] = json!(audit::start(&points, gate::now())?);
-    }
     let script = std::fs::canonicalize(dir)?.join(audit::SCRIPT_NAME);
     std::fs::write(&script, audit::SCRIPT)?;
     let mut patch = format!("uchron patch {}", named(machine));
@@ -1075,11 +1069,16 @@ async fn audited(a: &Args, data: &Path, dir: &Path) -> Res<(audit::Plan, control
             patch.push_str(&format!(" --{flag} {}", quoted(v)));
         }
     }
-    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
-    let rehearse =
-        async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
-    let mut r = audit::audit(&plan, rehearse).await?;
-    r["next"] = next;
+    let mut plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
+    let mut to_gate = async |ask: Option<Value>| match ask {
+        Some(ask) => Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?),
+        None => Ok(line.ask("points", |_| ()).await?),
+    };
+    let (mut r, points) = match a.flag("from") {
+        Some(_) => (audit::audit(&plan, async |ask| to_gate(Some(ask)).await).await?, Value::Null),
+        None => audit::from_start(&mut plan, to_gate).await?,
+    };
+    r["next"] = points["next"].clone();
     let roots: Vec<String> = audit::roots(&r).iter().map(u64::to_string).collect();
     let began = match roots.is_empty() {
         true => Value::Null,

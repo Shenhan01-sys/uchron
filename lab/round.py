@@ -90,6 +90,7 @@ def watch_nets(seen, stop, roles=("control", "candidate"), shops=(SHOP,)):
                     # Cleared away since the list was made. Whoever dies of that sees none of the later ones either.
                     if '"failure":"missing"' not in str(gone):
                         raise
+                    log(f"nobody saw the way out of {m['name']}: it was cleared away before it could be asked")
                     continue
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
         stop.wait(1)

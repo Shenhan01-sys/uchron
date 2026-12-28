@@ -9,9 +9,9 @@
 //! seen here, so it never says that a hole was used, or that it was not.
 
 use crate::{
-    Res,
+    Res, gate,
     judge::numbers,
-    points::{day, shown},
+    points::{self, day, shown},
 };
 use serde_json::{Value, json};
 use std::{
@@ -700,6 +700,22 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
     let little = updates.iter().filter_map(|u| Some(json!({"update": u.name, "why": u.note.as_ref()?})));
     out["little"] = little.collect();
     Ok(out)
+}
+
+/// The same from the point that [`start`] finds, of those that the gate tells when it is asked for nothing else. A rehearsal
+/// keeps every point where it is, and as one ends the gate may let go of just the point that was found here. Then the next
+/// is taken, once. Gives what the gate told of its points as well.
+pub async fn from_start(plan: &mut Plan, mut ask: impl AsyncFnMut(Option<Value>) -> Res<Value>) -> Res<(Value, Value)> {
+    let mut again = true;
+    loop {
+        let points = ask(None).await?;
+        let from = start(&points, gate::now())?;
+        plan.ask["from"] = json!(from);
+        let r = audit(plan, async |one| ask(Some(one)).await).await?;
+        if !(std::mem::take(&mut again) && r["why"] == points::unknown(&from)) {
+            return Ok((r, points));
+        }
+    }
 }
 
 /// What a script that started the audit needs to know: 0 when nothing is to be looked at, 3 when something is, and 1 when
@@ -1657,6 +1673,34 @@ pub mod tests {
         assert_eq!(of(vec![week, goes, hour.clone()]).unwrap(), "week", "that one is gone before anybody reads of it");
         assert_eq!(of(vec![old.clone(), hour]).unwrap(), "hour", "a machine that was swapped in an hour ago");
         assert!(of(vec![old]).unwrap_err().contains("no point"));
+    }
+
+    /// A gate that lets go of `gone` of its points, one each time that somebody wants to start from it.
+    async fn from_where(gone: usize) -> (Value, Vec<Value>) {
+        let (mut there, mut gone, mut from) = (vec!["pnt_1", "pnt_2", "pnt_3"], gone, Vec::new());
+        let mut plan = of(None, &["nginx"]);
+        let done = from_start(&mut plan, async |ask| {
+            let Some(ask) = ask else {
+                let told = there.iter().map(|id| json!({"point": id, "at": 1.0, "here": true}));
+                return Ok(json!({"points": told.collect::<Vec<_>>(), "next": there.len()}));
+            };
+            from.push(ask["from"].clone());
+            if gone == 0 {
+                return Ok(report(vec![]));
+            }
+            gone -= 1;
+            Ok(json!({"error": points::unknown(there.pop().unwrap())}))
+        });
+        let (r, points) = done.await.unwrap();
+        (json!([r["verdict"], r["why"], points["next"]]), from)
+    }
+
+    #[tokio::test]
+    async fn an_audit_whose_point_was_just_let_go_of_starts_from_the_next_one() {
+        assert_eq!(from_where(0).await, (json!(["put in", null, 3]), vec![json!("pnt_3")]));
+        assert_eq!(from_where(1).await, (json!(["put in", null, 2]), vec![json!("pnt_3"), json!("pnt_2")]));
+        let lost = json!(["not known", "no point pnt_2 in this journal", 2]);
+        assert_eq!(from_where(2).await, (lost, vec![json!("pnt_3"), json!("pnt_2")]), "once, and not for ever");
     }
 
     #[test]

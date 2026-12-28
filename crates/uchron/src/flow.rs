@@ -1154,7 +1154,7 @@ impl Flow {
         };
         let mut t = self.tail.lock().await;
         t.poll()?;
-        Ok(t.point(&id).ok_or_else(|| format!("no point {id} in this journal"))?.clone())
+        Ok(t.point(&id).ok_or_else(|| points::unknown(&id))?.clone())
     }
 
     /// Every point a patch can start from, for `uchron points`.

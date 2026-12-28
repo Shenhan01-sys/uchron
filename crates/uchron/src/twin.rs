@@ -1411,8 +1411,20 @@ impl Twin {
                     None => asked.push((request, vec![*no])),
                 }
             }
+            // But never two of one visitor's pages at once: an application that shows what they looked at last would have
+            // had another one last than the twin.
+            let mut groups: Vec<Vec<(&Request, Vec<u64>)>> = Vec::new();
+            for one in asked {
+                let who = visitor(one.0);
+                let theirs = |g: &Vec<(&Request, _)>| !who.is_empty() && g.iter().any(|(r, _)| visitor(r) == who);
+                let behind = groups.iter().rposition(theirs).map_or(0, |last| last + 1);
+                match groups.iter_mut().skip(behind).find(|g| hurry && g.len() < self.at_once) {
+                    Some(g) => g.push(one),
+                    None => groups.push(vec![one]),
+                }
+            }
             let mut still = HashSet::new();
-            for some in asked.chunks(if hurry { self.at_once } else { 1 }) {
+            for some in &groups {
                 // For the few of each time, or the last ones would be asked long after the moment at which this clock is held.
                 self.set_clock(other.clock.read().await?).await?;
                 let told = join_all(some.iter().map(|(r, _)| self.ask_beside(other, gate, r, window, hurry))).await;
