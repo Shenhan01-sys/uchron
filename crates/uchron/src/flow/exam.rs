@@ -232,7 +232,9 @@ impl Exam {
     async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
         let tail = self.flow.tail.lock().await;
         let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
-        records.map(|r| exhibit(&r, near, &mut self.secrets())).collect()
+        let records: Vec<Record> = records.collect();
+        drop(tail); // the gate needs it, and cleaning takes a while
+        records.iter().map(|r| exhibit(r, near, &mut self.secrets())).collect()
     }
 
     fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {

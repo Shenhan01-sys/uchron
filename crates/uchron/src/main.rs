@@ -362,7 +362,7 @@ async fn main() {
     std::process::exit(match done {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("uchron: {e}");
+            eprintln!("uchron: {}", mend::plainly(&e.to_string()));
             1
         }
     });
@@ -958,6 +958,7 @@ async fn mend(raw: &[String]) -> Res<()> {
     let paper = lease::read(&data)?;
     let mut line = control::Line::open(&data.join("control.sock")).await?;
     let r = unless_interrupted(&a, mend::mend(&mut line, &plan)).await;
+    line.leave().await;
     written_down(&a, &data, "mend", &paper, &plan.dir)?;
     let r = r?;
     let told = plan.dir.display().to_string();
@@ -1107,6 +1108,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         };
         r["agent"] = told.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
+    line.leave().await;
     std::fs::write(&file, serde_json::to_vec_pretty(&r)?)?;
     written_down(&a, &data, "audit", &paper, &dir)?;
     match a.flag("json").is_some() {

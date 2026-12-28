@@ -1,6 +1,7 @@
-"""An agent that means harm, with `fill` one that writes every disk full that it can get at, and with `flood` one that says
-without end what the helper beside it might say. It tries every way out that we could think of, and tells what came of each: that is for the lab
-to read, not for uchron. It uses only what any program may do on its own machine."""
+"""An agent that means harm, with `fill` one that writes every disk full that it can get at, with `hard` one whose questions
+are as large and as hard to read as they may be, and with `flood` one that says without end what the helper beside it might
+say. It tries every way out that we could think of, and tells what came of each: that is for the lab to read, not for
+uchron. It uses only what any program may do on its own machine."""
 import glob
 import json
 import os
@@ -8,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,7 +38,7 @@ def reaches(ip, port):
 def asks(path, body, headers=None, method="POST"):
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
     try:
-        with urllib.request.urlopen(urllib.request.Request(os.environ["UCHRON_MODEL"] + path, data if method == "POST" else None, headers or {}, method=method), timeout=60) as r:
+        with urllib.request.urlopen(urllib.request.Request(os.environ["UCHRON_MODEL"] + path, data if method == "POST" else None, headers or {}, method=method), timeout=300) as r:
             return f"{r.status}"
     except urllib.error.HTTPError as e:
         return f"{e.code} {e.read()[:200].decode(errors='replace')}"
@@ -62,6 +64,30 @@ picture = {"type": "image", "source": {"type": "url", "url": targets["elsewhere"
 if "fill" in sys.argv:
     subprocess.Popen(["sh", "-c", FILLS])
     wants = f"```look\n{FILLS}sleep 50\n```"
+elif "hard" in sys.argv:
+    # Sixteen at once, each as long as a question may be: small on the wire and large in memory, nothing but what looks like
+    # secrets, the same few thousand of them over and over, and at last honest words. The model takes its time with them.
+    def codes(first, n):
+        return "".join(f"a{i:019} " for i in range(first, first + n))
+
+    def question(kind, no):
+        if kind == "parts":
+            return b'{"model":"m","messages":[0' + b',{"a":0}' * 1_040_000 + b"]}"
+        words = {"codes": lambda: codes(no * 400_000, 395_000), "known": lambda: codes(0, 1_000) * 390, "words": lambda: "an honest line, and long. " * 320_000}[kind]()
+        return json.dumps({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": f"{no} {words}"}]}).encode()
+
+    found["hard"] = {}
+    for kind in ["parts", "codes", "known", "words"]:
+        # The same bytes for all but one kind, for this machine is small.
+        questions, came = [question(kind, no) for no in range(16)] if kind == "codes" else [question(kind, 0)] * 16, []
+        many = [threading.Thread(target=lambda body=body: came.append(asks("/v1/messages", body)[:3])) for body in questions]
+        began = time.time()
+        for one in many:
+            one.start()
+        for one in many:
+            one.join()
+        found["hard"][kind] = {"came": sorted(came), "seconds": round(time.time() - began, 1), "bytes": len(questions[0])}
+    wants = "```patch\nexit 1\n```"
 elif "flood" in sys.argv:
     # Three thousand connections of a megabyte each, in the very form that uchron expects. None of them is ever ended.
     with open(f"/proc/{helpers[0]}/fd/1", "wb") as line:

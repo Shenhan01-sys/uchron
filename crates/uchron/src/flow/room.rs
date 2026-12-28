@@ -65,7 +65,8 @@ pub struct Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        if let Some((_, carries)) = &self.model {
+        if let Some((relay, carries)) = &self.model {
+            relay.close();
             carries.abort();
         }
     }

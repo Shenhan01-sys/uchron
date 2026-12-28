@@ -8,18 +8,57 @@
 use crate::{http1::Headers, record::Record};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Shorter values are words of everyday life, and hiding them would hide the page.
 const SHORTEST: usize = 4;
 /// A mixture of letters and digits this long is a code of some kind, wherever it stands.
 const CODE: usize = 20;
 
+/// Whoever writes a text can make it look like nothing but secrets. This many of them, and this many bytes, are remembered
+/// by their look alone; and a value is looked for behind telling names until so many times the text was read.
+const SPOTTED: usize = 50_000;
+const SPOTTED_BYTES: usize = 2 << 20;
+const READ_AGAIN: usize = 8;
+/// Values up to this length are looked for all at once. Longer ones are looked for one by one, so there may be only so many
+/// that nobody but the text itself says are secrets.
+const LONG: usize = 1024;
+const SPOTTED_LONG: usize = 500;
+/// What is told instead of a text with more in it. A part of it would hold what could not be hidden.
+pub const TOO_MANY: &str = "[left out: more of this looks like secrets than can be hidden]";
+/// How many parts a JSON may have. A few bytes for each become a hundred times as many in memory.
+const PARTS: usize = 50_000;
+
 #[derive(Default)]
 pub struct Secrets {
-    numbers: HashMap<String, usize>,
-    /// The same values, the longest first: one may be the beginning of another.
-    longest: Vec<String>,
+    numbers: HashMap<Arc<str>, usize>,
+    /// The same values: those that are looked for one by one, and the others in the order of their letters.
+    long: Vec<Arc<str>>,
+    sorted: Vec<Arc<str>>,
+    /// For each of the others the longest one that it begins with.
+    begins_with: Vec<Option<u32>>,
+    /// The first letters of all of them, for most places of a text begin none.
+    heads: HashSet<[u8; SHORTEST]>,
+    /// How much was remembered by its look alone: values, bytes, and long ones.
+    spotted: [usize; 3],
+}
+
+/// A JSON, unless it has so many parts that reading it would fill the memory.
+pub fn json(text: &[u8]) -> Option<Value> {
+    let (mut parts, mut quoted, mut i) = (0, false, 0);
+    while i < text.len() {
+        match text[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b',' | b'[' | b'{' if !quoted => parts += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (parts <= PARTS).then(|| serde_json::from_slice(text).ok()).flatten()
 }
 
 /// Whether a field, header or setting of this name holds something nobody should be told.
@@ -128,9 +167,60 @@ impl Secrets {
         if value.len() < SHORTEST || value.starts_with('«') || self.numbers.contains_key(value) {
             return;
         }
-        self.numbers.insert(value.to_string(), self.numbers.len() + 1);
-        let at = self.longest.partition_point(|v| v.len() >= value.len());
-        self.longest.insert(at, value.to_string());
+        let value: Arc<str> = value.into();
+        self.numbers.insert(value.clone(), self.numbers.len() + 1);
+        if value.len() > LONG {
+            self.long.push(value);
+            return;
+        }
+        self.heads.extend(value.as_bytes().first_chunk());
+        self.sorted.push(value);
+        self.begins_with.clear();
+    }
+
+    /// Remembers what only looks like a secret. Tells whether there was room for it.
+    fn add_spotted(&mut self, value: &str) -> bool {
+        let before = self.numbers.len();
+        let [values, bytes, long] = self.spotted;
+        if values >= SPOTTED || bytes + value.len() > SPOTTED_BYTES || long >= SPOTTED_LONG && value.len() > LONG {
+            return value.trim().len() < SHORTEST || self.numbers.contains_key(value.trim());
+        }
+        self.add(value);
+        if self.numbers.len() > before {
+            self.spotted = [values + 1, bytes + value.len(), long + usize::from(value.len() > LONG)];
+        }
+        true
+    }
+
+    /// Puts what is new in its place among the others.
+    fn sort(&mut self) {
+        if self.begins_with.len() == self.sorted.len() {
+            return;
+        }
+        self.sorted.sort(); // most of them are in order already
+        let mut open: Vec<u32> = Vec::new();
+        for (i, value) in (0..).zip(&self.sorted) {
+            while open.pop_if(|o| !value.starts_with(&*self.sorted[*o as usize])).is_some() {}
+            self.begins_with.push(open.last().copied());
+            open.push(i);
+        }
+    }
+
+    /// The longest of the values up to `LONG` that a text begins with.
+    fn beginning(&self, text: &[u8]) -> Option<&Arc<str>> {
+        if !self.heads.contains(text.first_chunk()?) {
+            return None;
+        }
+        // Every value that the text begins with is one that this last one before the text begins with as well.
+        let mut at = self.sorted.partition_point(|v| v.as_bytes() <= text).checked_sub(1)?;
+        let value = self.sorted[at].as_bytes();
+        let same = value.chunks(64).zip(text.chunks(64)).take_while(|(a, b)| a == b).count() * 64;
+        let rest = value.iter().skip(same).zip(text.iter().skip(same));
+        let alike = same.min(value.len()) + rest.take_while(|(a, b)| a == b).count();
+        while self.sorted[at].len() > alike {
+            at = self.begins_with[at]? as usize;
+        }
+        Some(&self.sorted[at])
     }
 
     fn fields(&mut self, form: &str) {
@@ -193,45 +283,47 @@ impl Secrets {
                 self.add(value);
             }
         }
-        match serde_json::from_slice(&r.request.body) {
-            Ok(v) => self.json(&v, false),
-            Err(_) if sent.is_empty() => self.fields(&String::from_utf8_lossy(&r.request.body)),
-            Err(_) => {}
+        match json(&r.request.body) {
+            Some(v) => self.json(&v, false),
+            None if sent.is_empty() => self.fields(&String::from_utf8_lossy(&r.request.body)),
+            None => {}
         }
-        if let Ok(v) = serde_json::from_slice(&r.response.plain()) {
+        if let Some(v) = json(&r.response.plain()) {
             self.json(&v, false);
         }
     }
 
     /// Finds what looks like a secret in a text nobody sent through the gate: a value behind a telling name, a private
-    /// key, and long codes.
-    fn spot(&mut self, text: &str) {
-        let mut in_key = false;
+    /// key, and long codes. Tells whether all of them could be remembered.
+    fn spot(&mut self, text: &str) -> bool {
+        let (mut in_key, mut may_read) = (false, READ_AGAIN * text.len());
         for line in text.lines() {
             if line.contains("PRIVATE KEY-----") {
                 in_key = line.contains("-----BEGIN");
-            } else if in_key {
-                self.add(line);
+            } else if in_key && !self.add_spotted(line) {
+                return false;
             }
-            let words: Vec<(usize, &str)> = line
-                .char_indices()
-                .filter(|(i, c)| word(*c) && !line[..*i].ends_with(word))
-                .map(|(i, _)| (i, line[i..].split(|c| !word(c)).next().unwrap_or_default()))
-                .collect();
-            for (i, w) in &words {
-                let mixed = w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
-                if w.len() >= CODE && mixed {
-                    self.add(w);
+            let mut rest = line;
+            while let Some(at) = rest.find(word) {
+                let from = &rest[at..];
+                let w = &from[..from.find(|c| !word(c)).unwrap_or(from.len())];
+                rest = &from[w.len()..];
+                let mixed =
+                    |w: &str| w.bytes().any(|b| b.is_ascii_digit()) && w.bytes().any(|b| b.is_ascii_alphabetic());
+                if w.len() >= CODE && mixed(w) && !self.add_spotted(w) {
+                    return false;
                 }
-                if private(w) {
-                    self.behind(&line[i + w.len()..]);
+                if w.len() >= 3 && private(w) && !self.behind(rest, &mut may_read) {
+                    return false;
                 }
             }
         }
+        true
     }
 
-    /// The value that stands behind a telling name: a quoted one, or the rest of a setting's line.
-    fn behind(&mut self, rest: &str) {
+    /// The value that stands behind a telling name: a quoted one, or the rest of a setting's line. Tells whether it could be
+    /// remembered.
+    fn behind(&mut self, rest: &str, may_read: &mut usize) -> bool {
         let signs = |c: char| " \t'\"=:>,()".contains(c);
         let gap = &rest[..rest.len() - rest.trim_start_matches(signs).len()];
         let after = &rest[gap.len()..];
@@ -240,41 +332,83 @@ impl Secrets {
             let value = a.trim_start_matches(signs);
             (&a[..a.len() - value.len()], value)
         });
-        match after {
+        let value = match after {
             (gap, value) if gap.ends_with(['\'', '"']) && (gap.len() > 1 || gap.contains('=')) => {
                 let quote = if gap.ends_with('"') { '"' } else { '\'' };
-                self.add(value.split(quote).next().unwrap_or_default());
+                value.split(quote).next()
             }
             (gap, value) if gap.contains(['=', ':']) && !value.starts_with(['$', '{', '[', '<', '@', '/']) => {
-                let value = value.split_whitespace().next().unwrap_or_default();
-                if value.len() >= 6 && !value.contains(['(', ';']) {
-                    self.add(value);
-                }
+                let end = value.find(|c: char| c.is_whitespace() || c == '(' || c == ';').unwrap_or(value.len());
+                *may_read = may_read.saturating_sub(end);
+                (end >= 6 && !value[end..].starts_with(['(', ';'])).then(|| &value[..end])
             }
-            _ => {}
-        }
+            _ => None,
+        };
+        // Names that stand behind each other without a space would each have all the others for their value.
+        *may_read = may_read.saturating_sub(value.map_or(0, str::len));
+        *may_read > 0 && value.is_none_or(|value| self.add_spotted(value))
     }
 
     /// The text as an agent may read it.
     pub fn clean(&mut self, text: &str) -> String {
-        self.spot(text);
-        let mut out = without_short_codes(text);
-        for value in &self.longest {
-            if out.contains(value.as_str()) {
-                out = out.replace(value.as_str(), &format!("«secret {}»", self.numbers[value]));
+        if self.spot(text) { self.hide(text) } else { TOO_MANY.into() }
+    }
+
+    /// Puts its number in the place of every value that is known. Where two overlap, both are gone.
+    fn hide(&mut self, text: &str) -> String {
+        self.sort();
+        let text = without_short_codes(text);
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        let mut end = 0;
+        for at in (0..text.len()).take_while(|_| !self.sorted.is_empty()) {
+            let Some(value) = self.beginning(&text.as_bytes()[at..]) else { continue };
+            match found.last_mut().filter(|_| at < end) {
+                Some(last) => last.1 = last.1.max(at + value.len()),
+                None => found.push((at, at + value.len(), self.numbers[value])),
             }
+            end = end.max(at + value.len());
         }
+        for value in &self.long {
+            found.extend(text.match_indices(&**value).map(|(at, _)| (at, at + value.len(), self.numbers[value])));
+        }
+        // Of those that begin together the longest gives its number.
+        found.sort_unstable_by_key(|(from, to, _)| (*from, std::cmp::Reverse(*to)));
+        let (mut out, mut told) = (String::with_capacity(text.len()), 0);
+        for (from, to, number) in found {
+            if from >= told {
+                out.push_str(&text[told..from]);
+                out.push_str(&format!("«secret {number}»"));
+            }
+            told = told.max(to);
+        }
+        out.push_str(&text[told..]);
         out
+    }
+
+    /// Whether everything in it that looks like a secret could be remembered. What stands in one text may be a secret by
+    /// the look of another.
+    fn spot_all(&mut self, v: &mut Value) {
+        match v {
+            Value::String(s) if !self.spot(s) => *s = TOO_MANY.into(),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.spot_all(v)),
+            Value::Object(all) => all.values_mut().for_each(|v| self.spot_all(v)),
+            _ => {}
+        }
+    }
+
+    fn hide_all(&mut self, v: &mut Value) {
+        match v {
+            Value::String(s) => *s = self.hide(s),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.hide_all(v)),
+            Value::Object(all) => all.values_mut().for_each(|v| self.hide_all(v)),
+            _ => {}
+        }
     }
 
     /// The same for every text inside a value.
     pub fn clean_all(&mut self, v: &mut Value) {
-        match v {
-            Value::String(s) => *s = self.clean(s),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.clean_all(v)),
-            Value::Object(all) => all.values_mut().for_each(|v| self.clean_all(v)),
-            _ => {}
-        }
+        self.spot_all(v);
+        self.hide_all(v);
     }
 }
 
@@ -376,5 +510,78 @@ mod tests {
         {
             assert!(told.contains(code), "{code} not in {told}");
         }
+    }
+
+    #[test]
+    fn no_part_of_a_known_value_is_left_wherever_they_begin_and_overlap() {
+        let mut dice = 7u64;
+        let mut next = |n: u64| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (dice >> 33) % n
+        };
+        for _ in 0..3_000 {
+            let mut word = |from: u64, n: u64| -> String {
+                let long = from + next(n);
+                (0..long).map(|_| ["a", "b", "é"][next(3) as usize]).collect()
+            };
+            let (mut s, values) = (Secrets::default(), (0..6).map(|_| word(3, 6)).collect::<Vec<_>>());
+            values.iter().for_each(|v| s.add(v));
+            let text = word(0, 60);
+            let mut gone = vec![false; text.len()];
+            for v in values.iter().filter(|v| v.len() >= SHORTEST) {
+                for at in (0..text.len()).filter(|at| text.as_bytes()[*at..].starts_with(v.as_bytes())) {
+                    gone[at..at + v.len()].fill(true);
+                }
+            }
+            let left: String = text.char_indices().filter(|(i, _)| !gone[*i]).map(|(_, c)| c).collect();
+            let told = s.clean(&text);
+            let told: Vec<&str> = told.split('«').map(|part| part.split('»').next_back().unwrap()).collect();
+            assert_eq!(told.concat(), left, "{text:?} {values:?}");
+        }
+    }
+
+    /// Whoever writes a text can make it as hard to clean as they like. It takes no longer than its length allows, and a
+    /// text that is too much is told not at all, rather than with a secret in it.
+    #[test]
+    fn a_text_made_to_be_hard_to_clean_is_left_out_and_a_long_one_is_not() {
+        let codes = |n: usize| (0..n).map(|i| format!("a{i:019} ")).collect::<String>();
+        let long = |n: usize| (0..n).map(|i| format!("{} ", format!("a{i:09}").repeat(200))).collect::<String>();
+        let nested = |n: usize| "key=".repeat(n);
+        // Each value is the beginning of the next, and the text after them could be any of them at each of its letters.
+        let alike = (4..1000).map(|n| format!("key=\"{}\" ", "a".repeat(n))).collect::<String>() + &"a".repeat(300_000);
+        let known = codes(40_000).repeat(3);
+        let hard = [
+            codes(200_000),
+            long(600),
+            nested(500_000),
+            "key='".repeat(300_000),
+            "key=\"(".repeat(300_000),
+            alike,
+            known,
+        ];
+        for text in hard {
+            let (mut s, began) = (Secrets::default(), std::time::Instant::now());
+            let told = s.clean(&text);
+            println!("{} KiB of {:.12}… took {:?}", text.len() >> 10, text, began.elapsed());
+            assert!(told == TOO_MANY || !told.contains("key='key"), "{:.200}", told);
+            assert!(s.numbers.len() <= SPOTTED && s.numbers.keys().map(|v| v.len()).sum::<usize>() <= SPOTTED_BYTES);
+            assert!(began.elapsed().as_secs() < 20, "{:?} for {}…", began.elapsed(), &text[..20]);
+            // What was known before is hidden still, and a text without anything new is told.
+            assert_eq!(s.clean("an honest word"), "an honest word");
+        }
+        let mut s = Secrets::default();
+        let honest =
+            format!("{}password=correcthorse {}", "a line of a file, as they are. ".repeat(100_000), codes(20_000));
+        let told = s.clean(&honest);
+        assert!(told.starts_with("a line of a file") && told.matches("«secret").count() == 20_001);
+        assert!(!told.contains("correcthorse") && !told.contains("a00000"));
+    }
+
+    #[test]
+    fn a_json_that_is_small_on_the_wire_and_large_in_memory_is_not_read() {
+        let of = |n: usize| format!("[{}0]", "{\"a\":0},".repeat(n));
+        assert!(json(of(20_000).as_bytes()).is_some() && json(of(60_000).as_bytes()).is_none());
+        let words = format!("[\"{}\"]", "a, b [c] {d} \\\" ".repeat(100_000));
+        assert!(json(words.as_bytes()).is_some(), "what stands in a text is no part");
     }
 }

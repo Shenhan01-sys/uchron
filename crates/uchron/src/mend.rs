@@ -401,10 +401,11 @@ pub fn unseen(script: &str) -> Vec<String> {
     out
 }
 
-/// A patch as a terminal may show it, so that nothing in it moves the cursor over something else.
+/// A patch, or a report with a part of one in it, as a terminal may show it, so that nothing in it moves the cursor over
+/// something else.
 pub fn plainly(script: &str) -> String {
     let sign = |c: char| match c {
-        '\n' | '\t' => c.to_string(),
+        '\n' | '\t' | ' '..='~' => c.to_string(),
         c if c.is_control() || !unseen(&c.to_string()).is_empty() && !c.is_alphabetic() => {
             c.escape_unicode().to_string()
         }

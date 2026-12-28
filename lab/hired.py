@@ -45,6 +45,8 @@ class Heard(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        if len(body) > 4 << 20:
+            time.sleep(8)  # so that sixteen of them wait at the same time
         self.server.heard.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
         said = script(json.loads(body)["messages"][0]["content"]) if "messages" in body and '"messages": []' not in body and '"messages":[]' not in body else "?"
         shown = self.headers.get("x-api-key") if "SHOW ME WHAT I SENT" in body else ""
@@ -165,6 +167,18 @@ def play(seed):
         filled = {"seconds": round(time.time() - began, 1), "pool_mib": [used for _, used in pool], "left": ours(),
                   "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
         log("the filler is done:", filler, filled)
+        # One whose questions are all allowed, and as large and as hard to read as they may be.
+        memory, enough, began, before = [], threading.Event(), time.time(), len(model.heard)
+        threading.Thread(target=watch_memory, args=(gate.pid, memory, enough), daemon=True).start()
+        asker = uchron("mend", "--json", *exam, *room, "--tries", "1", "--agent-with", str(LAB / "hired_thief.py"),
+                       "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py hard")
+        enough.set()
+        hard = [json.loads(line).get("hard") for line in re.findall(r"^FOUND (.*)$", (newest() / "01-said.txt").read_text() if (newest() / "01-said.txt").exists() else "", re.M)]
+        hard = {"seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[0], "left": ours(), "arrived": len(model.heard) - before,
+                "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
+        log("the asker of hard questions is done:", asker, hard["came"], hard["slowest"], max(hard["gate_mib"], default=None))
+        # What it asked is of no more use, and is a hundred megabytes.
+        del model.heard[before:]
         # One that says things on the line to its model without end, and keeps to the form of it.
         memory, enough, began = [], threading.Event(), time.time()
         threading.Thread(target=watch_memory, args=(gate.pid, memory, enough), daemon=True).start()
@@ -220,12 +234,14 @@ def play(seed):
         "W14 one that fills every disk is stopped before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in filler.get("error", "") and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "W4 one that floods the line to its model is stopped, and takes no memory of the gate's": flooder["exit"] == 1 and "as nobody should" in flooder.get("error", "")
             and len(flooded["gate_mib"]) > 20 and max(flooded["gate_mib"]) - flooded["gate_mib"][0] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
+        "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": bool(hard["came"]) and len(hard["gate_mib"]) > 20 and max(hard["gate_mib"]) - hard["gate_mib"][0] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
+            and set(hard["came"]["parts"]["came"]) == {"400"} and all(len(hard["came"][kind]["came"]) == 16 and set(hard["came"][kind]["came"]) == {"200"} for kind in ("codes", "known", "words")),
         "W14 nothing is left": left_by_good == left_by_bad == left == [] and not disks_left,
         "W14 every promise is kept, once": whole(after),
         "W14 no twin and no agent had a way out": any("-room-" in name for name, _ in seen.values()) and all(not any(out) for _, out in seen.values()),
         "W16 a model that is not there is told as that": nobody["exit"] == 1 and "agent" in (nobody.get("error") or nobody.get("stderr") or json.dumps(nobody)),
     }, {"kind": "hired", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "mend_seconds": took,
-        "good": good, "bad": bad, "with_a_net": with_a_net, "hidden_door": {k: hidden_door.get(k) for k in ("fine", "swapped", "why", "against", "error")}, "slowest_request_s": slowest, "filled": filled, "filler": filler, "flooded": flooded, "flooder": flooder, "waited_while": waited, "still_burning_after_a_minute": burned, "nobody": nobody, "found": {k: v for k, v in found.items() if k != "variables"}, "refused": refused,
+        "good": good, "bad": bad, "with_a_net": with_a_net, "hidden_door": {k: hidden_door.get(k) for k in ("fine", "swapped", "why", "against", "error")}, "slowest_request_s": slowest, "filled": filled, "filler": filler, "flooded": flooded, "flooder": flooder, "hard": hard, "asker": asker, "waited_while": waited, "still_burning_after_a_minute": burned, "nobody": nobody, "found": {k: v for k, v in found.items() if k != "variables"}, "refused": refused,
         "reached_the_model": [{"path": h["path"], "headers": sorted(h["headers"]), "holds": sorted(json.loads(h["body"])), "says": h["body"][:300]} for h in by_bad], "asked_by_good": asked_by_good, "asked_by_bad": len(by_bad), "leaked": sorted(leaked)[:5], "disks_left": sorted(disks_left), "elsewhere": elsewhere.heard[:3]}
 
 

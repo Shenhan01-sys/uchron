@@ -9,6 +9,7 @@ use crate::{
     flow::{AT_ONCE, BlameAsk, Exam, Flow, Page, PatchAsk, Say, Sign, Sitting, Start},
     gate::{Gate, now},
     lease,
+    mend::plainly,
     rules::Rule,
 };
 use serde_json::{Value, json};
@@ -347,11 +348,24 @@ impl Line {
         while let Some(line) = self.lines.next_line().await? {
             let v: Value = serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             match v.get("say").and_then(Value::as_str) {
-                Some(said) => heard(said),
+                Some(said) => heard(&plainly(said)),
                 None => return Ok(v),
             }
         }
         Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the gate went away before it answered"))
+    }
+}
+
+/// How long whoever leaves an exam in the middle waits for the gate to clear up behind it.
+const CLEARED: Duration = Duration::from_secs(60);
+
+impl Line {
+    /// Says that nothing more is asked, and waits until the gate is done with whatever it was at. What an agent did goes on
+    /// being written down until then.
+    pub async fn leave(self) {
+        let Line { mut lines, wr } = self;
+        drop(wr);
+        let _ = tokio::time::timeout(CLEARED, async { while let Ok(Some(_)) = lines.next_line().await {} }).await;
     }
 }
 
@@ -397,5 +411,27 @@ mod tests {
         assert!(longest < Duration::from_millis(200), "somebody waited {longest:?}");
         assert_eq!(thought.await, Ok("done"));
         assert!(aside::<()>(async { panic!("a flow that breaks off") }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn whoever_leaves_an_exam_in_the_middle_waits_until_the_gate_is_done_with_it() {
+        let path = std::env::temp_dir().join(format!("uchron-leave-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (rd, mut wr) = listener.accept().await.unwrap().0.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            while lines.next_line().await.unwrap().is_some() {}
+            tokio::time::sleep(Duration::from_millis(300)).await; // it clears up
+            let _ = send(&mut wr, &json!({"ended": true})).await;
+            Instant::now()
+        });
+        let mut line = Line::open(&path).await.unwrap();
+        let asked = tokio::time::timeout(Duration::from_millis(50), line.ask("ask", |_| ())).await;
+        assert!(asked.is_err(), "somebody pressed Ctrl-C while the agent thought");
+        line.leave().await;
+        let left = Instant::now();
+        assert!(gate.await.unwrap() <= left, "it left before the gate was done");
+        fs::remove_file(&path).unwrap();
     }
 }

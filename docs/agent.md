@@ -56,7 +56,9 @@ Which model is asked you say with `--model`, whatever the agent names. Mind what
 question, and a program on your own computer, such as Ollama, may have some of its models run elsewhere.
 
 The agent can take that small program over and say on the line whatever it likes. Uchron keeps nothing for longer than it takes to
-answer, and one that floods the line ends the work by that.
+answer, and one that floods the line ends the work by that. A question may have 8 MiB. One with more than 50,000 parts is refused,
+for a few bytes of each become a hundred times as many in memory, and of a text with more in it that looks like secrets than can
+be hidden the model is told only that it was left out. They are read one after the other, on a thread that serves no visitor.
 
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.

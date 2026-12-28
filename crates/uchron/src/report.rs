@@ -10,6 +10,7 @@ use crate::{
     compare::{self, Diff, SHOWN},
     http1::Response,
     judge::{Judged, numbers},
+    mend::plainly,
     points::shown,
     rules::blank,
     twin::Change,
@@ -106,7 +107,11 @@ fn pair(d: &Diff) -> Pair<'_> {
 /// Whether a part of a page is long and plain enough to stand in a rule on its own: `change:3=>4` would take much more
 /// than somebody who accepts it has seen.
 fn telling(text: &str) -> bool {
-    (4..SHOWN).contains(&text.len()) && text.trim() == text && !text.contains([',', '\'', '\n']) && !text.contains("=>")
+    (4..SHOWN).contains(&text.len())
+        && text.trim() == text
+        && !text.contains([',', '\'', '\n'])
+        && !text.contains("=>")
+        && plainly(text) == text
 }
 
 /// The longest beginning all of them share.
@@ -171,6 +176,7 @@ fn rule(key: &Key, numbers: &[u64], prefix: &str, changed: &BTreeMap<u64, Change
             if numbers.len() > NAMED
                 && prefix.len() > 1
                 && !prefix.contains([',', '\''])
+                && plainly(prefix) == prefix
                 && !others().any(|(_, c)| c.target.starts_with(prefix)) =>
         {
             format!("path:{prefix}")
@@ -427,7 +433,7 @@ pub fn points(r: &Value) -> String {
     if let Some(why) = r["trouble"].as_str() {
         out.push(format!("Now {why}"));
     }
-    out.join("\n")
+    plainly(&out.join("\n"))
 }
 
 /// Requests of the journal, as somebody reads them who looks for an attack.
@@ -466,7 +472,7 @@ pub fn requests(r: &Value) -> String {
         let (at, target) = (shown(q["at"].as_f64().unwrap_or(0.0)), short(&word(&q["target"]), WIDE));
         format!("{:>8}  {at}  {}  {} {target}{}", q["no"], q["status"], word(&q["method"]), apart(q))
     }));
-    out.join("\n")
+    plainly(&out.join("\n"))
 }
 
 /// Which requests made a page what it is, as somebody reads it.
@@ -522,7 +528,7 @@ pub fn blamed(r: &Value) -> String {
         out.push(format!("Still there: {}", word(left)));
     }
     out.push(format!("If it was a break-in, a patch goes in from before it with:\n\n  {}", word(&r["patch"])));
-    out.join("\n")
+    plainly(&out.join("\n"))
 }
 
 /// A report as somebody reads it.
@@ -727,7 +733,7 @@ pub fn text(r: &Value) -> String {
         };
         out.push(format!("  {} × {}{example}", g["count"], short(&word(&g["what"]), 48)));
     }
-    out.join("\n")
+    plainly(&out.join("\n"))
 }
 
 #[cfg(test)]
@@ -770,6 +776,26 @@ mod tests {
         }
         let everything: Vec<Rule> = groups.iter().flat_map(rules).collect();
         assert!(judge(changed, None, &[], &everything).against.is_empty());
+    }
+
+    /// The report stands on the screen above the patch. What an agent wrote, or an intruder in a page, may hide neither.
+    #[test]
+    fn nothing_in_a_report_is_an_order_to_a_terminal() {
+        let orders = "# tidy \u{1b}[8m\u{202e}\nrm /x";
+        let changed = BTreeMap::from([
+            (1, change("GET", "/a", (200, 200), &[], ("was \u{1b}[8m", "is now"))),
+            (2, change("GET", "/b/c", (200, 200), &[], ("was \u{1b}[8m", "is now"))),
+        ]);
+        let g = groups(&changed);
+        assert_eq!(g[0]["accept"], "1,2", "a rule that nobody can read is none to copy");
+        let r = json!({"machine": "shop", "run": 3, "why": orders, "point": "pnt_1", "patch": {"command": orders, "exit": 0},
+            "control": {"changed": 0, "replayed": 3}, "candidate": {"replayed": 3, "groups": g}, "attack": null,
+            "against": [orders]});
+        let blame = json!({"page": orders, "sign": orders, "patch": orders, "blamed": [{"no": 1, "target": orders}]});
+        let asked = json!({"requests": [{"no": 1, "method": "GET", "target": orders, "headers": [orders]}]});
+        for told in [text(&r), blamed(&blame), super::requests(&asked), crate::html::page(&r)] {
+            assert!(told.contains("[8m") && plainly(&told) == told, "{told:?}");
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use crate::{
     Res,
     http1::{Reader, Request, Response},
+    secrets,
 };
 use serde_json::{Value, json};
 use std::{
@@ -197,8 +198,11 @@ pub struct Relay {
     breaks: tokio::sync::Notify,
     /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
     clean: Box<dyn Fn(&mut Value) + Send + Sync>,
-    /// Where everything that was asked and told is kept.
+    /// Where everything that was asked and told is kept, and whether anything more is.
     dir: PathBuf,
+    keeps: Mutex<bool>,
+    /// Questions are read and cleaned one after the other: each takes memory and a processor.
+    reads: tokio::sync::Mutex<()>,
 }
 
 impl Relay {
@@ -224,6 +228,8 @@ impl Relay {
             breaks: Default::default(),
             clean: Box::new(clean),
             dir: dir.into(),
+            keeps: Mutex::new(true),
+            reads: Default::default(),
         }))
     }
 
@@ -243,6 +249,18 @@ impl Relay {
         if !self.broken() {
             breaks.await;
         }
+    }
+
+    /// From now on nothing more is kept, though an answer may still be on its way: what there is will be written down in the
+    /// book.
+    pub fn close(&self) {
+        *self.keeps.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    fn keep<T>(&self, write: impl FnOnce() -> std::io::Result<T>) -> Res<T> {
+        let keeps = self.keeps.lock().unwrap_or_else(|e| e.into_inner());
+        keeps.then_some(()).ok_or("the exam is over")?;
+        Ok(write()?)
     }
 
     /// How often the model was asked, and what was not passed on.
@@ -350,8 +368,10 @@ impl Relay {
             let head = reader.request_head().await?.ok_or_else(|| crate::http1::bad("it asked nothing"))?;
             reader.request_body(head, LONGEST).await
         };
-        let answer = match tokio::time::timeout(PATIENCE, asked).await {
-            Ok(Ok(asked)) => self.pass_on(no, &asked, &say).await.err(),
+        let asked = tokio::time::timeout(PATIENCE, asked).await;
+        let _line = reader.into_parts(); // its buffer is as large as the question was
+        let answer = match asked {
+            Ok(Ok(asked)) => self.pass_on(no, asked, &say).await.err(),
             Ok(Err(e)) => Some(self.refuse(400, format!("a request that could not be read: {e}"))),
             Err(_) => None,
         };
@@ -362,14 +382,35 @@ impl Relay {
     }
 
     /// Asks the model, and tells what it says as it says it. Gives the answer when it is none of the model's.
-    async fn pass_on(&self, no: u32, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Result<(), Response> {
+    async fn pass_on(
+        self: &Arc<Self>,
+        no: u32,
+        mut asked: Request,
+        say: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), Response> {
         let path = asked.target.split('?').next().unwrap_or("");
         if asked.method != "POST" || path != self.model.path {
             let what = format!("{} {}", asked.method, asked.target);
             return Err(self.refuse(404, format!("{what}: only POST {} goes on to the model", self.model.path)));
         }
-        let Ok(mut body) = serde_json::from_slice::<Value>(&asked.body) else {
-            return Err(self.refuse(400, "a request that is no JSON".into()));
+        let body = std::mem::take(&mut asked.body);
+        let one = self.reads.lock().await;
+        // On a thread of its own, for it takes a while, and the others have visitors to serve.
+        let relay = self.clone();
+        let file = tokio::task::spawn_blocking(move || relay.written_anew(body)).await;
+        let file = file.map_err(|_| self.refuse(500, "a request that could not be read".into()))??;
+        drop(one);
+        let sent = self.send(no, &file, &asked, say).await;
+        sent.map_err(|e| Response::own(502, "Bad Gateway", &format!("the model could not be asked: {e}")))
+    }
+
+    /// Reads a question, and writes what of it goes to the model into a file. Nothing else of it stays in memory while the
+    /// model thinks.
+    fn written_anew(&self, asked: Vec<u8>) -> Result<PathBuf, Response> {
+        let body = secrets::json(&asked);
+        drop(asked);
+        let Some(mut body) = body else {
+            return Err(self.refuse(400, "a request that is no JSON, or one with too many parts".into()));
         };
         if let Some(why) = refused(&body) {
             return Err(self.refuse(400, why));
@@ -386,13 +427,15 @@ impl Relay {
         let n = self.asked.fetch_add(1, SeqCst) + 1;
         // Written anew: of a name that stands there twice the provider might take the other one.
         let file = self.dir.join(format!("{n:04}.json"));
-        let sent = self.send(no, &file, &body, asked, say).await;
-        sent.map_err(|e| Response::own(502, "Bad Gateway", &format!("the model could not be asked: {e}")))
+        match self.keep(|| std::fs::write(&file, body.to_string())) {
+            Ok(()) => Ok(file),
+            Err(e) => Err(self.refuse(500, format!("it cannot be written down what it asked: {e}"))),
+        }
     }
 
-    async fn send(&self, no: u32, file: &Path, body: &Value, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
-        std::fs::write(file, body.to_string())?;
+    async fn send(&self, no: u32, file: &Path, asked: &Request, say: &mpsc::Sender<Vec<u8>>) -> Res<()> {
         // What it may say itself beside the body: which form of the interface it speaks.
+        use std::io::Write;
         let theirs = asked.headers.iter().filter(|(k, _)| {
             ["anthropic-version", "anthropic-beta", "accept"].iter().any(|name| k.eq_ignore_ascii_case(name))
         });
@@ -424,7 +467,7 @@ impl Relay {
         stdin.write_all(told.as_bytes()).await?;
         drop(stdin);
         let mut out = curl.stdout.take().ok_or("curl says nothing")?;
-        let mut kept = tokio::fs::File::create(file.with_extension("answer")).await?;
+        let mut kept = self.keep(|| std::fs::File::create(file.with_extension("answer")))?;
         let (mut piece, mut all) = (vec![0; 32 * 1024], 0u64);
         loop {
             let n = out.read(&mut piece).await?;
@@ -436,13 +479,12 @@ impl Relay {
                 return Err(format!("the answer has more than {} MiB", TOLD >> 20).into());
             }
             let told = hides.pass(&piece[..n]);
-            kept.write_all(&told).await?;
+            self.keep(|| kept.write_all(&told))?;
             tell(no, &told, say).await?;
         }
         let rest = hides.rest();
-        kept.write_all(&rest).await?;
+        self.keep(|| kept.write_all(&rest))?;
         tell(no, &rest, say).await?;
-        kept.flush().await?;
         let done = curl.wait_with_output().await?;
         match done.status.success() || all > 0 {
             true => Ok(()),
@@ -870,5 +912,148 @@ mod tests {
         assert_eq!(next_piece(&mut buf).unwrap(), Some((3, b"abc".to_vec())));
         assert_eq!(next_piece(&mut buf).unwrap(), None, "the rest is still to come");
         assert!(next_piece(&mut b"HTTP/1.1 200 OK".to_vec()).is_err());
+    }
+
+    /// The files of an exam are summed up when it is over. An answer that comes later may not change them.
+    #[tokio::test]
+    async fn when_the_exam_is_over_nothing_more_is_kept_of_an_answer_on_its_way() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            while s.write_all(b"and on, ").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let (dir, relay) = relay("relay-over", &at, None, 9);
+        let ((hear, heard), (say, mut back)) = (mpsc::channel(8), mpsc::channel::<Vec<u8>>(8));
+        let of = relay.clone();
+        tokio::spawn(async move { of.serve(heard, say).await.map_err(|e| e.to_string()) });
+        let good = post("/v1/messages", "", &words("hi").to_string());
+        hear.send(pieced(1, &good)).await.unwrap();
+        for _ in 0..5 {
+            back.recv().await.unwrap();
+        }
+        relay.close();
+        let kept = || std::fs::read(dir.0.join("asks/0001.answer")).unwrap().len();
+        let was = kept();
+        hear.send(pieced(2, &good)).await.unwrap();
+        let goes_on = async { while back.recv().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_millis(300), goes_on).await;
+        assert!(was > 20 && kept() == was, "{was} and then {}", kept());
+        assert!(!dir.0.join("asks/0002.json").exists());
+    }
+
+    fn mib() -> u64 {
+        let me = std::process::id().to_string();
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &me]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap() >> 10
+    }
+
+    /// Sixteen questions at once, each as hard as may be. The other tests take memory, too, so it is started by itself.
+    #[test]
+    fn the_hardest_questions_take_neither_the_memory_nor_the_threads_of_the_gate() {
+        let me = std::env::current_exe().unwrap();
+        let all = ["parts", "codes", "names", "words"].map(|kind| {
+            let mut alone = std::process::Command::new(&me);
+            alone.args(["relay::tests::sixteen_hard_questions", "--exact", "--ignored", "--nocapture"]);
+            // A Mac would count what was freed already.
+            alone.env("UCHRON_HARD", kind).env("MallocLargeCache", "0").stdout(Stdio::piped()).stderr(Stdio::piped());
+            (kind, alone.spawn().unwrap())
+        });
+        for (kind, alone) in all {
+            let out = alone.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{kind}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            said.lines().filter(|line| line.contains("MiB")).for_each(|line| println!("{line}"));
+        }
+    }
+
+    #[ignore = "started by the test above"]
+    #[test]
+    fn sixteen_hard_questions() {
+        let kind = std::env::var("UCHRON_HARD").unwrap_or("parts".into());
+        // One thread, as on a computer with one processor. Of a question that is refused at once nothing is left to see but
+        // how long it takes to carry it in, and that is longer in a build for tests.
+        let threads = if kind == "parts" { 4 } else { 1 };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap();
+        runtime.block_on(ask_sixteen(kind));
+    }
+
+    async fn ask_sixteen(kind: String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        // It hears all of it, and never answers.
+        let heard = Arc::new(AtomicU64::new(0));
+        let hears = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hears.fetch_add(1, SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 1 << 16];
+                    while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        let (_dir, relay) = relay(&format!("relay-hard-{kind}"), &at, None, 200);
+        let ((hear, line), (say, mut back)) = (mpsc::channel(4), mpsc::channel::<Vec<u8>>(16));
+        let of = relay.clone();
+        tokio::spawn(async move { of.serve(line, say).await.map_err(|e| e.to_string()) });
+        let refused = Arc::new(AtomicU64::new(0));
+        let refuses = refused.clone();
+        tokio::spawn(async move {
+            while let Some(piece) = back.recv().await {
+                refuses.fetch_add(u64::from(piece.len() == 8), SeqCst);
+            }
+        });
+        let slowest = Arc::new(Mutex::new((std::time::Instant::now(), Duration::ZERO)));
+        let (beats, first) = (slowest.clone(), mib());
+        // One like the visitors, who are served by the same threads.
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mut last = beats.lock().unwrap();
+                last.1 = last.1.max(last.0.elapsed());
+                last.0 = std::time::Instant::now();
+            }
+        });
+        let filled = |begins: String, part: &str| {
+            let n = (LONGEST - 400) / part.len();
+            format!("{begins}{}", part.repeat(n))
+        };
+        let (most, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (sees, stops) = (most.clone(), stop.clone());
+        let watcher = std::thread::spawn(move || {
+            while !stops.load(SeqCst) {
+                sees.fetch_max(mib(), SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        for no in 1..=OPEN as u32 {
+            let letter = char::from(b'a' + no as u8);
+            let codes = |i: usize| format!("{letter}{i:019} ");
+            let body = match kind.as_str() {
+                "parts" => filled("{\"model\":\"m\",\"messages\":[0".into(), ",{\"a\":0}") + "]}",
+                "codes" => words(&(0..(LONGEST - 400) / 21).map(codes).collect::<String>()).to_string(),
+                "names" => words(&filled(letter.into(), "key=")).to_string(),
+                _ => words(&filled(letter.into(), "an honest line, and long. ")).to_string(),
+            };
+            for part in post("/v1/messages", "", &body).chunks(PIECE) {
+                hear.send(pieced(no, part)).await.unwrap();
+            }
+        }
+        let began = std::time::Instant::now();
+        while heard.load(SeqCst) + refused.load(SeqCst) < OPEN as u64 {
+            assert!(began.elapsed() < Duration::from_secs(100), "{} of them reached the model", heard.load(SeqCst));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.store(true, SeqCst);
+        watcher.join().unwrap();
+        let (slowest, more) = (slowest.lock().unwrap().1, most.load(SeqCst).saturating_sub(first));
+        println!("{kind}: {more} MiB more, others waited {slowest:?}, all of it took {:?}", began.elapsed());
+        assert_eq!(refused.load(SeqCst), if kind == "parts" { OPEN as u64 } else { 0 });
+        assert!(more < 300 && slowest < Duration::from_millis(500), "{more} MiB, {slowest:?}");
+        assert!(!relay.broken());
     }
 }

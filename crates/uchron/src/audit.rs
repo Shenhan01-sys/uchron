@@ -871,7 +871,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
         out.push(format!("\nAll that was seen: uchron report {} --run {}", crate::named(machine), runs[0]));
     }
     // Much of it is the machine's word, and a terminal obeys more than letters.
-    out.join("\n").chars().filter(|c| !c.is_control() || *c == '\n').collect()
+    crate::mend::plainly(&out.join("\n").replace('\r', ""))
 }
 
 /// What a few of the updates do without the rest, and the requests that it began with.
@@ -1172,7 +1172,7 @@ mod tests {
         r["patch"] = json!({"exit": 1, "said": "uchron-update: \u{1b}[2J\rfine\u{7}"});
         let (r, _) = run(&plan(None), vec![r]).await;
         let told = text("shop", &r, &Value::Null);
-        assert!(told.contains("[2Jfine") && !told.contains(|c: char| c.is_control() && c != '\n'), "{told:?}");
+        assert!(told.contains(r"\u{1b}[2Jfine") && !told.contains(|c: char| c.is_control() && c != '\n'), "{told:?}");
     }
 
     #[tokio::test]
