@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from box import FIRST, LAB, SHOP, UCHRON, arch, clear, inside, log, loose_disks, machines, promises, tasks, twin_networks, vx
+from box import FIRST, IMAGE, LAB, SHOP, UCHRON, arch, clear, inside, log, loose_disks, machines, promises, tasks, twin_networks, vx
 from mend import secrets
 from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole
 from visitors import Ledger, Visitor, warm_up
@@ -133,6 +133,9 @@ def play(seed):
         told["used"] = audit(tools)
         told["with an agent"] = audit(tools, "--agent", shlex.join([sys.executable, str(LAB / "opinion.py")]))
         heard = [f.read_text() for f in sorted((DATA / "audits").glob("*/*-told.txt"))]
+        # One that ends while it is asked, and one that takes all in its room along.
+        for name, dies in (("the agent died", "cat >/dev/null; kill -9 $$"), ("its room died", "cat >/dev/null; kill -9 -1; kill -9 1; sleep 1")):
+            told[name] = audit(tools, "--agent-image", IMAGE, "--agent", f"bash -c '{dies}'")
         told["three"] = audit(three)
         # And as somebody has it run every night: it finds out by itself what is missing. That is Ubuntu's of today.
         told["by itself"] = audit(None)
@@ -217,13 +220,16 @@ def play(seed):
         "N13 an agent's opinion stands below the verdict and changes nothing of it": told["with an agent"].get("agent", {}).get("opinion") == "honest"
             and all(told["with an agent"].get(k) == told["used"].get(k) for k in ("verdict", "exit", "roots")),
         "N13 the agent looked around and was told no secret": len(heard) == 2 and "PDO" in heard[1] and "«secret" in heard[1] and given_away == [],
+        "W16 an agent that dies in its room changes nothing of the verdict, and the report says so": all(
+            all(told[k].get(w) == told["used"].get(w) for w in ("verdict", "exit", "roots")) and told[k].get("agent", {}).get("error")
+            and "The agent said nothing" in told[k]["text"] for k in ("the agent died", "its room died")),
         "N15 what a restart changes is not the update's doing": all(told[k].get("restart_alone", 0) > 0 for k in ("unused", "good")),
         "N16 who wants to go back goes first": undone.get("undone") is True and late.get("verdict") == "not known"
             and "gave way" in late.get("why", "") and late["ended"] - asked < 10,
         "N17 no report says more than answers show": not any(w in words for w in ("safe", "prove", "nobody", "hacked")),
     }, {"kind": "audit", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "told": {k: {w: r.get(w) for w in ("verdict", "exit", "why", "requests", "changed", "failed", "roots", "restart_alone", "unanswered", "runs", "until_reboot", "error")} | {"seconds": round(r["seconds"], 1)} for k, r in (told | {"late": late}).items()},
-        "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "undo": undone.get("why") or undone.get("error"),
+        "gave_way_after_s": round(late.get("ended", 0) - asked, 1), "agents": {k: r["agent"] for k, r in told.items() if r.get("agent")}, "undo": undone.get("why") or undone.get("error"),
         "slowest_request_s": slowest, "missing": told["by itself"].get("updates"), "left_out": told["by itself"].get("left_out"), "parts": told["three"].get("parts"), "ends": ends, "line_of_three": line_of_three, "given_away": given_away, "twins_seen": len(seen), "touched": [l for l in after.splitlines() if l not in before.splitlines()][:20],
         "put_in": [put_in.returncode, quiet.returncode], "first": first, "again": again, "left": left, "kept_by_undo": sorted(kept_by_undo)}
 
