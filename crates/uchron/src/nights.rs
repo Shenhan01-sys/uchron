@@ -1039,7 +1039,16 @@ mod tests {
             "php" => vec![145],
             _ => vec![],
         };
-        for names in [&["php"][..], &["nginx"], &["nginx", "php"], &["curl", "nginx", "php"], &["php", "curl"]] {
+        let mut ends = BTreeMap::new();
+        for names in [
+            &["php"][..],
+            &["nginx"],
+            &["nginx", "php"],
+            &["php", "nginx"],
+            &["nginx", "curl", "php"],
+            &["curl", "nginx", "php"],
+            &["php", "curl"],
+        ] {
             for stop in 1.. {
                 let plan = of(None, names);
                 let (mut tries, mut shown) = (0, BTreeSet::new());
@@ -1069,9 +1078,14 @@ mod tests {
                 .await;
                 (n["night"], n["asked"]) = (json!(100.0), json!([]));
                 let off = tries >= stop;
+                if off {
+                    let of = |p: &Value| format!("{} {} {} {}", p["updates"], p["verdict"], p["roots"], p["why"]);
+                    ends.insert(names.join(" "), list(&n["parts"]).map(of).collect::<Vec<_>>());
+                }
                 assert_eq!(n["verdict"] == "not known", off, "{names:?} at {stop}: {n}");
                 let mut clean = night(200.0, (240, 510), &names.iter().map(|_| NGINX).collect::<Vec<_>>(), "put in");
                 clean["put_in"] = json!("uchron patch shop --from now --with 'u.sh' --swap -- 'sh u.sh'");
+                clean["parts"] = json!([{"updates": clean["updates"], "verdict": "put in", "put_in": clean["put_in"]}]);
                 let one = Nights::default().and(n.clone());
                 let two = Nights::default().and(n).and(clean);
                 let (first, second) = (text(&one, &[]), text(&two, &[]));
@@ -1099,6 +1113,16 @@ mod tests {
                 }
             }
         }
+        // At the last moment before all is known, each stands there once, with what was found of it by itself.
+        let off = |names: &str| format!("[{names}] \"not known\" [] {GONE:?}");
+        let (nginx, php) = ("[\"nginx 7.18\"] \"breaks\" [] null", "[\"php 7.18\"] \"look\" [145] null");
+        assert_eq!(ends["php nginx"], [php.to_string(), off("\"nginx 7.18\"")]);
+        assert_eq!(ends["nginx php"], [nginx.to_string(), off("\"php 7.18\"")]);
+        let curl = "[\"curl 7.18\"] \"put in\" [] null";
+        assert_eq!(ends["curl nginx php"], [nginx.to_string(), curl.to_string(), off("\"php 7.18\"")]);
+        // All but nginx began with that one, and it was not found out any more whose doing it was.
+        let both = "[\"curl 7.18\",\"php 7.18\"] \"look\" [145] null";
+        assert_eq!(ends["nginx curl php"], [nginx, both]);
     }
 
     #[test]

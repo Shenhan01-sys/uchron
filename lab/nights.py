@@ -22,7 +22,7 @@ DAY = 100
 os.environ["UCHRON_LAB_DAY"] = str(DAY)
 
 from audit import RENAMED, first_task, shop_tools  # noqa: E402
-from box import FIRST, SHOP, UCHRON, clear, inside, log, loose_disks, machines, promises, twin_networks  # noqa: E402
+from box import FIRST, SHOP, UCHRON, clear, inside, log, loose_disks, machines, promises, twin_networks, vx  # noqa: E402
 from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, watch_nets, whole  # noqa: E402
 from visitors import Ledger, Visitor, warm_up  # noqa: E402
 
@@ -31,14 +31,14 @@ MAIL = Path(tempfile.mkdtemp())
 
 def night(name, updates):
     """One audit as a timer starts it, and whether anybody heard of it."""
-    letter, began = MAIL / name, time.time()
+    letter, began, pool = MAIL / name, time.time(), int(vx("cluster", "totals")["poolUsed"]) >> 20
     done = subprocess.run([str(UCHRON), "audit", SHOP, "--data", str(DATA), "--nightly", "--updates", str(updates), "--restart", "shop-restart",
                            "--tell", f"cat >'{letter}'", "--json"], capture_output=True, text=True, timeout=600)
     print(done.stderr[-2000:], flush=True)
     r = json.loads(done.stdout) if done.stdout.strip() else {"error": done.stderr[-300:]}
     print(r.get("text"), flush=True)
-    r |= {"code": done.returncode, "heard": letter.read_text() if letter.exists() else None, "seconds": round(time.time() - began, 1), "at": began}
-    log(f"{name}: {(r.get('night') or {}).get('verdict')}, open {r.get('still_open')}, {'told' if r['heard'] else 'not told'}, exit {r['code']}")
+    r |= {"code": done.returncode, "heard": letter.read_text() if letter.exists() else None, "seconds": round(time.time() - began, 1), "at": began, "pool_mib": pool}
+    log(f"{name}: {(r.get('night') or {}).get('verdict')}, open {r.get('still_open')}, {'told' if r['heard'] else 'not told'}, exit {r['code']}, {pool} MiB of the pool were used")
     return r
 
 
@@ -60,7 +60,8 @@ def play(seed):
     put = lambda folder, then: inside(shop, "sh", "-c", f"cat >/root/tools.deb && dpkg -i /root/tools.deb && {then}", stdin=next(folder.glob("*.deb")).read_bytes())
     put(old, "shop-restart && sleep 1")
     disks, seen, stop, all_of = loose_disks(), {}, threading.Event(), {}
-    gate = open_gate("--every", "10s")
+    # Each point holds the shop's memory, and all of them share a pool of 16 GiB with the twins.
+    gate = open_gate("--every", "20s")
     try:
         visitor = lambda no: Visitor(no, ("127.0.0.1", PORT), Ledger(), threading.Event())
         warm_up(visitor(7))
@@ -183,7 +184,7 @@ def play(seed):
         "N33 every promise is kept, once": whole(kept) and whole(kept_after),
     }, {"kind": "nights", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": kept_after, "intruder": came,
         "nights": {k: {"verdict": verdict[k], "why": (r.get("night") or {}).get("why") or r.get("error"), "told": heard[k], "exit": codes[k], "open": is_open[k], "open_updates": broke[k],
-                       "first": (r.get("night") or {}).get("first"), "until": (r.get("night") or {}).get("until"), "seconds": r["seconds"]} for k, r in all_of.items()},
+                       "first": (r.get("night") or {}).get("first"), "until": (r.get("night") or {}).get("until"), "seconds": r["seconds"], "pool_mib": r["pool_mib"]} for k, r in all_of.items()},
         "points_left": there, "slowest_request_s": slowest, "line": lines, "put_in": put_in.returncode, "first": first, "undo": undone.get("error"),
         "filled": filled, "filler": filler.get("error"), "left": left, "kept_by_undo": sorted(kept_by_undo), "twins_seen": len(seen)}
 

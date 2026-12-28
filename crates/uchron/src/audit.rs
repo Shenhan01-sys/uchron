@@ -590,7 +590,9 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             if some.len() == 1 || begun(some)["updates"] != rest["updates"] {
                 let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
                 if part.mute == Some(Mute::Over) {
-                    good.extend(open.into_iter().chain([some]).map(as_all));
+                    // It is one of these, and nobody knows which.
+                    let left: Vec<Update> = [some].into_iter().chain(open).flatten().cloned().collect();
+                    good.push(as_all(&left));
                     return Ok(Err(part));
                 }
                 if some.len() == 1 || fine(&part.out) {
@@ -614,8 +616,13 @@ fn fine(part: &Value) -> bool {
 fn over(mut out: Value, all: &[Update], part: Part, done: impl Iterator<Item = Value>) -> Value {
     let why = part.out["why"].as_str().unwrap_or("?").to_string();
     let mut parts: Vec<Value> = done.collect();
-    if part.out["groups"].is_array() {
-        parts.push(part.out);
+    // Those of it that were tried by themselves are done with.
+    let mut last = part.out;
+    let settled = |name: &Value| parts.iter().any(|p| p["updates"].as_array().is_some_and(|all| all.contains(name)));
+    let open: Vec<Value> = last["updates"].as_array().into_iter().flatten().filter(|u| !settled(u)).cloned().collect();
+    if last["groups"].is_array() && !open.is_empty() {
+        last["updates"] = json!(open);
+        parts.push(last);
     }
     let left = but(all, &parts);
     if !parts.is_empty() && !left.is_empty() {

@@ -1621,10 +1621,21 @@ impl Twin {
     /// another way is remembered as one that is late sometimes: the patched one may have been a piece ahead or behind.
     pub fn heard(&mut self) -> BTreeSet<u64> {
         for (no, target, original, turned, said) in std::mem::take(&mut self.hearing.said) {
-            for two in said.windows(2) {
-                let own = compare::answers(&two[0], &two[1], &self.hearing.window);
-                let changed = Unrest::of(own.diffs).changed;
-                self.learn_moments(changed.iter().filter(|d| d.habit.is_some()));
+            let learn = |a: &Response, b: &Response| {
+                let Unrest { mut changed, moved } = Unrest::of(compare::answers(a, b, &self.hearing.window).diffs);
+                changed.retain(|d| d.habit.is_some());
+                self.learn_moments(changed.iter());
+                (!moved.is_empty(), !changed.is_empty())
+            };
+            let seen: Vec<(bool, bool)> = said.windows(2).map(|two| learn(&two[0], &two[1])).collect();
+            // A number goes by the words before it, and where those changed places as well it went by those of the one
+            // moment only. In the patched twin's answer they may stand as they did in any other.
+            if seen.iter().any(|(moved, _)| *moved) && seen.iter().any(|(_, changed)| *changed) {
+                for (i, a) in said.iter().enumerate() {
+                    for (_, b) in said.iter().enumerate().filter(|(j, _)| *j != i) {
+                        learn(a, b);
+                    }
+                }
             }
             let told = self.hearing.told.get(&no).cloned().flatten();
             if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine, turned)) {
@@ -3956,5 +3967,52 @@ mod tests {
         let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0).at_once(4);
         twin.catch_up(&tail, 5).await.unwrap();
         assert_eq!(twin.changed.keys().copied().collect::<Vec<u64>>(), vec![2]);
+    }
+
+    #[test]
+    fn a_late_value_is_known_though_unrelated_words_changed_places_before_it() {
+        let page = |icons: &str, middle: &str| {
+            Response::own(200, "OK", &format!("<h1>shop 1.0</h1><p>{icons}</p><ul><li>{middle}</li></ul>"))
+        };
+        let (normal, flipped) =
+            ("<i class=star>* 3</i><i class=box># 12</i>", "<i class=box># 12</i><i class=star>* 3</i>");
+        let diff = |a: &Response, b: &Response| compare::answers(a, b, &Window::default()).diffs;
+        for (name, said) in [
+            ("flipped_right_before_change", vec![page(normal, "0 new"), page(flipped, "0 new"), page(normal, "5 new")]),
+            (
+                "flipped_on_both_sides_of_change",
+                vec![page(normal, "0 new"), page(flipped, "0 new"), page(flipped, "5 new"), page(normal, "5 new")],
+            ),
+        ] {
+            let shown = Shown::from(0);
+            let mut second =
+                Twin::new("second", "s".into(), String::new(), "127.0.0.1:9".parse().unwrap(), 9, 0).going_by(&shown);
+            second.hearing.said.push((37, "/news".into(), page(normal, "5 new"), 0.0, said));
+            second.heard();
+            let late_diff = diff(&page(normal, "5 new"), &page(normal, "4 new"));
+            assert_eq!(late_diff.len(), 1);
+            assert!(second.momentary(&late_diff[0]), "{name}: missed {:?}", late_diff[0].habit);
+            // A different label, unit, or status must stay unknown.
+            let other_label =
+                diff(&Response::own(200, "OK", "<p>sold 5 new</p>"), &Response::own(200, "OK", "<p>sold 4 new</p>"));
+            let other_unit = diff(&page(normal, "5 things"), &page(normal, "4 things"));
+            let other_status =
+                compare::answers(&Response::own(200, "OK", "ok"), &Response::own(500, "No", "no"), &Window::default())
+                    .diffs;
+            assert!(!second.momentary(&other_label[0]), "{name}: excused another label");
+            assert!(!second.momentary(&other_unit[0]), "{name}: excused another unit");
+            assert!(!second.momentary(&other_status[0]), "{name}: excused a status change");
+            // Nor do the words that changed places become numbers that come late.
+            for (was, now) in [("* 3", "* 4"), ("# 12", "# 13"), ("shop 1.0", "shop 1.1")] {
+                for icons in [normal, flipped] {
+                    let was_page = page(icons, "5 new");
+                    let mut now_page = was_page.clone();
+                    now_page.body = String::from_utf8(was_page.body.clone()).unwrap().replace(was, now).into_bytes();
+                    for d in diff(&was_page, &now_page) {
+                        assert!(!second.momentary(&d), "{name}: excused {was} to {now}: {:?}", d.habit);
+                    }
+                }
+            }
+        }
     }
 }
