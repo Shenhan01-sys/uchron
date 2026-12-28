@@ -1,0 +1,118 @@
+{
+ "kind": "gate",
+ "seed": 834,
+ "alone_ms": {
+  "static file": {
+   "straight": {
+    "median": 0.39,
+    "p95": 0.47
+   },
+   "gate": {
+    "median": 0.73,
+    "p95": 0.85
+   }
+  },
+  "board": {
+   "straight": {
+    "median": 10.82,
+    "p95": 13.35
+   },
+   "gate": {
+    "median": 11.69,
+    "p95": 14.57
+   }
+  },
+  "saved task": {
+   "straight": {
+    "median": 7.04,
+    "p95": 9.92
+   },
+   "gate": {
+    "median": 7.55,
+    "p95": 10.49
+   }
+  }
+ },
+ "busy": {
+  "straight": [
+   {
+    "per_second": 93.6,
+    "failed": [
+     [
+      "api updateTask at 1798424895.317",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ]
+    ],
+    "median_ms": 16.2
+   },
+   {
+    "per_second": 65.6,
+    "failed": [],
+    "median_ms": 23.2
+   },
+   {
+    "per_second": 56.4,
+    "failed": [
+     [
+      "api createTask at 1798424915.938",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ]
+    ],
+    "median_ms": 26.0
+   },
+   {
+    "per_second": 52.6,
+    "failed": [],
+    "median_ms": 18.8
+   }
+  ],
+  "gate": [
+   {
+    "per_second": 64.8,
+    "failed": [],
+    "median_ms": 59.4
+   },
+   {
+    "per_second": 59.2,
+    "failed": [],
+    "median_ms": 45.8
+   },
+   {
+    "per_second": 48.8,
+    "failed": [],
+    "median_ms": 81.8
+   },
+   {
+    "per_second": 48.0,
+    "failed": [],
+    "median_ms": 83.7
+   }
+  ]
+ },
+ "failed": {
+  "straight": [
+   [
+    "api updateTask at 1798424895.317",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ],
+   [
+    "api createTask at 1798424915.938",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ]
+  ],
+  "gate": []
+ },
+ "busy_per_second": {
+  "straight": 67.0,
+  "gate": 55.2
+ },
+ "gate_adds_ms": {
+  "static file": 0.34,
+  "board": 0.87,
+  "saved task": 0.51
+ },
+ "checks": {
+  "no request failed on its way through the gate": true
+ },
+ "passed": true
+}

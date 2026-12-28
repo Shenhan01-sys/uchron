@@ -1,0 +1,109 @@
+{
+ "kind": "turn",
+ "seed": 836,
+ "requests": 107,
+ "failed": [],
+ "promises": {
+  "promised": 23,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "spoils the receipts": "the patch changed 4 answers that nobody expects: requests 53, 56, 60 and 61: nothing swapped",
+  "right": "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo"
+ },
+ "seconds": [
+  10.477455085,
+  5.433809359
+ ],
+ "visitors_waited_ms": 11.96901,
+ "steps": {
+  "spoils the receipts": [
+   [
+    0.001,
+    "3 twins are born from pnt_6771e53e38c399f485e1, each shut in by itself"
+   ],
+   [
+    1.423,
+    "all twins answer; the patch runs in lab-shop-candidate-1"
+   ],
+   [
+    1.672,
+    "lab-shop-candidate-1 is patched and replays from request 44"
+   ],
+   [
+    4.678,
+    "31 requests replayed: 3 answers of lab-shop-candidate-1 are other than the machine's, and without the attack 2 are other"
+   ],
+   [
+    4.679,
+    "a second turned while lab-shop was at request 53, and a code in the answer to request 53 shows that the twins did it in the wrong one: once more, in the other"
+   ],
+   [
+    4.835,
+    "3 twins are born from pnt_6771e53e38c399f485e1, each shut in by itself"
+   ],
+   [
+    6.159,
+    "all twins answer; the patch runs in lab-shop-candidate-2"
+   ],
+   [
+    6.387,
+    "lab-shop-candidate-2 is patched and replays from request 44"
+   ],
+   [
+    10.326,
+    "43 requests replayed: 11 answers of lab-shop-candidate-2 are other than the machine's, and without the attack 6 are other"
+   ],
+   [
+    10.472,
+    "the twins that are not needed are cleared away"
+   ],
+   [
+    10.478,
+    "the patch changed 4 answers that nobody expects: requests 53, 56, 60 and 61: nothing swapped"
+   ]
+  ],
+  "right": [
+   [
+    0.001,
+    "3 twins are born from pnt_6771e53e38c399f485e1, each shut in by itself"
+   ],
+   [
+    1.367,
+    "all twins answer; the patch runs in lab-shop-candidate-3"
+   ],
+   [
+    1.535,
+    "lab-shop-candidate-3 is patched and replays from request 44"
+   ],
+   [
+    5.277,
+    "75 requests replayed: 10 answers of lab-shop-candidate-3 are other than the machine's, and without the attack 9 are other"
+   ],
+   [
+    5.3,
+    "lab-shop may send nothing out while it waits"
+   ],
+   [
+    5.43,
+    "the twins that are not needed are cleared away"
+   ],
+   [
+    5.434,
+    "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo"
+   ]
+  ]
+ },
+ "checks": {
+  "a receipt was made in one second and told in the next": true,
+  "no visitor's request failed": true,
+  "the patch that spoils receipts is refused": true,
+  "it was found out in which second the shop made it": true,
+  "and then it is blamed for receipts, and for nothing else": true,
+  "the right one goes in": true,
+  "and did not have to be replayed twice": true,
+  "every promise is kept, once": true
+ },
+ "passed": true
+}
