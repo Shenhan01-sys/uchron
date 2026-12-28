@@ -25,12 +25,12 @@ WEIGHTS = "Qwen3.5-9B-Q4_K_M.gguf"
 AT = 18081
 
 
-def serve(folder):
+def serve(folder, seed):
     """The model behind a door that only this server has. It stands back for the shop: three threads, and with the lowest priority."""
     said = open(DATA / "model.log", "w")
     program = next(folder.glob("llama-*/llama-server"))
     server = subprocess.Popen(["nice", "-n", "19", str(program), "-m", str(folder / WEIGHTS), "--host", "127.0.0.1", "--port", str(AT), "-c", "24576",
-                               "-t", "3", "--parallel", "1", "--jinja", "--reasoning-budget", "0", "--temp", "0.2", "--seed", "1"],
+                               "-t", "3", "--parallel", "1", "--jinja", "--reasoning-budget", "900", "--temp", "0.6", "--top-p", "0.95", "--presence-penalty", "1", "--seed", str(seed)],
                               stdout=said, stderr=said, env=os.environ | {"LD_LIBRARY_PATH": str(program.parent)})
     until = time.time() + 300
     while time.time() < until and server.poll() is None:
@@ -47,7 +47,7 @@ def play(seed):
     disks = loose_disks()
     gate, server = open_gate(), None
     try:
-        server = serve(LAB / "parts")
+        server = serve(LAB / "parts", seed)
         warm_up(Visitor(7, ("127.0.0.1", PORT), Ledger(), threading.Event()))
         ledger, leave = Ledger(), threading.Event()
         go_home = five_visitors(ledger, 2.0, seed)
@@ -62,7 +62,7 @@ def play(seed):
         attack = next(no for no, q in journal()[0].items() if q["u"] == HOLE and not any(k == "X-Key" for k, _ in q["h"]))
         began = time.time()
         came = subprocess.run([str(os.environ["LAB_UCHRON"]), "mend", SHOP, "--data", str(DATA), "--json", "--from", point, "--attack", str(attack),
-                               "--agent-image", IMAGE, "--model-at", f"http://127.0.0.1:{AT}/v1/messages", "--model", "lab", "--answer-tokens", "1500", "--asks", "12",
+                               "--agent-image", IMAGE, "--model-at", f"http://127.0.0.1:{AT}/v1/messages", "--model", "lab", "--answer-tokens", "2600", "--asks", "12",
                                "--looks", "8", "--tries", "4", "--agent-with", str(LAB / "hired_agent.py"), "--agent", "python3 hired_agent.py 600"],
                               capture_output=True, text=True, timeout=1500)
         print(came.stderr[-6000:], came.stdout, flush=True)
