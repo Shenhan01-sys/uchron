@@ -107,6 +107,17 @@ def journal():
     return {l["no"]: l for l in lines if l["k"] == "q"}, {l["no"]: l for l in lines if l["k"] == "a"}
 
 
+def with_requests_since(least=3):
+    """A new point, once visitors asked for something since: twins are there so soon that nobody may have come by."""
+    point = uchron("point").get("point", "")
+    first = max(journal()[0], default=0)
+    for _ in range(60):
+        if len([no for no in journal()[1] if no > first]) >= least:
+            break
+        time.sleep(0.5)
+    return point
+
+
 def intrude(title):
     """Somebody who never logged in renames an archived task through the shop's hole. The answer's status."""
     intruder = Visitor(66, ("127.0.0.1", PORT), Ledger(), threading.Event())

@@ -807,6 +807,17 @@ pub fn visitor(req: &Request) -> Vec<&[u8]> {
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
 }
 
+/// Whether two requests may be of one visitor: they share a cookie, or credentials. Of the cookies that a browser sends
+/// some are others on every page, such as those that count visits.
+fn may_be_one(a: &Request, b: &Request) -> bool {
+    let parts = |req| {
+        let all = visitor(req).into_iter().flat_map(|all| all.split(|b| *b == b';'));
+        all.map(<[u8]>::trim_ascii).filter(|part| !part.is_empty())
+    };
+    let of_b: HashSet<&[u8]> = parts(b).collect();
+    parts(a).any(|part| of_b.contains(part))
+}
+
 /// What a difference looks like whatever the numbers are: one price for another.
 fn sort(d: &Diff) -> Pair {
     let shape = |s: &str| {
@@ -1415,8 +1426,7 @@ impl Twin {
             // had another one last than the twin.
             let mut groups: Vec<Vec<(&Request, Vec<u64>)>> = Vec::new();
             for one in asked {
-                let who = visitor(one.0);
-                let theirs = |g: &Vec<(&Request, _)>| !who.is_empty() && g.iter().any(|(r, _)| visitor(r) == who);
+                let theirs = |g: &Vec<(&Request, _)>| g.iter().any(|(r, _)| may_be_one(r, one.0));
                 let behind = groups.iter().rposition(theirs).map_or(0, |last| last + 1);
                 match groups.iter_mut().skip(behind).find(|g| hurry && g.len() < self.at_once) {
                     Some(g) => g.push(one),

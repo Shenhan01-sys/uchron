@@ -39,8 +39,8 @@ async fn serves(changes: u64, own: Arc<Busy>, all: Arc<Busy>) -> SocketAddr {
 }
 
 /// Five visitors, each of whom opened the front page twice.
-fn five(no: u64) -> (u64, String) {
-    (no % 5, "/".into())
+fn five(no: u64) -> (String, String) {
+    (format!("sid=v{};", no % 5), "/".into())
 }
 
 /// Visitors were shown ten pages that the machine tells otherwise by now, and so does the twin. Gives how many of the ten
@@ -51,12 +51,12 @@ async fn settled(
     shut: bool,
     strict: bool,
     machine: u64,
-    opened: fn(u64) -> (u64, String),
+    opened: fn(u64) -> (String, String),
 ) -> (usize, usize, usize) {
     let day = Day::new(name);
     for no in 0..10 {
-        let (who, target) = opened(no);
-        let headers = vec![("Host".into(), b"shop".to_vec()), ("Cookie".into(), format!("sid=v{who}").into_bytes())];
+        let (cookie, target) = opened(no);
+        let headers = vec![("Host".into(), b"shop".to_vec()), ("Cookie".into(), cookie.into_bytes())];
         let req = Request { method: "GET".into(), target, version: 1, headers, body: Vec::new(), framed: false };
         day.journal.request(no, Some(AT + no as f64 / 1000.0), 0.0, false, &req, "shop").unwrap();
         day.told(no, &page("1.0", ANA, 1), None);
@@ -98,14 +98,19 @@ async fn what_the_two_do_not_agree_on_stays_open_however_it_is_asked() {
     assert_eq!(settled("hurry-other", true, true, 3, five).await, (0, 25, 8), "five pages, five times");
 }
 
-/// A shop that shows what somebody looked at last would show another thing than the twin.
+/// A shop that shows what somebody looked at last would show another thing than the twin. A cookie that counts their pages
+/// is another one on each.
 #[tokio::test]
 async fn two_pages_of_one_visitor_are_never_asked_for_at_once() {
-    let one =
-        settled("hurry-one", true, true, 2, |no| (1, format!("/thing-{}", ["a", "b", "c", "d"][no as usize % 4])));
-    assert_eq!(one.await, (10, 4, 2), "one visitor's four pages, one after the other, of both at once");
-    let two = settled("hurry-two", true, true, 2, |no| (no % 2, format!("/thing-{}", ["a", "b"][no as usize / 5])));
-    assert_eq!(two.await, (10, 4, 4), "and two visitors side by side");
+    let one = |no| (format!("sid=v1; seen={}", no % 4), format!("/thing-{}", ["a", "b", "c", "d"][no as usize % 4]));
+    let done = settled("hurry-one", true, true, 2, one).await;
+    assert_eq!(done, (10, 4, 2), "one visitor's four pages, one after the other, of both at once");
+    let two = |no| {
+        let (who, page) = (no % 2, no / 5);
+        (format!("seen={who}{page}; sid=v{who}"), format!("/thing-{}", ["a", "b"][page as usize]))
+    };
+    let done = settled("hurry-two", true, true, 2, two).await;
+    assert_eq!(done, (10, 4, 4), "and two visitors side by side");
 }
 
 /// It may be the patch that cannot stand two at once, or tells something else every other time.

@@ -14,7 +14,7 @@ import time
 from box import SHOP, UCHRON, clear, log, loose_disks, machines, promises
 from hired import ROLES, server
 from room import says
-from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, whole
+from round import DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron, whole, with_requests_since
 from visitors import Ledger, Visitor, warm_up
 
 # As the registry showed it on 28 December 2026.
@@ -139,7 +139,7 @@ def play(seed):
 
         # Somebody undoes a swap while the agent thinks.
         cli("hire", *hire, "--until", "2099-01-01")
-        swapped = uchron("patch", "--json", "--swap", "--from", "now", "--", "true")
+        swapped = uchron("patch", "--json", "--swap", "--from", with_requests_since(), "--", "true")
         exam = attacked()
         job = Job(exam)
         sat.append(job.thinks())
