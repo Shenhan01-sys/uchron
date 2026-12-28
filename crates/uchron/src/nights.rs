@@ -438,6 +438,18 @@ impl Nights {
         Line::None(why)
     }
 
+    /// What the last night has to put in, as somebody hears it who has looked at all that was open. A command that leaves
+    /// requests out is none for them any more: those were somebody who may.
+    pub fn ready(&self, open: &Open) -> Option<String> {
+        let night = self.all.last().filter(|_| open.is_empty())?;
+        let line = night["put_in"].as_str().filter(|line| line.contains(" --from now "))?;
+        texts(&night["files"]).iter().all(|file| Path::new(file).exists()).then_some(())?;
+        let without = texts(&night["without"]).join("; ");
+        let but = if without.is_empty() { String::new() } else { format!("\n\nThat leaves out {without}.") };
+        let at = shown(night["night"].as_f64().unwrap_or(0.0));
+        Some(format!("By the night of {at} this can go in:\n\n  {line}{but}"))
+    }
+
     /// Requests that were in no audit that could tell: from where the last one ended, when there was one, up to where this
     /// one starts.
     fn gap(&self) -> Option<(Option<u64>, u64)> {
@@ -534,7 +546,11 @@ impl Nights {
         }
         match night["updates"].is_array() {
             true => {
-                let r = withheld(night, open);
+                let mut r = withheld(night, open);
+                // That there is one says something about the part. What it is does not belong here now.
+                for (part, was) in r["parts"].as_array_mut().into_iter().flatten().zip(list(&night["parts"])) {
+                    part["if_no"] = was["if_no"].as_str().map_or(Value::Null, |_| json!(""));
+                }
                 out.push(audit::text(machine, &r, &json!({"requests": night["asked"]})));
                 let own: BTreeSet<String> = open.broke.iter().filter(|b| !b.before).map(typed).collect();
                 if !own.is_empty() {
@@ -567,10 +583,7 @@ pub fn withheld(night: &Value, open: &Open) -> Value {
     }
     (r["held"], r["put_in"], r["if_no"]) = (json!(true), Value::Null, Value::Null);
     for part in r["parts"].as_array_mut().into_iter().flatten() {
-        part["put_in"] = Value::Null;
-        if part["if_no"].is_string() {
-            part["if_no"] = json!("not as long as something is open");
-        }
+        (part["put_in"], part["if_no"]) = (Value::Null, Value::Null);
     }
     r
 }
@@ -1196,6 +1209,32 @@ mod tests {
         // Once somebody has looked at the five, it is there.
         seen(&kept.0, &kept.read().open(), "nginx", 1.0).unwrap();
         assert!(text(&kept.read(), &[50]).contains(line));
+    }
+
+    #[test]
+    fn who_has_looked_gets_the_command_for_the_other_updates() {
+        let kept = Kept::new("ready");
+        let line = "uchron patch shop --from now --with 'php.deb' --swap -- 'sh u.sh'";
+        let mut n = five(200.0, 100, json!({"updates": [PHP], "verdict": "put in"}));
+        (n["put_in"], n["without"]) = (json!(line), json!([NGINX]));
+        kept.night(&n);
+        let nights = kept.read();
+        assert_eq!(nights.ready(&nights.open()), None, "nobody has looked");
+        seen(&kept.0, &nights.open(), "nginx", 1.0).unwrap();
+        let nights = kept.read();
+        let told = nights.ready(&nights.open()).unwrap();
+        assert!(told.contains(line) && told.contains(&format!("leaves out {NGINX}")), "{told}");
+        // The files are gone, or the line leaves out somebody of whom it was said that they may.
+        let with = |k: &str, v: Value| {
+            let mut n = n.clone();
+            n[k] = v;
+            kept.night(&n);
+            let nights = kept.read();
+            nights.ready(&nights.open())
+        };
+        assert_eq!(with("files", json!(["/nowhere.deb"])), None);
+        assert_eq!(with("put_in", json!("uchron patch shop --from pnt_50 --attack 70 --swap -- 'x'")), None);
+        assert!(with("files", json!([])).is_some());
     }
 
     #[test]

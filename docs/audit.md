@@ -43,8 +43,9 @@ thief's work in every twin, finds nothing, and says to put the updates in on top
 - **Or until somebody has looked:** `uchron seen` closes the requests that it names, and no update with them.
 - **As long as something is open there is no command that puts updates in on top of it.** The one that is given leaves out every
   request that is open. When that was never rehearsed together it comes without `--swap`, and says so. While an update is open
-  there is none at all, from the night on that found it, for which requests to leave out nobody knows. `uchron seen` that one,
-  and the command is there.
+  there is none at all, from the night on that found it, for which requests to leave out nobody knows. Once you have looked and
+  said so, `uchron seen` gives the command for the others. Where an update changes a page that somebody opens every day it is
+  open again each night: give `--accept` with that page to the nightly audit once you know that the change is right.
 - **An update that changed more than comes down to a few requests** stays open as well, with the pages, for whoever used a hole
   four times or more looks just like that. It closes when another night had those requests again and they came out as they were,
   or named the few that it begins with, or when `uchron seen` names the update. That it went in closes nothing.

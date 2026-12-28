@@ -53,6 +53,9 @@
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
+- **Tell bare numbers apart that change places.** What an application tells late, or other every time, is known by the words
+  around it. Numbers in a row with neither a word nor a sign, `2 5 0`, are only known by their order. Where that changes from
+  one answer to the next and one of them comes late, a patch that gets another one wrong for a moment may be excused.
 - **Rehearse without room.** All machines of a cluster write into one pool. When that is full, the writes of every machine
   wait, the one with your visitors too. So nothing is started without room, and a rehearsal, an audit, a patch or an agent
   whose twins are about to fill the pool is ended, and they are cleared away. It goes by how fast the pool fills, so with little

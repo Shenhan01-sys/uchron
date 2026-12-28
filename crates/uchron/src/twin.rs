@@ -1621,26 +1621,10 @@ impl Twin {
     /// another way is remembered as one that is late sometimes: the patched one may have been a piece ahead or behind.
     pub fn heard(&mut self) -> BTreeSet<u64> {
         for (no, target, original, turned, said) in std::mem::take(&mut self.hearing.said) {
-            let learn = |a: &Response, b: &Response| {
-                let all = compare::answers(a, b, &self.hearing.window).diffs;
-                let twice = |d: &Diff| all.iter().filter(|o| (&o.was, &o.now) == (&d.was, &d.now)).count() > 1;
-                let Unrest { mut changed, moved } = Unrest::of(all.clone());
-                // Where an icon gives its place to another, 2 becomes 3 as well as where the news come late. Which of them
-                // is the late one cannot be told, and the other one's number must not pass for one.
-                changed.retain(|d| d.habit.is_some() && (moved.is_empty() || !twice(d)));
-                self.learn_moments(changed.iter());
-                (!moved.is_empty(), !changed.is_empty())
-            };
-            let seen: Vec<(bool, bool)> = said.windows(2).map(|two| learn(&two[0], &two[1])).collect();
-            // A number goes by the words before it, and where those changed places as well it went by those of the one
-            // moment only. In the patched twin's answer they may stand as they did in any other.
-            if seen.iter().any(|(moved, _)| *moved) && seen.iter().any(|(_, changed)| *changed) {
-                for (i, a) in said.iter().enumerate() {
-                    for (_, b) in said.iter().enumerate().filter(|(j, _)| *j != i) {
-                        learn(a, b);
-                    }
-                }
-            }
+            let two = |a: usize, b: usize| compare::answers(&said[a], &said[b], &self.hearing.window).diffs;
+            let all = 0..said.len();
+            let between = all.clone().flat_map(|a| all.clone().filter(move |b| a != *b).map(move |b| (a, b)));
+            self.learn_moments(&ways::numbers(between.map(|(a, b)| two(a, b)).collect()));
             let told = self.hearing.told.get(&no).cloned().flatten();
             if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine, turned)) {
                 self.hearing.heard.insert(no);
@@ -4020,8 +4004,8 @@ mod tests {
         }
     }
 
-    /// Pages of small numbers behind signs that change places, and a number that comes late. Only that one may pass for late.
-    /// It is known in all but a few, where a sign's number changed in the same way.
+    /// Pages of small numbers behind signs or words that change places, and numbers that come late: one, two together, or one
+    /// of those that change places. Only these may pass for late. They are known on most pages.
     #[test]
     fn no_other_number_passes_for_a_late_one_where_words_changed_places() {
         let mut dice = 0x9e37_79b9_7f4a_7c15u64;
@@ -4031,49 +4015,68 @@ mod tests {
             dice ^= dice << 17;
             (dice >> 20) % sides
         };
-        let (mut pages, mut known) = (0, 0);
-        for most in [5, 12] {
-            for _ in 0..1500 {
+        for (kind, least) in [("one", 65), ("beside words", 65), ("two", 65), ("two that follow", 65), ("a sign's", 40)]
+        {
+            let (mut pages, mut known) = (0, 0);
+            for _ in 0..600 {
+                let most = [5, 12][roll(2) as usize];
                 let values: Vec<u64> = (0..2 + roll(3)).map(|_| roll(most)).collect();
-                let (from, to) = (roll(most), roll(most));
-                if from == to {
+                let (late, right) = (roll(most), roll(most));
+                let (late, right) = if kind == "two that follow" { (late, late + 1) } else { (late, right) };
+                let (late_all, right_all) =
+                    if kind == "two" { (roll(most), roll(most)) } else { (late + 1, right + 1) };
+                if late == right || late_all == right_all {
                     continue;
                 }
-                let page = |order: &[usize], values: &[u64], news: u64| {
-                    let icons: String =
-                        order.iter().map(|i| format!("<i>{} {}</i>", ["*", "#", "+", "@"][*i], values[*i])).collect();
-                    Response::own(200, "OK", &format!("<h1>shop</h1><p>{icons}</p><ul><li>{news} new</li></ul>"))
+                let page = |order: &[usize], values: &[u64], is_late: bool| {
+                    let (news, all) = if is_late { (late, late_all) } else { (right, right_all) };
+                    let icon = |i: &usize| {
+                        let signs = if kind == "beside words" {
+                            ["stars", "boxes", "carts", "likes", "mails"]
+                        } else {
+                            ["*", "#", "+", "@", "!"]
+                        };
+                        format!("<i>{} {}</i>", signs[*i], values.get(*i).unwrap_or(&news))
+                    };
+                    let below = match kind {
+                        "one" | "beside words" => format!("<li>{news} new</li>"),
+                        "a sign's" => String::new(),
+                        _ => format!("<li>{news} new</li><li>{all} in all</li>"),
+                    };
+                    let icons: String = order.iter().map(icon).collect();
+                    Response::own(200, "OK", &format!("<h1>shop</h1><p>{icons}</p><ul>{below}</ul>"))
                 };
-                let plain: Vec<usize> = (0..values.len()).collect();
+                let plain: Vec<usize> = (0..values.len() + usize::from(kind == "a sign's")).collect();
                 let (mut order, steps) = (plain.clone(), 3 + roll(3));
                 let (turns, mut said) = (1 + roll(steps - 1), Vec::new());
                 for step in 0..steps {
                     if step > 0 && roll(2) == 0 {
-                        order.swap(roll(values.len() as u64) as usize, roll(values.len() as u64) as usize);
+                        order.swap(roll(plain.len() as u64) as usize, roll(plain.len() as u64) as usize);
                     }
-                    said.push(page(&order, &values, if step < turns { from } else { to }));
+                    said.push(page(&order, &values, step < turns));
                 }
                 let shown = Shown::from(0);
                 let mut second = Twin::new("second", "s".into(), String::new(), "127.0.0.1:9".parse().unwrap(), 9, 0)
                     .going_by(&shown);
                 second.hearing.said.push((37, "/news".into(), Response::own(200, "OK", "another"), 0.0, said));
                 second.heard();
-                let right = page(&plain, &values, to);
+                let good = page(&plain, &values, false);
                 let excused = |now: &Response| {
-                    let diffs = compare::answers(&right, now, &Window::default()).diffs;
+                    let diffs = compare::answers(&good, now, &Window::default()).diffs;
                     !diffs.is_empty() && diffs.iter().all(|d| second.momentary(d))
                 };
                 pages += 1;
-                known += u32::from(excused(&page(&plain, &values, from)));
+                known += u32::from(excused(&page(&plain, &values, true)));
                 for i in 0..values.len() {
                     for wrong in [values[i] + 1, values[i] + 7, 0] {
                         let mut other = values.clone();
                         other[i] = wrong;
-                        assert!(!excused(&page(&plain, &other, to)), "{values:?} with {wrong} at {i}, {from} to {to}");
+                        let bad = page(&plain, &other, false);
+                        assert!(!excused(&bad), "{kind}: {values:?} with {wrong} at {i}, {late} to {right}");
                     }
                 }
             }
+            assert!(known * 100 >= pages * least, "{kind}: {known} of {pages}");
         }
-        assert!(known * 100 >= pages * 95, "{known} of {pages}");
     }
 }

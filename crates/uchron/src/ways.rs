@@ -88,6 +88,70 @@ fn apart(diffs: Vec<Diff>) -> (Vec<Diff>, Vec<Diff>) {
     (parts, moved)
 }
 
+/// Whether a number has a word of its own behind it.
+fn named(d: &Diff) -> bool {
+    d.habit.as_ref().is_some_and(|(_, shape)| shape.iter().any(u8::is_ascii_alphabetic))
+}
+
+/// Whether a number that changed is known by nothing but its place in a row of them, as in `Load: 2 5 0`: no word stands
+/// between it and the one before it, or after it. A row in which only one changed is none.
+fn in_a_row(diffs: &[Diff], d: &Diff) -> bool {
+    let label = |d: &Diff| d.habit.as_ref().map(|(label, _)| label.clone()).unwrap_or_default();
+    let follows = |a: &Diff, b: &Diff| {
+        let (a, b) = (label(a), label(b));
+        b.len() > a.len() && b.starts_with(&a) && b.ends_with(b"#")
+    };
+    let bare = |d: &Diff| d.habit.is_some() && !named(d);
+    bare(d) && diffs.iter().any(|o| bare(o) && (follows(d, o) || follows(o, d)))
+}
+
+/// Whether everything stands where it stood, so that a number that is another one now is the same one. When a word is gone
+/// in one place and there in another, or a number of a row, things may have changed places.
+fn in_order(diffs: &[Diff], moved: &[Diff]) -> bool {
+    let of = |part: fn(&Diff) -> &String| -> HashSet<Vec<u8>> {
+        let loose = diffs.iter().filter(|d| d.habit.is_none() || in_a_row(diffs, d));
+        loose.flat_map(|d| compare::words(part(d).as_bytes())).filter(|w| !blank(w)).map(<[u8]>::to_vec).collect()
+    };
+    moved.is_empty() && of(|d| &d.was).is_disjoint(&of(|d| &d.now))
+}
+
+/// Whether a number that changed between two pages is known by what it goes by, whatever else changed places there: it
+/// stands between the same words in both, and no other number that changed does.
+fn known_by_name(diffs: &[Diff], d: &Diff) -> bool {
+    d.stays.0 && !in_a_row(diffs, d) && diffs.iter().filter(|o| o.habit == d.habit).count() == 1
+}
+
+/// The numbers that changed between two pages, those first of which it is certain what they go by.
+fn certain(diffs: Vec<Diff>) -> (Vec<Diff>, Vec<Diff>) {
+    let (changed, moved) = apart(diffs.clone());
+    let all = in_order(&diffs, &moved);
+    changed.into_iter().filter(|d| d.habit.is_some()).partition(|d| all || known_by_name(&diffs, d))
+}
+
+/// In how many places a page changed just so.
+fn places(diffs: &[Diff], d: &Diff) -> usize {
+    diffs.iter().filter(|o| (&o.was, &o.now) == (&d.was, &d.now)).count()
+}
+
+/// The numbers that changed between the answers of one twin to one question, each by all that it goes by there. `between`
+/// holds what any two of them differ in.
+///
+/// A number goes by the words before it. Where those changed places another one may stand behind them, and 2 may have become
+/// 3 for that alone. So what changed is told by two answers in the same order, or by a number that stands between the same
+/// words in both. Any other only counts when it is just that, in one place, and has a word of its own behind it: of two
+/// icons with a number each nobody knows which it was.
+pub fn numbers(between: Vec<Vec<Diff>>) -> Vec<Diff> {
+    let (mut known, mut open, mut sure) = (Vec::new(), Vec::new(), HashSet::new());
+    let just_so = |d: &Diff| d.habit.as_ref().map(|(_, shape)| (pair(d), shape.clone()));
+    for diffs in between {
+        let (these, others) = certain(diffs.clone());
+        known.extend(these.into_iter().inspect(|d| sure.extend(just_so(d))));
+        open.extend(others.into_iter().filter(|d| places(&diffs, d) == 1));
+    }
+    known.extend(open.into_iter().filter(|d| named(d) && just_so(d).is_some_and(|it| sure.contains(&it))));
+    known
+}
+
 /// Everything two answers differ in, the codes too.
 pub fn all(own: &Outcome) -> Vec<Diff> {
     own.diffs.iter().cloned().chain(own.codes.iter().map(Diff::of_code)).collect()
@@ -192,7 +256,12 @@ struct Sway {
 
 impl Sway {
     fn learn(&mut self, own: &Outcome) {
-        let Unrest { changed, moved } = self.unknown(Unrest::of(self.to_count(&all(own))));
+        let count = self.to_count(&all(own));
+        let (mut changed, places) = apart(count.clone());
+        // Another number may stand in the place of one that changed places with it, and that one is not other every time.
+        changed.retain(|d| d.habit.is_none());
+        changed.extend(certain(count).0);
+        let Unrest { changed, moved } = self.unknown(Unrest { changed, moved: words_of(&places) });
         self.moved.extend(moved);
         for d in changed {
             match (d.code.clone(), d.habit.clone()) {
@@ -334,6 +403,88 @@ mod tests {
         let unrest = Unrest::of(between(&page(["star 3", "box 12"], 2), &page(["box 12", "star 3"], 3)).diffs);
         assert_eq!(unrest.changed.iter().map(|d| (&*d.was, &*d.now)).collect::<Vec<_>>(), [("2", "3")]);
         assert_eq!(unrest.moved.len(), 4);
+    }
+
+    #[test]
+    fn a_number_that_only_stood_in_another_ones_place_is_not_other_every_time() {
+        let page = |flipped: bool, stars: u32, cart: u32, online: u32, more: bool| {
+            let (a, b) = (format!("<i class=star>* {stars}</i>"), format!("<i class=box># {cart}</i>"));
+            let icons = if flipped { format!("{b}{a}") } else { format!("{a}{b}") };
+            let guests = if more { format!("<p>guests: {}</p>", online + 1) } else { String::new() };
+            format!("<h1>shop 1.0</h1><p>{icons}</p><p>online now: {online}</p>{guests}")
+        };
+        for (stars, cart, more) in [(2, 3, false), (3, 2, false), (2, 4, true), (4, 7, true)] {
+            let page = |flipped, stars, cart, online| page(flipped, stars, cart, online, more);
+            let mut sways = Sways::default();
+            // The icons changed places just when 2 became 3 below them.
+            sways.learn("/", &between(&page(false, stars, cart, 2), &page(true, stars, cart, 3)));
+            sways.learn("/", &between(&page(true, stars, cart, 3), &page(false, stars, cart, 2)));
+            let left = |now: &str| sways.left("/", between(&page(false, stars, cart, 1), now).diffs).len();
+            for bad in
+                [page(false, stars, 0, 1), page(false, 8, cart, 1), page(true, stars, 0, 1), page(true, 8, cart, 1)]
+            {
+                assert!(left(&bad) > 0, "{stars} and {cart}: {bad}");
+            }
+            // What is other every time is found out by answers in the same order.
+            sways.learn("/", &between(&page(false, stars, cart, 5), &page(false, stars, cart, 1)));
+            sways.learn("/", &between(&page(true, stars, cart, 5), &page(true, stars, cart, 1)));
+            let left = |now: &str| sways.left("/", between(&page(false, stars, cart, 1), now).diffs).len();
+            assert_eq!((left(&page(false, stars, cart, 4)), left(&page(true, stars, cart, 4))), (0, 0));
+            assert!(left(&page(false, stars, 0, 4)) > 0 && left(&page(false, 8, cart, 4)) > 0);
+        }
+    }
+
+    /// What is learned of the numbers in these answers to one question: what each goes by.
+    fn learned(pages: &[String]) -> Vec<String> {
+        let all = 0..pages.len();
+        let two = all.clone().flat_map(|a| all.clone().filter(move |b| a != *b).map(move |b| (a, b)));
+        let found = numbers(two.map(|(a, b)| between(&pages[a], &pages[b]).diffs).collect());
+        let mut out: Vec<String> = found
+            .into_iter()
+            .map(|d| d.habit.map(|(l, s)| format!("{} {}", String::from_utf8_lossy(&l), String::from_utf8_lossy(&s))))
+            .map(|name| name.unwrap())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn a_number_is_known_by_the_words_around_it_and_never_by_its_value() {
+        let page =
+            |rows: &str, n: u32| format!("<h1>shop</h1><p>{rows}</p><p>online now: {n}</p><p>guests: {}</p>", n + 1);
+        let below = ["guests: #", "now: #"];
+        // In each of these two rows change places, and by its value 2 became 4 there, or 4 became 2.
+        for (one, other) in [
+            ("<i>* 2</i><i># 4</i>", "<i># 4</i><i>* 2</i>"),
+            ("<li>ana 2</li><li>bob 4</li>", "<li>bob 4</li><li>ana 2</li>"),
+            ("<li>new 2</li><li>new 4</li>", "<li>new 4</li><li>new 2</li>"),
+            ("<li>* 2 new</li><li># 4 new</li>", "<li># 4 new</li><li>* 2 new</li>"),
+            ("2 4", "4 2"),
+            ("4 2", "2 4"),
+        ] {
+            let told = learned(&[page(one, 2), page(other, 3)]);
+            assert!(told.iter().all(|name| below.contains(&name.as_str())), "{one}: {told:?}");
+            // And where they stood still the numbers below are known.
+            assert_eq!(learned(&[page(one, 2), page(one, 3), page(other, 3)]), below, "{one}");
+        }
+        // A row went and another one came.
+        let list = |rows: &str| format!("<h1>shop</h1><ul>{rows}</ul>");
+        for (one, other) in [
+            ("<li>ana 5</li><li>bob 7</li>", "<li>bob 7</li><li>eve 9</li>"),
+            ("<i>* 5</i><i># 7</i>", "<i># 7</i><i>+ 9</i>"),
+            ("5 7", "7 9"),
+        ] {
+            assert!(learned(&[list(one), list(other)]).is_empty(), "{one}: {:?}", learned(&[list(one), list(other)]));
+        }
+        // In a row of numbers of which each is another one every time none has to have changed places.
+        assert_eq!(learned(&[list("Load: 2 5 0"), list("Load: 3 7 1")]), ["Load: #", "Load:# #", "Load:## #"]);
+        // News come late, from 2 to 3, and the rows are told in the same words. One of them went from 2 to 3 only because the
+        // other one stood there.
+        let news = |rows: &str, n: u32| format!("<h1>shop</h1><p>{rows}</p><p>{n} new</p>");
+        let (one, other) = ("<i>* 2 new</i><i>+ 3 new</i>", "<i>+ 3 new</i><i>* 2 new</i>");
+        let told = learned(&[news(one, 2), news(one, 3), news(other, 3)]);
+        assert!(!told.is_empty() && !told.iter().any(|name| name.starts_with("shop* ")), "{told:?}");
     }
 
     #[test]

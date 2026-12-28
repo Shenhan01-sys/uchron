@@ -1186,6 +1186,9 @@ async fn seen(raw: &[String]) -> Res<()> {
     let open = nights.open();
     if open.roots.is_empty() && open.broke.is_empty() {
         println!("nothing is open here");
+        if let Some(text) = nights.ready(&open) {
+            println!("{}", mend::plainly(&text));
+        }
         return Ok(());
     }
     if !open.roots.is_empty() {

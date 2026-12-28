@@ -180,6 +180,36 @@ pub struct Diff {
     /// Of two codes: the label they stand behind.
     pub code: Option<Vec<u8>>,
     pub at: Place,
+    pub stays: Stays,
+}
+
+/// Whether a value stands between the same words in both answers. Where an icon with its number changed places with
+/// another one it does not, for the label is that of the first answer. Two differences are not other ones for that.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stays(pub bool);
+
+impl PartialEq for Stays {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Stays {}
+
+impl PartialOrd for Stays {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Stays {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+impl Hash for Stays {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 impl Diff {
@@ -633,11 +663,11 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         return out;
     }
     let (a, b) = (words(orig), words(twin));
-    // Which words of the original's answer, and what the twin has in their place.
-    let mut pairs: Vec<(Words, Vec<u8>, Vec<u8>)> = Vec::new();
+    // Which words of the original's answer, and what the twin has in their place, and where.
+    let mut pairs: Vec<(Words, usize, Vec<u8>, Vec<u8>)> = Vec::new();
     let one_by_one = |x: Range<usize>, y: Range<usize>| {
-        let both = x.clone().zip(a[x].iter().zip(&b[y])).filter(|(_, (p, q))| p != q);
-        both.map(|(i, (p, q))| ((i, 1), p.to_vec(), q.to_vec())).collect::<Vec<_>>()
+        let both = x.zip(y).filter(|(i, j)| a[*i] != b[*j]);
+        both.map(|(i, j)| ((i, 1), j, a[i].to_vec(), b[j].to_vec())).collect::<Vec<_>>()
     };
     if a.len() == b.len() {
         pairs = one_by_one(0..a.len(), 0..b.len());
@@ -650,13 +680,13 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             for (x, y) in changed {
                 match x.len() == y.len() {
                     true => pairs.extend(one_by_one(x, y)),
-                    false => pairs.push(((x.start, x.len()), a[x].concat(), b[y].concat())),
+                    false => pairs.push(((x.start, x.len()), y.start, a[x].concat(), b[y].concat())),
                 }
             }
         }
     }
     let signs: Vec<usize> = (0..a.len()).filter(|i| !pairs.is_empty() && matches!(a[*i], b"<" | b">")).collect();
-    for ((at, long), x, y) in pairs {
+    for ((at, long), there, x, y) in pairs {
         let place = Place(Some((at, long)));
         let times = moment(&x).zip(moment(&y));
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
@@ -672,7 +702,9 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
                 let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
                 Some((label(&a, at)?, counts.unwrap_or(s)))
             });
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place });
+            let here = |words: &[&[u8]], at| (label(words, at), self::unit(words, at));
+            let stays = Stays(habit.is_some() && here(&a, at) == here(&b, there));
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place, stays });
         }
     }
     out
