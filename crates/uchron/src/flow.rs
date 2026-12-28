@@ -373,8 +373,8 @@ impl Unpatched {
 
     /// Finds out whether the words that an answer to a write told in another order change places on a page as well. The
     /// write cannot be asked for again, and when every page happened to be told as the machine told it, nobody has asked
-    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most. Gives whether it
-    /// was asked at all.
+    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most. Gives whether
+    /// anybody looked, if only for such a page.
     ///
     /// Only what the witness itself told is looked for. A patched twin that tells another order in such an answer may have
     /// given one thing the price of another, and the more pages are asked, the more of that would pass for an order.

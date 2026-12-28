@@ -84,7 +84,13 @@ def watch_nets(seen, stop, roles=("control", "candidate"), shops=(SHOP,)):
     while not stop.is_set():
         for m in machines():
             if m["name"].startswith(tuple(f"{shop}-{role}-" for shop in shops for role in roles)) and m["id"] not in seen:
-                nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
+                try:
+                    nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
+                except RuntimeError as gone:
+                    # Cleared away since the list was made. Whoever dies of that sees none of the later ones either.
+                    if '"failure":"missing"' not in str(gone):
+                        raise
+                    continue
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
         stop.wait(1)
 

@@ -22,6 +22,18 @@ SPOIL = f"{CLOSE_HOLE} && sed -i \"s/sha1(/sha1('no' . /\" {FILE} && {RELOAD}"
 OTHER = "once more, in the other"
 
 
+def by_the_gate(page):
+    """When the gate got the last request that wrote to this page, and when it had the answer: by the shop's clock, which may
+    be some hundredths of a second from ours."""
+    for _ in range(100):
+        asked, answered = journal()
+        no = max(n for n, q in asked.items() if q["u"] == page and q["m"] == "POST")
+        if no in answered:
+            return asked[no]["t0"], answered[no]["t1"]
+        time.sleep(0.02)
+    raise RuntimeError(f"request {no} has no answer in the journal")
+
+
 def play(seed):
     shop, _ = begin()
     inside(shop, "sh", "-c", f"cat > {FILE}", stdin=(LAB / "machine/receipt.php").read_bytes())
@@ -36,14 +48,15 @@ def play(seed):
         point = uchron("point").get("point", "")
         time.sleep(2)
         log("an intruder renames a task on everybody's board:", rename(RENAMED))
-        # Only a receipt that was made on this side of the second, and told on the other, is what this is about.
+        # Only a receipt that was made on this side of the second, and told on the other, is what this is about. One that
+        # came in earlier than nine tenths of a second is taken for what it is by the twins, right away.
         last, crossed = told("GET"), False
         for _ in range(20):
             time.sleep((0.955 - time.time()) % 1)
-            second = int(time.time())
-            new, after = told("POST"), int(time.time())
-            crossed = after > second and new == hashlib.sha1(f"{last}{second}".encode()).hexdigest()
-            log(f"a receipt, asked for at {second} and told at {after}, crossed: {crossed}")
+            new, (came, went) = told("POST"), by_the_gate(PAGE)
+            second = int(came)
+            crossed = came % 1 > 0.9 and int(went) > second and new == hashlib.sha1(f"{last}{second}".encode()).hexdigest()
+            log(f"a receipt, asked for at {came:.3f} and told at {went:.3f}, crossed: {crossed}")
             last = new
             if crossed:
                 break
