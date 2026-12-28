@@ -45,7 +45,7 @@ use futures_util::future::join_all;
 use seconds::Seconds;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     net::SocketAddr,
     ops::RangeInclusive,
@@ -61,6 +61,8 @@ use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, oneshot};
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
 const CAUGHT_UP: u64 = 2;
+/// On how many pages somebody looks for an order that only the answer to a write told.
+const ELSEWHERE: usize = 3;
 /// At a busy machine new ones come faster than that. There it is enough that every twin got through the last of them in
 /// no more than this.
 const LAP: Duration = Duration::from_millis(400);
@@ -242,6 +244,9 @@ struct Unpatched {
     second: Mutex<Option<Twin>>,
     /// Where the witness was asked already whether it wavers.
     looked: BTreeSet<u64>,
+    /// The words that an answer to a write told in another order, and for which it was asked pages already: some of them,
+    /// or while visitors waited, one.
+    sought: std::sync::Mutex<HashMap<BTreeSet<Vec<u8>>, bool>>,
 }
 
 impl Unpatched {
@@ -253,6 +258,7 @@ impl Unpatched {
             sways: Default::default(),
             second: Mutex::new(None),
             looked: BTreeSet::new(),
+            sought: Default::default(),
         }
     }
 
@@ -365,9 +371,31 @@ impl Unpatched {
         self.swayed().left(&question.target, diffs.to_vec())
     }
 
+    /// Finds out whether the words that an answer to a write told in another order change places on a page as well. The
+    /// write cannot be asked for again, and when every page happened to be told as the machine told it, nobody has asked
+    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most.
+    async fn seek_order(&self, diffs: &[Diff], held: bool) {
+        let moved = self.swayed().moved_unasked(diffs);
+        {
+            let (mut sought, words) = (self.sought.lock().unwrap_or_else(|e| e.into_inner()), moved.iter().cloned());
+            let (words, all) = (words.collect::<BTreeSet<_>>(), sought.len() == QUESTIONS);
+            let known = sought.get(&words).map_or(all, |only_one| held || !only_one);
+            if moved.is_empty() || known {
+                return;
+            }
+            sought.insert(words, held);
+        }
+        for question in self.control.pages_with(&moved, if held { 1 } else { ELSEWHERE }).await {
+            let still = |s: &Sways| Unrest { moved: s.moved_unasked(diffs), ..Unrest::default() };
+            if self.unlike(&question, still).await.is_empty() {
+                return;
+            }
+        }
+    }
+
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
-    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application are known by
-    /// then to tell the same words now in one order and then in another, that is no difference either.
+    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application tell the same
+    /// words now in one order and then in another, that is no difference either.
     ///
     /// Only the witness is asked, and what the gate does is nothing to it. So while visitors wait, `held`, it is not asked
     /// once more what it was asked a moment before.
@@ -386,7 +414,10 @@ impl Unpatched {
                     self.looked.insert(no);
                     self.left(question, &change.diffs).await
                 }
-                None => self.swayed().left_unasked(change.diffs),
+                None => {
+                    self.seek_order(&change.diffs, held).await;
+                    self.swayed().left_unasked(change.diffs)
+                }
             };
             if !change.diffs.is_empty() {
                 self.control.changed.insert(no, change);
@@ -406,19 +437,23 @@ impl Unpatched {
                 let c = self.without.as_ref()?.changed.get(no)?;
                 Some((c, judged.still.get(no).unwrap_or(&c.diffs)))
             });
-            let mut next: Vec<(&Request, &[Diff])> = Vec::new();
+            let mut next: Vec<(Option<&Request>, &[Diff])> = Vec::new();
             for (c, diffs) in judged.unexpected.values().map(|c| (c, &c.diffs)).chain(shows) {
-                if let Some(question) = &c.question
-                    && asked.insert((report::kind(&c.target), only_order(diffs)))
+                let order = only_order(diffs);
+                if (c.question.is_some() || order)
+                    && asked.insert((c.question.is_some(), report::kind(&c.target), order))
                 {
-                    next.push((question, diffs));
+                    next.push((c.question.as_ref(), diffs));
                 }
             }
             if next.is_empty() {
                 break;
             }
             for (question, diffs) in next {
-                self.left(question, diffs).await;
+                match question {
+                    Some(question) => drop(self.left(question, diffs).await),
+                    None => self.seek_order(diffs, false).await,
+                }
             }
         }
         // An attack whose answer tells the same in another order may have been answered as it was then. It is put to the

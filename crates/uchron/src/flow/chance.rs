@@ -61,10 +61,11 @@ const LAG: Duration = Duration::from_millis(120);
 /// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up. In
 /// 55989 and 56640 a second turned before a kind of page was asked for, whose code two copies of the shop drew alike.
 /// In 83068 the history without the attack told a page in a rare order, and the witness was not asked for that long enough.
-/// In 100595 both copies drew one form's code alike in one replay, and another's in the next.
-const ONCE_WRONG: [u64; 23] = [
+/// In 100595 both copies drew one form's code alike in one replay, and another's in the next. In 149242 only answers to
+/// writes told a rare order, and every page happened to be told as the machine told it.
+const ONCE_WRONG: [u64; 24] = [
     615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
-    55989, 56640, 83068, 100595, 121399,
+    55989, 56640, 83068, 100595, 121399, 149242,
 ];
 
 struct Dice(u64);

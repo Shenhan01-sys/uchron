@@ -733,6 +733,8 @@ pub struct Twin {
     pub unsteady: BTreeMap<u64, Change>,
     /// Whether the application in a patched twin was seen to answer: until then it is given time to start.
     up: AtomicBool,
+    /// The pages that somebody opened, by their kind: the last of each. Only the witness keeps them.
+    opened: BTreeMap<String, Record>,
     /// How many reads are replayed at once.
     at_once: usize,
     /// The next request to replay.
@@ -894,6 +896,7 @@ impl Twin {
             cleared: Sways::default(),
             unsteady: BTreeMap::new(),
             up: AtomicBool::new(false),
+            opened: BTreeMap::new(),
             at_once: 1,
             next,
             changed: BTreeMap::new(),
@@ -1841,11 +1844,44 @@ impl Twin {
 
     /// This is what it told at that request.
     fn take(&mut self, rec: &Record, told: Told) {
+        self.was_opened(rec);
         self.times += told.out.times;
         if !told.out.diffs.is_empty() {
             let change = self.change(rec, told.out.diffs, told.res);
             self.changed.insert(rec.no, change);
         }
+    }
+
+    /// Keeps a page that somebody opened, as the machine told it.
+    fn was_opened(&mut self, rec: &Record) {
+        const LARGE: usize = 1 << 20;
+        if !self.strict || rec.writes || rec.response.body.len() > LARGE || !tells_things(&rec.response) {
+            return;
+        }
+        self.opened.insert(report::kind(&rec.request.target), rec.clone());
+        if self.opened.len() > QUESTIONS {
+            let first = self.opened.iter().min_by_key(|(_, r)| r.no).map(|(page, _)| page.clone());
+            first.and_then(|page| self.opened.remove(&page));
+        }
+    }
+
+    /// Those of them that told all of these words and tell them still, the last ones first, and no more than `most`. The
+    /// others are left alone, for to open one again may change something: one of them signs its visitor out.
+    pub async fn pages_with(&self, words: &HashSet<Vec<u8>>, most: usize) -> Vec<Request> {
+        let tells = |res: &Response| {
+            let plain = res.plain();
+            let there: HashSet<&[u8]> = compare::words(&plain).into_iter().collect();
+            words.iter().all(|w| there.contains(w.as_slice()))
+        };
+        let mut then: Vec<&Record> = self.opened.values().filter(|r| tells(&r.response)).collect();
+        then.sort_by_key(|r| std::cmp::Reverse(r.no));
+        let mut now = Vec::new();
+        for rec in then.into_iter().take(most) {
+            if tells(&self.send(&rec.request).await) {
+                now.push(rec.request.clone());
+            }
+        }
+        now
     }
 
     /// Whether nobody tells this twin where the reads stood, so that it has to find out.
@@ -2274,6 +2310,7 @@ impl Twin {
         let first =
             (!first.out.diffs.is_empty()).then(|| (first.raw.clone(), first.out.diffs.clone(), first.res.clone()));
         let read = !rec.writes;
+        self.was_opened(rec);
         let told = match before {
             Some(before) if said_once(&before, &told) => before,
             _ => told,

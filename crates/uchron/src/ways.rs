@@ -376,6 +376,12 @@ impl Sways {
         but_for_order(diffs, |w| self.0.values().any(|sway| sway.moved.contains(w)))
     }
 
+    /// The words that such an answer tells in another order, when it differs in nothing else and no page is known to do so.
+    pub fn moved_unasked(&self, diffs: &[Diff]) -> HashSet<Vec<u8>> {
+        let (changed, places) = in_two(diffs.to_vec(), |w| self.0.values().any(|sway| sway.moved.contains(w)));
+        if changed.is_empty() { words_of(&places) } else { HashSet::new() }
+    }
+
     /// The same, with what only changed places told apart.
     pub fn left_apart(&self, target: &str, diffs: &[Diff]) -> Unrest {
         let nothing = Sway::default();
