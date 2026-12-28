@@ -519,7 +519,7 @@ impl Birth {
         let twin = Twin::new(role, name, born.id, addr, 0, self.next)
             .timed_by(self.up.clock.like(born.ip, &born.others, 1))
             .without_those_at(born.gone)
-            .knowing(Tokens::clone(&self.tokens))
+            .knowing(&self.tokens)
             .at_once(self.at_once)
             .reading(self.largest)
             .leaving_out(&self.left_out)
@@ -605,7 +605,7 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
             None => drop(clean.remove(no)),
         }
     }
-    let (mut apart, names) = (BTreeMap::new(), w.theirs());
+    let mut apart = BTreeMap::new();
     let mut found = candidate.as_spared.lock().unwrap_or_else(|e| e.into_inner());
     let mut open = Vec::new();
     for (no, c) in &changed {
@@ -621,13 +621,14 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
             }
         }
     }
-    let own = candidate.own_names();
+    let (own, others) = (candidate.own_names(), w.own_names());
     let left = twin::at_once(&open, |(_, c, theirs, mine, _)| {
         let (page, window) = (c.page(), &unpatched.window);
-        let diffs = candidate.apart_by(&own, page.as_deref(), theirs, &names, mine, window, c.turned, &c.diffs);
+        let diffs =
+            candidate.apart_by(&own, page.as_deref(), theirs, &others.theirs(), mine, window, c.turned, &c.diffs);
         sways.left(&c.target, diffs)
     });
-    drop(own);
+    drop((own, others));
     for ((no, c, .., two), left) in open.into_iter().zip(left) {
         if left.iter().all(|d| ask.accept.iter().any(|r| r.covers(no, &c.target, &c.marks, d))) {
             found.insert(no, (two, left.clone()));
@@ -2112,7 +2113,7 @@ impl Flow {
         let learned = names_for_undo(&up, &current);
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, 0, from)
             .timed_by(up.clock.again(1))
-            .knowing(learned)
+            .knowing(&learned)
             .reading(self.gate.max_body())
             .passing_on(anyway);
         (old.missed, old.otherwise) = (owed.missed.clone(), owed.otherwise.clone());

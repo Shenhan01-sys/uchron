@@ -21,6 +21,7 @@ mod judge;
 mod lease;
 mod mend;
 mod names;
+mod pairs;
 mod points;
 mod record;
 mod relay;

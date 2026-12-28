@@ -10,7 +10,8 @@ use crate::{
     gate::{self, Upstream},
     http1::{Request, Response},
     judge::Blow,
-    names::{self, Names, Tokens, hash, renamed},
+    names::{self, Names, Theirs, Tokens, hash, renamed},
+    pairs::Calls,
     record::{Fate, Record, Tail, Written},
     report,
     rules::Rule,
@@ -590,7 +591,7 @@ pub struct Hearing {
     /// What the patched twin told at the requests in doubt, when it was not what the machine told.
     told: BTreeMap<u64, Option<Change>>,
     /// The patched twin's names for things, and the original's for the same.
-    names: Tokens,
+    names: Theirs,
     /// What the patch may change.
     accept: Vec<Rule>,
     window: Window,
@@ -1014,18 +1015,18 @@ impl Twin {
     }
 
     /// Starts from what an earlier replay into the same machine learned.
-    pub fn knowing(mut self, tokens: Tokens) -> Self {
+    pub fn knowing(mut self, tokens: &Tokens) -> Self {
         self.names = Slot::new(Names::knowing(tokens));
         self
     }
 
     pub fn tokens(&self) -> Tokens {
-        self.names.lock().unwrap_or_else(|e| e.into_inner()).mine().clone()
+        self.own_names().tokens()
     }
 
     /// This twin's names for things, and the original's for the same.
-    pub fn theirs(&self) -> Tokens {
-        self.names.lock().unwrap_or_else(|e| e.into_inner()).theirs().clone()
+    pub fn theirs(&self) -> Theirs {
+        self.own_names().theirs().kept()
     }
 
     /// Whether the server inside the machine answers right now.
@@ -1075,11 +1076,11 @@ impl Twin {
         {
             let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
             req.target =
-                String::from_utf8_lossy(&compare::substitute(names.mine(), req.target.as_bytes())).into_owned();
+                String::from_utf8_lossy(&compare::substitute(&names.mine(), req.target.as_bytes())).into_owned();
             for (_, v) in req.headers.iter_mut() {
-                *v = compare::substitute(names.mine(), v);
+                *v = compare::substitute(&names.mine(), v);
             }
-            req.body = compare::substitute(names.mine(), &req.body);
+            req.body = compare::substitute(&names.mine(), &req.body);
         }
         // A twin that does not answer has answered differently, and the report says so.
         let silent = |e| Response::own(502, "Bad Gateway", &format!("{} did not answer: {e}", self.name));
@@ -1156,7 +1157,7 @@ impl Twin {
             let mut short = Tokens::new();
             for code in out.codes.drain(..) {
                 let Code { was, now, .. } = &code;
-                if names.mine().get(was) != Some(now) && (self.wrote(&names, was) || self.wrote(&names, now)) {
+                if names.mine().call(was) != Some(now) && (self.wrote(&names, was) || self.wrote(&names, now)) {
                     others.push(Diff::of_code(&code));
                     continue;
                 }
@@ -1179,11 +1180,11 @@ impl Twin {
                 let kept = !cookie && self.believes().is_some_and(|w| !names.knew(was) && !Shown::has(&w.codes, was));
                 if kept {
                     others.push(Diff::of_code(&code));
-                    names.lend(code.was, code.now, rec.no);
+                    names.lend(was, now, rec.no);
                     continue;
                 }
-                let new = names.mine().get(was) != Some(now);
-                match names.learn(was.clone(), now.clone(), rec.no) {
+                let new = names.mine().call(was) != Some(now);
+                match names.learn(was, now, rec.no) {
                     Err(other) => {
                         others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
                     }
@@ -1197,8 +1198,8 @@ impl Twin {
                     }
                 }
             }
-            let known = |d: &Diff, of: &Tokens| compare::shortened(d.was.as_bytes(), d.now.as_bytes(), of);
-            out.diffs.retain(|d| !known(d, names.mine()) && !known(d, &short));
+            let known = |d: &Diff, of: &dyn Calls| compare::shortened(d.was.as_bytes(), d.now.as_bytes(), of);
+            out.diffs.retain(|d| !known(d, &names.mine()) && !known(d, &short));
             out.diffs.extend(others);
         }
         // Where the second turned while the original was at it, nobody knows in which of them it did which part of its work.
@@ -1217,7 +1218,7 @@ impl Twin {
         let names = self.own_names();
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
         for part in [req.target.as_bytes(), &req.body] {
-            written.extend(names::codes(part).filter(|code| !names.mine().contains_key(code)).map(|code| hash(&code)));
+            written.extend(names::codes(part).filter(|code| names.mine().call(code).is_none()).map(|code| hash(&code)));
         }
     }
 
@@ -1271,7 +1272,7 @@ impl Twin {
         let names = self.own_names();
         let other = |was: &Vec<u8>, m: &Made| {
             let named = accept.iter().any(|r| r.names(m.no, &m.target, &m.marks));
-            (names.mine().get(was).is_some_and(|now| *now != m.now) && !named).then_some(m.no)
+            (names.mine().call(was).is_some_and(|now| now != m.now) && !named).then_some(m.no)
         };
         shown.made_by_both(other).into_iter().collect()
     }
@@ -1340,7 +1341,7 @@ impl Twin {
         pauses: &[Duration],
         other: &Upstream,
         gate: Option<&gate::Gate>,
-        names: &Tokens,
+        names: &dyn Calls,
         questions: &[(u64, Request)],
         window: &Window,
         accept: &[Rule],
@@ -1447,7 +1448,7 @@ impl Twin {
         &self,
         page: Option<&str>,
         theirs: &Response,
-        names: &Tokens,
+        names: &dyn Calls,
         mine: &Response,
         window: &Window,
         turned: f64,
@@ -1468,17 +1469,17 @@ impl Twin {
         own: &Names,
         page: Option<&str>,
         theirs: &Response,
-        names: &Tokens,
+        names: &dyn Calls,
         mine: &Response,
         window: &Window,
         turned: f64,
         known: &[Diff],
     ) -> Vec<Diff> {
-        let out = compare::answers(&renamed(theirs, names), &renamed(mine, own.theirs()), window);
+        let out = compare::answers(&renamed(theirs, names), &renamed(mine, &own.theirs()), window);
         let short: Tokens = out.codes.iter().flat_map(|c| compare::beginnings(&c.was, &c.now)).collect();
         // Both are in the original's names. Two names that the original gave are two different things. What has no such
         // name was drawn since, and stands where such codes do.
-        let other_thing = |c: &Code| own.mine().contains_key(&c.was) && own.mine().contains_key(&c.now);
+        let other_thing = |c: &Code| [&c.was, &c.now].iter().all(|code| own.mine().call(code).is_some());
         let drawn = |c: &Code| {
             self.shown.as_ref().is_none_or(|s| c.label.as_ref().is_some_and(|label| Shown::has(&s.labels, label)))
         };
@@ -1509,7 +1510,7 @@ impl Twin {
         no: u64,
         target: &str,
         told: &Option<Change>,
-        names: &Tokens,
+        names: &dyn Calls,
         original: &Response,
         mine: &Response,
         turned: f64,
@@ -1587,7 +1588,7 @@ impl Twin {
     }
 
     /// Takes back what the unpatched twin told in the same way: that is not the patch's doing.
-    pub fn forgive(&mut self, agreed: &[(u64, Change)], names: &Tokens, window: &Window) {
+    pub fn forgive(&mut self, agreed: &[(u64, Change)], names: &dyn Calls, window: &Window) {
         for (no, told) in agreed {
             let Some(c) = self.changed.get(no) else { continue };
             // Where the unpatched one told another moment and this one told the original's, there is nothing to forgive,
@@ -1674,7 +1675,7 @@ impl Twin {
     fn tell_among<'a>(&self, no: u64, said: impl Iterator<Item = &'a Said>) {
         if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
             let names = self.own_names();
-            let told = said.map(|s| (s.behind, renamed(&s.told.res, names.theirs()))).collect();
+            let told = said.map(|s| (s.behind, renamed(&s.told.res, &names.theirs()))).collect();
             drop(names);
             shown.among.lock().unwrap_or_else(|e| e.into_inner()).insert(no, told);
         }
@@ -1905,7 +1906,7 @@ impl Twin {
             if !cookie && self.believes().is_some_and(|w| !names.knew(was) && !Shown::has(&w.codes, was)) {
                 continue;
             }
-            if names.learn(was.clone(), now.clone(), rec.no).is_ok() {
+            if names.learn(was, now, rec.no).is_ok() {
                 self.made(&code, rec);
                 if self.strict {
                     self.show(code.was, code.label);

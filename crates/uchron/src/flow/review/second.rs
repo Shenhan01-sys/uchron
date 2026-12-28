@@ -85,7 +85,7 @@ async fn whoever_cancels_an_honest_order_after_a_swap_has_it_cancelled_when_that
     day.told(0, &text("cancelled"), None);
     let until = day.whole().await;
     let mut twin = Twin::new("old", "old".into(), String::new(), old.addr, old.clock, 0)
-        .knowing(names_for_undo(&up, &candidate.upstream()))
+        .knowing(&names_for_undo(&up, &candidate.upstream()))
         .passing_on(false);
     twin.catch_up(&day.tail, until).await.unwrap();
     let cancelled = old.shop.lock().unwrap().cancelled.clone();

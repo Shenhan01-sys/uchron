@@ -10,6 +10,7 @@ license.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
 flate2 = "1"
+hashbrown = { version = "0.17", default-features = false }
 httparse = "1"
 jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 memchr = "2"

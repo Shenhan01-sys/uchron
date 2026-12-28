@@ -146,7 +146,7 @@ async fn an_order_from_before_a_swap_is_still_known_when_that_is_undone() {
     day.told(2, &Response::own(200, "OK", "cancelled"), None);
     let until = day.whole().await;
     let mut twin = Twin::new("old", "old".into(), String::new(), old.addr, old.clock, 0)
-        .knowing(names_for_undo(&machine("old", Tokens::new()), &patched))
+        .knowing(&names_for_undo(&machine("old", Tokens::new()), &patched))
         .passing_on(false);
     twin.catch_up(&day.tail, until).await.unwrap();
     assert_eq!(old.shop.lock().unwrap().cancelled, first, "missed {:?}", twin.missed);
