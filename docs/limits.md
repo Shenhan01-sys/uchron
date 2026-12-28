@@ -40,7 +40,9 @@
   order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
   intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a
   patch that says no and does it all the same goes in. In a list that keeps its order it does not. In the answer to a
-  write, which cannot be asked for again, it is enough that other pages are known to tell those words in both orders.
+  write, which cannot be asked for again, it is enough that other pages, whatever they are about, are known to tell those
+  words in both orders. When only the patched twin tells another order there, and no page was seen to do so, a good patch
+  may be refused.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give

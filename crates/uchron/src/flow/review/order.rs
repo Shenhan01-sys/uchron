@@ -54,8 +54,13 @@ async fn an_order_that_only_the_answer_to_a_write_told_is_looked_for_on_a_page()
     let (differs, _, shops) = heard("order-witness", [shows::<true, true>, shows::<false, true>]).await;
     assert_eq!(differs, 0, "the witness tells it now one way and then the other");
     assert_eq!(shops[0].shop.lock().unwrap().changes, 1, "a page that does not tell it was opened once more");
+}
+
+/// The patched twin may have given one thing the number of another. Nobody goes looking for pages that excuse it.
+#[tokio::test]
+async fn an_order_that_only_the_patched_twin_told_is_looked_for_nowhere() {
     let (_, against, _) = heard("order-patched", [shows::<false, true>, shows::<true, true>]).await;
-    assert_eq!(against, Vec::<String>::new(), "so may the patched twin");
+    assert!(!against.is_empty(), "a patch that turns it round may go in");
 }
 
 #[tokio::test]
@@ -82,29 +87,85 @@ async fn where_a_write_told_something_else_as_well_nobody_looks_for_its_order() 
     assert_eq!((differs, shops[0].shop.lock().unwrap().asked), (1, 4), "the page is only asked for in the replay");
 }
 
-/// What came up in the last moment is looked for on one page, and what was looked for before is not looked for again.
-#[tokio::test]
-async fn while_visitors_wait_an_order_is_looked_for_on_one_page_alone() {
-    let day = Day::new("order-held");
-    for (no, page) in ["/", "/new", "/old"].into_iter().enumerate() {
-        day.asks(no as u64, page, "", false);
-        day.told(no as u64, &icons(false), None);
+/// A witness that heard all of this, the pages first and then the writes.
+async fn witness(name: &str, rules: Rules, pages: &[&str], told: &Response, writes: &[Response]) -> (Unpatched, Open) {
+    let day = Day::new(name);
+    for (no, page) in (0..).zip(pages) {
+        day.asks(no, page, "", false);
+        day.told(no, told, None);
     }
-    for no in 3..6 {
-        day.asks(no, "/note", "x", false);
-        day.told(no, &icons(false), None);
+    for (no, answer) in (pages.len() as u64..).zip(writes) {
+        day.asks(no, "/note", &format!("{no}"), false);
+        day.told(no, answer, None);
     }
-    let (until, shop) = (day.whole().await, open(shows::<true, false>).await);
+    let (until, shop) = (day.whole().await, open(rules).await);
     let window = day.tail.lock().await.window.clone();
     let mut unpatched = Unpatched::new(day.twin("control", &shop), None, window);
     unpatched.catch_up(&day.tail, until).await.unwrap();
-    let asked = || shop.shop.lock().unwrap().asked;
-    let mut last = asked();
-    let mut more = || std::mem::replace(&mut last, asked()).abs_diff(asked());
+    shop.shop.lock().unwrap().asked = 0;
+    (unpatched, shop)
+}
+
+fn asked_since(shop: &Open) -> u64 {
+    std::mem::take(&mut shop.shop.lock().unwrap().asked)
+}
+
+/// What came up in the last moment is looked for on one page, and what was looked for before is not looked for again.
+#[tokio::test]
+async fn while_visitors_wait_an_order_is_looked_for_on_one_page_alone() {
+    let (page, writes) = (icons(false), [icons(false), icons(false), icons(false)]);
+    let (mut unpatched, shop) =
+        witness("order-held", shows::<true, false>, &["/", "/new", "/old"], &page, &writes).await;
     for (held, once) in [(true, 100..200), (true, 0..1), (false, 300..500), (false, 0..1), (true, 0..1)] {
         unpatched.know_itself(held).await;
-        let more = more();
+        let more = asked_since(&shop);
         assert!(once.contains(&more), "asked {more} times, not {once:?}, held: {held}");
         assert_eq!(unpatched.control.changed.len(), 3);
     }
+}
+
+/// Three writes told three pairs in another order. Visitors wait for one search, not for three.
+#[tokio::test]
+async fn while_visitors_wait_one_of_several_orders_is_looked_for() {
+    const PAIRS: [[&str; 2]; 3] = [["ana", "bob"], ["cid", "dan"], ["eva", "fay"]];
+    let pair = |i: usize, flipped: bool| {
+        let [a, b] = PAIRS[i];
+        let (a, b) = if flipped { (b, a) } else { (a, b) };
+        Response::own(200, "OK", &format!("<p><i>{a}</i> <i>{b}</i></p>"))
+    };
+    fn all(shop: &mut Shop, req: &Request) -> Response {
+        let told =
+            |i: usize| Response::own(200, "OK", &format!("<p><i>{}</i> <i>{}</i></p>", PAIRS[i][1], PAIRS[i][0]));
+        match req.method.as_str() {
+            "POST" => told(String::from_utf8_lossy(&req.body).parse::<usize>().unwrap() - 1),
+            _ => {
+                shop.asked += 1;
+                Response::own(200, "OK", &format!("<p>{}</p>", PAIRS.concat().join(" ")))
+            }
+        }
+    }
+    let page = Response::own(200, "OK", &format!("<p>{}</p>", PAIRS.concat().join(" ")));
+    let writes = [pair(0, false), pair(1, false), pair(2, false)];
+    let (mut unpatched, shop) = witness("order-several", all, &["/"], &page, &writes).await;
+    for (held, once) in [(true, 100..200), (false, 300..500)] {
+        unpatched.know_itself(held).await;
+        let more = asked_since(&shop);
+        assert!(once.contains(&more), "asked {more} times, not {once:?}, held: {held}");
+        assert_eq!(unpatched.control.changed.len(), 3);
+    }
+}
+
+/// The write emptied the page, so that it tells nothing of this any more.
+#[tokio::test]
+async fn a_page_that_does_not_tell_it_any_more_is_not_asked_again_and_again() {
+    fn emptied(shop: &mut Shop, req: &Request) -> Response {
+        shop.changes += u64::from(req.method == "POST");
+        match shows::<true, true>(shop, req) {
+            _ if req.method == "GET" && shop.changes > 0 => Response::own(200, "OK", "<p>nothing left</p>"),
+            answer => answer,
+        }
+    }
+    let (mut unpatched, shop) = witness("order-emptied", emptied, &["/"], &icons(false), &[icons(false)]).await;
+    unpatched.know_itself(false).await;
+    assert_eq!((unpatched.control.changed.len(), asked_since(&shop)), (1, 1), "one look is enough");
 }

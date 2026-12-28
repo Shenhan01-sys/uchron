@@ -373,24 +373,29 @@ impl Unpatched {
 
     /// Finds out whether the words that an answer to a write told in another order change places on a page as well. The
     /// write cannot be asked for again, and when every page happened to be told as the machine told it, nobody has asked
-    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most.
-    async fn seek_order(&self, diffs: &[Diff], held: bool) {
+    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most. Gives whether it
+    /// was asked at all.
+    ///
+    /// Only what the witness itself told is looked for. A patched twin that tells another order in such an answer may have
+    /// given one thing the price of another, and the more pages are asked, the more of that would pass for an order.
+    async fn seek_order(&self, diffs: &[Diff], held: bool) -> bool {
         let moved = self.swayed().moved_unasked(diffs);
         {
             let (mut sought, words) = (self.sought.lock().unwrap_or_else(|e| e.into_inner()), moved.iter().cloned());
             let (words, all) = (words.collect::<BTreeSet<_>>(), sought.len() == QUESTIONS);
             let known = sought.get(&words).map_or(all, |only_one| held || !only_one);
             if moved.is_empty() || known {
-                return;
+                return false;
             }
             sought.insert(words, held);
         }
         for question in self.control.pages_with(&moved, if held { 1 } else { ELSEWHERE }).await {
             let still = |s: &Sways| Unrest { moved: s.moved_unasked(diffs), ..Unrest::default() };
             if self.unlike(&question, still).await.is_empty() {
-                return;
+                break;
             }
         }
+        true
     }
 
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
@@ -405,6 +410,7 @@ impl Unpatched {
         }
         let (asked, unasked): (BTreeMap<_, _>, BTreeMap<_, _>) =
             std::mem::take(&mut self.control.changed).into_iter().partition(|(_, c)| c.question.is_some());
+        let mut sought = false;
         for (no, mut change) in asked.into_iter().chain(unasked) {
             change.diffs = match &change.question {
                 Some(question) if held && self.looked.contains(&no) => {
@@ -415,7 +421,10 @@ impl Unpatched {
                     self.left(question, &change.diffs).await
                 }
                 None => {
-                    self.seek_order(&change.diffs, held).await;
+                    // Visitors wait for one such search, not for one after another.
+                    if !(held && sought) {
+                        sought |= self.seek_order(&change.diffs, held).await;
+                    }
                     self.swayed().left_unasked(change.diffs)
                 }
             };
@@ -437,23 +446,19 @@ impl Unpatched {
                 let c = self.without.as_ref()?.changed.get(no)?;
                 Some((c, judged.still.get(no).unwrap_or(&c.diffs)))
             });
-            let mut next: Vec<(Option<&Request>, &[Diff])> = Vec::new();
+            let mut next: Vec<(&Request, &[Diff])> = Vec::new();
             for (c, diffs) in judged.unexpected.values().map(|c| (c, &c.diffs)).chain(shows) {
-                let order = only_order(diffs);
-                if (c.question.is_some() || order)
-                    && asked.insert((c.question.is_some(), report::kind(&c.target), order))
+                if let Some(question) = &c.question
+                    && asked.insert((report::kind(&c.target), only_order(diffs)))
                 {
-                    next.push((c.question.as_ref(), diffs));
+                    next.push((question, diffs));
                 }
             }
             if next.is_empty() {
                 break;
             }
             for (question, diffs) in next {
-                match question {
-                    Some(question) => drop(self.left(question, diffs).await),
-                    None => self.seek_order(diffs, false).await,
-                }
+                self.left(question, diffs).await;
             }
         }
         // An attack whose answer tells the same in another order may have been answered as it was then. It is put to the
