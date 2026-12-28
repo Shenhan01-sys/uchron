@@ -4,9 +4,19 @@
 
 use crate::{Res, record::Point};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::OnceLock, time::Duration};
 
-const DAY: f64 = 86400.0;
+/// How long a day is. The lab has shorter ones, to live through several nights within minutes.
+pub fn day() -> f64 {
+    static DAY: OnceLock<f64> = OnceLock::new();
+    let told = || std::env::var("UCHRON_LAB_DAY").ok()?.parse::<f64>().ok().filter(|s| *s >= 1.0);
+    *DAY.get_or_init(|| told().unwrap_or(86400.0))
+}
+
+/// What the gate says of a point that it does not know, or let go of.
+pub fn unknown(id: &str) -> String {
+    format!("no point {id} in this journal")
+}
 
 /// When to take a point, and for how long to keep it.
 pub struct Plan {
@@ -25,7 +35,7 @@ pub fn span(text: &str) -> Res<Duration> {
         Some('s') => 1,
         Some('m') => 60,
         Some('h') => 3600,
-        Some('d') => 86400,
+        Some('d') => day() as u64,
         _ => return Err(wrong().into()),
     };
     let n: u32 = text[..text.len() - 1].parse().map_err(|_| wrong())?;
@@ -87,7 +97,7 @@ pub fn outlived<'a>(points: &'a [Point], now: f64, plan: &Plan) -> Vec<&'a Point
         let age = now - p.at;
         // A point that goes is the first of no day: the days are gone through in order.
         let stays = age < plan.all.as_secs_f64()
-            || (age < plan.daily.as_secs_f64() && days.insert((p.at / DAY).floor() as i64));
+            || (age < plan.daily.as_secs_f64() && days.insert((p.at / day()).floor() as i64));
         !stays && Some(p.id.as_str()) != newest
     })
     .collect()
@@ -102,6 +112,8 @@ pub fn cramped(size: u128, used: u128, reserve: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: f64 = 86400.0;
 
     fn point(id: u64, at: f64, own: bool) -> Point {
         Point { id: format!("pnt_{id}"), next: id, at, own, of: Some("mch_1".into()), ..Default::default() }

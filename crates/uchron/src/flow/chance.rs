@@ -61,10 +61,12 @@ const LAG: Duration = Duration::from_millis(120);
 /// In 39943 the key forgot who had no slip, and in 47791 people only sent something for so long that uchron gave up. In
 /// 55989 and 56640 a second turned before a kind of page was asked for, whose code two copies of the shop drew alike.
 /// In 83068 the history without the attack told a page in a rare order, and the witness was not asked for that long enough.
-/// In 100595 both copies drew one form's code alike in one replay, and another's in the next.
-const ONCE_WRONG: [u64; 22] = [
+/// In 100595 both copies drew one form's code alike in one replay, and another's in the next. In 149242 only answers to
+/// writes told a rare order, and every page happened to be told as the machine told it.
+/// In 174278 there were 12 news, and 3 a moment before, and the icons tell a 3 and a 12, too.
+const ONCE_WRONG: [u64; 25] = [
     615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
-    55989, 56640, 83068, 100595,
+    55989, 56640, 83068, 100595, 121399, 149242, 174278,
 ];
 
 struct Dice(u64);
@@ -870,7 +872,7 @@ async fn history(seed: u64) -> Outcome {
                 tokio::try_join!(unpatched.catch_up(&tail, stop), candidate.catch_up(&tail, stop)).unwrap();
             }
             unpatched.teach(&mut candidate);
-            unpatched.know_itself().await;
+            unpatched.know_itself(false).await;
             let sways = unpatched.swayed();
             let agreed = unpatched.control.ask_both(&up(), Some(&gate), &window, &sways).await.unwrap();
             early.extend(agreed.iter().map(|(no, c)| {

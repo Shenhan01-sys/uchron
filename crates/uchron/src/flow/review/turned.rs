@@ -69,7 +69,7 @@ async fn examined_day(day: &Day, [copy, patched]: [Rules; 2], tries: usize) -> (
         let mut candidate = twin("candidate", &shops[2]);
         tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
         unpatched.teach(&mut candidate);
-        unpatched.know_itself().await;
+        unpatched.know_itself(false).await;
         assert!(unpatched.control.changed.is_empty(), "the witness is not believed: {:?}", told(&unpatched.control));
         unpatched.know(&ask, &mut candidate).await;
         let judged = verdict(&ask, &unpatched, &candidate);

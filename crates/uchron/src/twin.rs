@@ -679,9 +679,9 @@ pub struct Twin {
     /// Words that changed places between two of its answers to one question, by the kind of page.
     moves: HashMap<String, HashSet<Vec<u8>>>,
     /// What stayed different although it was given time.
-    stubborn: HashSet<(String, String)>,
+    stubborn: HashSet<Part>,
     /// The same, with the kind of page it was found on.
-    stubborn_on: HashSet<(String, Pair)>,
+    stubborn_on: HashSet<(String, Part)>,
     /// On how many pages of a kind such a sort of difference stayed.
     stubborn_sorts: HashMap<(String, Pair), usize>,
     /// Answers in which this twin was found to tell what the one spared the attack told, or nothing else than somebody
@@ -733,6 +733,8 @@ pub struct Twin {
     pub unsteady: BTreeMap<u64, Change>,
     /// Whether the application in a patched twin was seen to answer: until then it is given time to start.
     up: AtomicBool,
+    /// The pages that somebody opened, by their kind: the last of each. Only the witness keeps them.
+    opened: BTreeMap<String, Record>,
     /// How many reads are replayed at once.
     at_once: usize,
     /// The next request to replay.
@@ -803,6 +805,25 @@ fn gives_as_cookie(res: &Response, code: &[u8]) -> bool {
 pub fn visitor(req: &Request) -> Vec<&[u8]> {
     let named = |k: &str| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization");
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
+}
+
+/// One part of a page and what it became, and what it goes by when it is a number: 12 that became 3 behind one word says
+/// nothing of the 12 that became 3 behind another.
+type Part = (Pair, Option<Habit>);
+
+fn part(d: &Diff) -> Part {
+    (pair(d), d.habit.clone())
+}
+
+/// Whether two requests may be of one visitor: they share a cookie, or credentials. Of the cookies that a browser sends
+/// some are others on every page, such as those that count visits.
+fn may_be_one(a: &Request, b: &Request) -> bool {
+    let parts = |req| {
+        let all = visitor(req).into_iter().flat_map(|all| all.split(|b| *b == b';'));
+        all.map(<[u8]>::trim_ascii).filter(|part| !part.is_empty())
+    };
+    let of_b: HashSet<&[u8]> = parts(b).collect();
+    parts(a).any(|part| of_b.contains(part))
 }
 
 /// What a difference looks like whatever the numbers are: one price for another.
@@ -894,6 +915,7 @@ impl Twin {
             cleared: Sways::default(),
             unsteady: BTreeMap::new(),
             up: AtomicBool::new(false),
+            opened: BTreeMap::new(),
             at_once: 1,
             next,
             changed: BTreeMap::new(),
@@ -1395,42 +1417,88 @@ impl Twin {
         sways: &Sways,
     ) -> io::Result<Vec<u64>> {
         let (mut open, mut same): (Vec<&(u64, Request)>, Vec<u64>) = (questions.iter().collect(), Vec::new());
+        // While the gate is shut everybody waits for all of the witness's questions together. When it is open the machine has
+        // visitors to serve.
+        let hurry = gate.is_none() && self.strict;
         for pause in pauses {
             tokio::time::sleep(*pause).await;
-            self.set_clock(other.clock.read().await?).await?;
-            let mut still = Vec::new();
-            for question in open {
-                let (no, request) = question;
-                let asked = other.translate(request).unwrap_or_else(|| request.clone());
-                let turn = match gate {
-                    Some(gate) => Some(gate.turn_to_read().await),
-                    None => None,
-                };
-                let t0 = other.clock.read().await?;
-                let theirs = gate::forward(other.addr, &asked, self.largest).await?;
-                let t1 = other.clock.read().await?;
-                drop(turn);
-                window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
-                let mine = self.send(request).await;
-                let mut diffs =
-                    self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0, self.known(*no));
-                diffs.retain(|d| !self.accepted(*no, d, accept));
-                let diffs = sways.left(&request.target, diffs);
-                if diffs.is_empty() {
-                    same.push(*no);
-                } else {
-                    still.push(question);
-                    if let Some(c) = self.changed.get_mut(no) {
-                        c.still = diffs;
+            // What one visitor asked for several times is asked once then.
+            let mut asked: Vec<(&Request, Vec<u64>)> = Vec::new();
+            for (no, request) in open {
+                match asked.iter_mut().find(|(r, _)| hurry && *r == request) {
+                    Some((_, all)) => all.push(*no),
+                    None => asked.push((request, vec![*no])),
+                }
+            }
+            // But never two of one visitor's pages at once: an application that shows what they looked at last would have
+            // had another one last than the twin.
+            let mut groups: Vec<Vec<(&Request, Vec<u64>)>> = Vec::new();
+            for one in asked {
+                let theirs = |g: &Vec<(&Request, _)>| g.iter().any(|(r, _)| may_be_one(r, one.0));
+                let behind = groups.iter().rposition(theirs).map_or(0, |last| last + 1);
+                match groups.iter_mut().skip(behind).find(|g| hurry && g.len() < self.at_once) {
+                    Some(g) => g.push(one),
+                    None => groups.push(vec![one]),
+                }
+            }
+            let mut still = HashSet::new();
+            for some in &groups {
+                // For the few of each time, or the last ones would be asked long after the moment at which this clock is held.
+                self.set_clock(other.clock.read().await?).await?;
+                let told = join_all(some.iter().map(|(r, _)| self.ask_beside(other, gate, r, window, hurry))).await;
+                for ((request, all), told) in some.iter().zip(told) {
+                    let (theirs, mine) = told?;
+                    for no in all {
+                        let mut diffs =
+                            self.apart(page(request).as_deref(), &theirs, names, &mine, window, 0.0, self.known(*no));
+                        diffs.retain(|d| !self.accepted(*no, d, accept));
+                        let diffs = sways.left(&request.target, diffs);
+                        if diffs.is_empty() {
+                            same.push(*no);
+                        } else {
+                            still.insert(*no);
+                            if let Some(c) = self.changed.get_mut(no) {
+                                c.still = diffs;
+                            }
+                        }
                     }
                 }
             }
+            let still = questions.iter().filter(|(no, _)| still.contains(no)).collect();
             open = still;
             if open.is_empty() {
                 break;
             }
         }
         Ok(same)
+    }
+
+    /// What the other machine and this twin say to one question: one after the other, or when somebody waits, both at once.
+    async fn ask_beside(
+        &self,
+        other: &Upstream,
+        gate: Option<&gate::Gate>,
+        request: &Request,
+        window: &Window,
+        hurry: bool,
+    ) -> io::Result<(Response, Response)> {
+        let asked = other.translate(request).unwrap_or_else(|| request.clone());
+        let theirs = async {
+            let _turn = match gate {
+                Some(gate) => Some(gate.turn_to_read().await),
+                None => None,
+            };
+            let t0 = other.clock.read().await?;
+            let theirs = gate::forward(other.addr, &asked, self.largest).await?;
+            let t1 = other.clock.read().await?;
+            window.add(t0, t1); // this twin's clock is held within, so both may tell any moment of it
+            io::Result::Ok(theirs)
+        };
+        if !hurry {
+            return Ok((theirs.await?, self.send(request).await));
+        }
+        let (theirs, mine) = tokio::join!(theirs, self.send(request));
+        Ok((theirs?, mine))
     }
 
     /// What it told there otherwise than the original.
@@ -1621,11 +1689,10 @@ impl Twin {
     /// another way is remembered as one that is late sometimes: the patched one may have been a piece ahead or behind.
     pub fn heard(&mut self) -> BTreeSet<u64> {
         for (no, target, original, turned, said) in std::mem::take(&mut self.hearing.said) {
-            for two in said.windows(2) {
-                let own = compare::answers(&two[0], &two[1], &self.hearing.window);
-                let changed = Unrest::of(own.diffs).changed;
-                self.learn_moments(changed.iter().filter(|d| d.habit.is_some()));
-            }
+            let two = |a: usize, b: usize| compare::answers(&said[a], &said[b], &self.hearing.window).diffs;
+            let all = 0..said.len();
+            let between = all.clone().flat_map(|a| all.clone().filter(move |b| a != *b).map(move |b| (a, b)));
+            self.learn_moments(&ways::numbers(between.map(|(a, b)| two(a, b)).collect()));
             let told = self.hearing.told.get(&no).cloned().flatten();
             if said.iter().any(|mine| self.alike(no, &target, &told, &self.hearing.names, &original, mine, turned)) {
                 self.hearing.heard.insert(no);
@@ -1765,7 +1832,7 @@ impl Twin {
         // The witness has to be sure of every single one.
         let stays = |d: &Diff| self.stubborn_sorts.get(&(kind.clone(), sort(d))).is_some_and(|n| *n >= SAME_SORT);
         let known = |d: &Diff| {
-            self.stubborn_on.contains(&(kind.clone(), pair(d)))
+            self.stubborn_on.contains(&(kind.clone(), part(d)))
                 || !self.leads() && stays(d)
                 || self.as_expected(rec, std::slice::from_ref(d))
         };
@@ -1842,11 +1909,44 @@ impl Twin {
 
     /// This is what it told at that request.
     fn take(&mut self, rec: &Record, told: Told) {
+        self.was_opened(rec);
         self.times += told.out.times;
         if !told.out.diffs.is_empty() {
             let change = self.change(rec, told.out.diffs, told.res);
             self.changed.insert(rec.no, change);
         }
+    }
+
+    /// Keeps a page that somebody opened, as the machine told it.
+    fn was_opened(&mut self, rec: &Record) {
+        const LARGE: usize = 1 << 20;
+        if !self.strict || rec.writes || rec.response.body.len() > LARGE || !tells_things(&rec.response) {
+            return;
+        }
+        self.opened.insert(report::kind(&rec.request.target), rec.clone());
+        if self.opened.len() > QUESTIONS {
+            let first = self.opened.iter().min_by_key(|(_, r)| r.no).map(|(page, _)| page.clone());
+            first.and_then(|page| self.opened.remove(&page));
+        }
+    }
+
+    /// Those of them that told all of these words and tell them still, the last ones first, and no more than `most`. The
+    /// others are left alone, for to open one again may change something: one of them signs its visitor out.
+    pub async fn pages_with(&self, words: &HashSet<Vec<u8>>, most: usize) -> Vec<Request> {
+        let tells = |res: &Response| {
+            let plain = res.plain();
+            let there: HashSet<&[u8]> = compare::words(&plain).into_iter().collect();
+            words.iter().all(|w| there.contains(w.as_slice()))
+        };
+        let mut then: Vec<&Record> = self.opened.values().filter(|r| tells(&r.response)).collect();
+        then.sort_by_key(|r| std::cmp::Reverse(r.no));
+        let mut now = Vec::new();
+        for rec in then.into_iter().take(most) {
+            if tells(&self.send(&rec.request).await) {
+                now.push(rec.request.clone());
+            }
+        }
+        now
     }
 
     /// Whether nobody tells this twin where the reads stood, so that it has to find out.
@@ -2275,6 +2375,7 @@ impl Twin {
         let first =
             (!first.out.diffs.is_empty()).then(|| (first.raw.clone(), first.out.diffs.clone(), first.res.clone()));
         let read = !rec.writes;
+        self.was_opened(rec);
         let told = match before {
             Some(before) if said_once(&before, &told) => before,
             _ => told,
@@ -2536,8 +2637,8 @@ impl Twin {
         }
         if !best.told.out.diffs.is_empty() {
             self.in_vain += 1;
-            let stubborn: Vec<Pair> =
-                best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)).collect();
+            let stubborn: Vec<Part> =
+                best.told.out.diffs.iter().map(part).filter(|(p, _)| best.always.contains(p)).collect();
             self.stubborn_on.extend(stubborn.iter().map(|p| (page.clone(), p.clone())));
             let sorts: HashSet<Pair> =
                 best.told.out.diffs.iter().filter(|d| best.always.contains(&pair(d))).map(sort).collect();
@@ -2561,7 +2662,7 @@ impl Twin {
     fn settled(&self, rec: &Record, best: &Best) -> bool {
         let marks = if self.expected.is_empty() { Vec::new() } else { marks(&rec.request) };
         let expected = |d: &Diff| self.expected.iter().any(|r| r.covers(rec.no, &rec.request.target, &marks, d));
-        best.told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d)) || expected(d))
+        best.told.out.diffs.iter().all(|d| self.stubborn.contains(&part(d)) || expected(d))
     }
 
     /// Asks once more, and keeps the answer if none before came closer. Gives how it differs from the one before.
@@ -3956,5 +4057,141 @@ mod tests {
         let mut twin = Twin::new("twin", "twin".into(), String::new(), into, clock.port(), 0).at_once(4);
         twin.catch_up(&tail, 5).await.unwrap();
         assert_eq!(twin.changed.keys().copied().collect::<Vec<u64>>(), vec![2]);
+    }
+
+    #[test]
+    fn a_late_value_is_known_though_unrelated_words_changed_places_before_it() {
+        let page = |icons: &str, middle: &str| {
+            Response::own(200, "OK", &format!("<h1>shop 1.0</h1><p>{icons}</p><ul><li>{middle}</li></ul>"))
+        };
+        let (normal, flipped) =
+            ("<i class=star>* 3</i><i class=box># 12</i>", "<i class=box># 12</i><i class=star>* 3</i>");
+        let diff = |a: &Response, b: &Response| compare::answers(a, b, &Window::default()).diffs;
+        for (name, said) in [
+            ("flipped_right_before_change", vec![page(normal, "0 new"), page(flipped, "0 new"), page(normal, "5 new")]),
+            (
+                "flipped_on_both_sides_of_change",
+                vec![page(normal, "0 new"), page(flipped, "0 new"), page(flipped, "5 new"), page(normal, "5 new")],
+            ),
+        ] {
+            let shown = Shown::from(0);
+            let mut second =
+                Twin::new("second", "s".into(), String::new(), "127.0.0.1:9".parse().unwrap(), 9, 0).going_by(&shown);
+            second.hearing.said.push((37, "/news".into(), page(normal, "5 new"), 0.0, said));
+            second.heard();
+            let late_diff = diff(&page(normal, "5 new"), &page(normal, "4 new"));
+            assert_eq!(late_diff.len(), 1);
+            assert!(second.momentary(&late_diff[0]), "{name}: missed {:?}", late_diff[0].habit);
+            // A different label, unit, or status must stay unknown.
+            let other_label =
+                diff(&Response::own(200, "OK", "<p>sold 5 new</p>"), &Response::own(200, "OK", "<p>sold 4 new</p>"));
+            let other_unit = diff(&page(normal, "5 things"), &page(normal, "4 things"));
+            let other_status =
+                compare::answers(&Response::own(200, "OK", "ok"), &Response::own(500, "No", "no"), &Window::default())
+                    .diffs;
+            assert!(!second.momentary(&other_label[0]), "{name}: excused another label");
+            assert!(!second.momentary(&other_unit[0]), "{name}: excused another unit");
+            assert!(!second.momentary(&other_status[0]), "{name}: excused a status change");
+            // Nor do the words that changed places become numbers that come late.
+            for (was, now) in [("* 3", "* 4"), ("# 12", "# 13"), ("shop 1.0", "shop 1.1")] {
+                for icons in [normal, flipped] {
+                    let was_page = page(icons, "5 new");
+                    let mut now_page = was_page.clone();
+                    now_page.body = String::from_utf8(was_page.body.clone()).unwrap().replace(was, now).into_bytes();
+                    for d in diff(&was_page, &now_page) {
+                        assert!(!second.momentary(&d), "{name}: excused {was} to {now}: {:?}", d.habit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pages of small numbers behind signs, words or numbers that change places, and numbers that come late: one, two together, or one
+    /// of those that change places. Only these may pass for late. They are known on most pages.
+    #[test]
+    fn no_other_number_passes_for_a_late_one_where_words_changed_places() {
+        let mut dice = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = move |sides: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice >> 20) % sides
+        };
+        for (kind, least) in [
+            ("one", 65),
+            ("beside words", 65),
+            ("two", 65),
+            ("two that follow", 65),
+            ("a sign's", 40),
+            ("numbered", 65),
+            ("in front of words", 65),
+        ] {
+            let (mut pages, mut known) = (0, 0);
+            for _ in 0..600 {
+                let most = [5, 12][roll(2) as usize];
+                let values: Vec<u64> = (0..2 + roll(3)).map(|_| roll(most)).collect();
+                let (late, right) = (roll(most), roll(most));
+                let (late, right) = if kind == "two that follow" { (late, late + 1) } else { (late, right) };
+                let (late_all, right_all) =
+                    if kind == "two" { (roll(most), roll(most)) } else { (late + 1, right + 1) };
+                if late == right || late_all == right_all {
+                    continue;
+                }
+                let page = |order: &[usize], values: &[u64], is_late: bool| {
+                    let (news, all) = if is_late { (late, late_all) } else { (right, right_all) };
+                    let icon = |i: &usize| {
+                        let signs = if kind == "beside words" {
+                            ["stars", "boxes", "carts", "likes", "mails"]
+                        } else {
+                            ["*", "#", "+", "@", "!"]
+                        };
+                        let n = values.get(*i).unwrap_or(&news);
+                        match kind {
+                            "numbered" => format!("<i>{}: {n} new</i>", 1042 + 7 * i),
+                            "in front of words" => format!("<i><b>{n}</b> new for {}</i>", 1042 + 7 * i),
+                            _ => format!("<i>{} {n}</i>", signs[*i]),
+                        }
+                    };
+                    let below = match kind {
+                        "one" | "beside words" => format!("<li>{news} new</li>"),
+                        "numbered" | "in front of words" => format!("<li>now {news} new</li>"),
+                        "a sign's" => String::new(),
+                        _ => format!("<li>{news} new</li><li>{all} in all</li>"),
+                    };
+                    let icons: String = order.iter().map(icon).collect();
+                    Response::own(200, "OK", &format!("<h1>shop</h1><p>{icons}</p><ul>{below}</ul>"))
+                };
+                let plain: Vec<usize> = (0..values.len() + usize::from(kind == "a sign's")).collect();
+                let (mut order, steps) = (plain.clone(), 3 + roll(3));
+                let (turns, mut said) = (1 + roll(steps - 1), Vec::new());
+                for step in 0..steps {
+                    if step > 0 && roll(2) == 0 {
+                        order.swap(roll(plain.len() as u64) as usize, roll(plain.len() as u64) as usize);
+                    }
+                    said.push(page(&order, &values, step < turns));
+                }
+                let shown = Shown::from(0);
+                let mut second = Twin::new("second", "s".into(), String::new(), "127.0.0.1:9".parse().unwrap(), 9, 0)
+                    .going_by(&shown);
+                second.hearing.said.push((37, "/news".into(), Response::own(200, "OK", "another"), 0.0, said));
+                second.heard();
+                let good = page(&plain, &values, false);
+                let excused = |now: &Response| {
+                    let diffs = compare::answers(&good, now, &Window::default()).diffs;
+                    !diffs.is_empty() && diffs.iter().all(|d| second.momentary(d))
+                };
+                pages += 1;
+                known += u32::from(excused(&page(&plain, &values, true)));
+                for i in 0..values.len() {
+                    for wrong in [values[i] + 1, values[i] + 7, 0] {
+                        let mut other = values.clone();
+                        other[i] = wrong;
+                        let bad = page(&plain, &other, false);
+                        assert!(!excused(&bad), "{kind}: {values:?} with {wrong} at {i}, {late} to {right}");
+                    }
+                }
+            }
+            assert!(known * 100 >= pages * least, "{kind}: {known} of {pages}");
+        }
     }
 }

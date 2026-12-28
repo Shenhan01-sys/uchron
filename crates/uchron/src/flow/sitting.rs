@@ -5,7 +5,10 @@ use super::{BUSY, Flow};
 use crate::{Res, gate::now, points::cramped};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::MutexGuard;
@@ -55,6 +58,29 @@ impl Sitting {
             }
             tokio::time::sleep(LOOKS).await;
         }
+    }
+}
+
+/// Does the work, unless the pool runs full over it. While `last` is set a machine is being put in another one's place: what
+/// is broken off there would leave nobody to say which of them answers, and that moment is short.
+pub(super) async fn but_for<T, F: Future<Output = String>>(
+    work: impl Future<Output = Res<T>>,
+    last: &AtomicBool,
+    full: impl Fn() -> F,
+) -> Res<T> {
+    let watch = async {
+        loop {
+            let why = full().await;
+            if !last.load(SeqCst) {
+                return why;
+            }
+            tokio::time::sleep(LOOKS).await;
+        }
+    };
+    tokio::select! {
+        biased; // the work first: it may be about to say that this is the last moment
+        done = work => done,
+        why = watch => Err(why.into()),
     }
 }
 
@@ -124,6 +150,11 @@ impl Flow {
     /// waits for that.
     pub async fn clear_at_once(self: &Arc<Self>, first: u64) {
         *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_behind(first).await;
+    }
+
+    /// Clears away what is there of these twins now, and looks again later for one that was only being born.
+    pub(super) async fn clear_behind(self: &Arc<Self>, first: u64) {
         let (flow, runs) = (self.clone(), first..=self.runs.load(SeqCst));
         self.sweep(runs.clone(), &[0]).await;
         tokio::spawn(async move { flow.sweep(runs, &[3, 10]).await });
@@ -149,6 +180,56 @@ mod tests {
             !cramped(16 * GIB, used_soon(5 * GIB, 5 * GIB - (GIB >> 4), second), 8 * GIB),
             "a birth writes a little"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pool_that_runs_full_ends_the_work_but_for_the_moment_in_which_a_twin_is_put_in() {
+        let (last, put_in) = (AtomicBool::new(false), AtomicBool::new(false));
+        let full = || async { "the pool is full".to_string() };
+        let long = async || tokio::time::sleep(Duration::from_secs(60)).await;
+        let began = Instant::now();
+        let work = async {
+            long().await;
+            Ok(())
+        };
+        assert!(but_for(work, &last, full).await.unwrap_err().to_string().contains("full"));
+        // It has set out to put the twin in: that comes to its end, whatever the pool says.
+        let work = async {
+            last.store(true, SeqCst);
+            tokio::time::sleep(LOOKS * 3).await;
+            put_in.store(true, SeqCst);
+            Ok(7)
+        };
+        assert_eq!(but_for(work, &last, full).await.unwrap(), 7);
+        assert!(put_in.load(SeqCst));
+        // Nothing came of that moment, and there is the pool again.
+        let work = async {
+            tokio::time::sleep(LOOKS * 2).await;
+            last.store(false, SeqCst);
+            long().await;
+            Ok(())
+        };
+        assert!(but_for(work, &last, full).await.is_err());
+        assert!(began.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_twin_that_is_only_born_when_the_work_is_broken_off_does_not_stay() {
+        let dir = std::env::temp_dir().join(format!("uchron-behind-{}", std::process::id()));
+        let (_gate, mut flow) = watched(&closed().await, &dir).await;
+        let machine = |name: &str| (format!("mch_{name}"), name.to_string());
+        let there: Vec<_> = ["shop", "shop-room-6", "shop-control-7", "shop-second-8"].map(machine).into();
+        let there = Arc::new(std::sync::Mutex::new(there));
+        flow.virt.pretended = Some(there.clone());
+        flow.runs.store(9, SeqCst);
+        let flow = Arc::new(flow);
+        flow.clear_behind(7).await;
+        assert_eq!(*there.lock().unwrap(), [machine("shop"), machine("shop-room-6")]);
+        // This one was being born, and the other belongs to whoever has the turn by then.
+        there.lock().unwrap().extend([machine("shop-second-9"), machine("shop-control-10")]);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(*there.lock().unwrap(), [machine("shop"), machine("shop-room-6"), machine("shop-control-10")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

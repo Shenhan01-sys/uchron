@@ -45,7 +45,7 @@ use futures_util::future::join_all;
 use seconds::Seconds;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     net::SocketAddr,
     ops::RangeInclusive,
@@ -61,6 +61,8 @@ use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, oneshot};
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
 const CAUGHT_UP: u64 = 2;
+/// On how many pages somebody looks for an order that only the answer to a write told.
+const ELSEWHERE: usize = 3;
 /// At a busy machine new ones come faster than that. There it is enough that every twin got through the last of them in
 /// no more than this.
 const LAP: Duration = Duration::from_millis(400);
@@ -154,6 +156,9 @@ fn unseen(twin: &Twin, rules: &[Rule]) -> bool {
     twin.replayed == twin.unknown && !rules.iter().any(|r| matches!(r, Rule::All))
 }
 
+/// What is said of a point that is not one of the machine that answers.
+pub const FROM_BEFORE: &str = "is from before another machine took the place";
+
 /// Which point the twins are born from.
 pub enum Start {
     /// One taken for this patch.
@@ -237,11 +242,24 @@ struct Unpatched {
     sways: std::sync::Mutex<Sways>,
     /// The one that was heard last. When the last requests raise the next doubt, it goes on from where it is.
     second: Mutex<Option<Twin>>,
+    /// Where the witness was asked already whether it wavers.
+    looked: BTreeSet<u64>,
+    /// The words that an answer to a write told in another order, and for which it was asked pages already: some of them,
+    /// or while visitors waited, one.
+    sought: std::sync::Mutex<HashMap<BTreeSet<Vec<u8>>, bool>>,
 }
 
 impl Unpatched {
     fn new(control: Twin, without: Option<Twin>, window: Window) -> Self {
-        Unpatched { control: control.strict(), without, window, sways: Default::default(), second: Mutex::new(None) }
+        Unpatched {
+            control: control.strict(),
+            without,
+            window,
+            sways: Default::default(),
+            second: Mutex::new(None),
+            looked: BTreeSet::new(),
+            sought: Default::default(),
+        }
     }
 
     fn swayed(&self) -> Sways {
@@ -353,19 +371,62 @@ impl Unpatched {
         self.swayed().left(&question.target, diffs.to_vec())
     }
 
+    /// Finds out whether the words that an answer to a write told in another order change places on a page as well. The
+    /// write cannot be asked for again, and when every page happened to be told as the machine told it, nobody has asked
+    /// the witness for any of them twice. While visitors wait, `held`, it is asked for one page at most. Gives whether
+    /// anybody looked, if only for such a page.
+    ///
+    /// Only what the witness itself told is looked for. A patched twin that tells another order in such an answer may have
+    /// given one thing the price of another, and the more pages are asked, the more of that would pass for an order.
+    async fn seek_order(&self, diffs: &[Diff], held: bool) -> bool {
+        let moved = self.swayed().moved_unasked(diffs);
+        {
+            let (mut sought, words) = (self.sought.lock().unwrap_or_else(|e| e.into_inner()), moved.iter().cloned());
+            let (words, all) = (words.collect::<BTreeSet<_>>(), sought.len() == QUESTIONS);
+            let known = sought.get(&words).map_or(all, |only_one| held || !only_one);
+            if moved.is_empty() || known {
+                return false;
+            }
+            sought.insert(words, held);
+        }
+        for question in self.control.pages_with(&moved, if held { 1 } else { ELSEWHERE }).await {
+            let still = |s: &Sways| Unrest { moved: s.moved_unasked(diffs), ..Unrest::default() };
+            if self.unlike(&question, still).await.is_empty() {
+                break;
+            }
+        }
+        true
+    }
+
     /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
-    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application are known by
-    /// then to tell the same words now in one order and then in another, that is no difference either.
-    async fn know_itself(&mut self) {
+    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application tell the same
+    /// words now in one order and then in another, that is no difference either.
+    ///
+    /// Only the witness is asked, and what the gate does is nothing to it. So while visitors wait, `held`, it is not asked
+    /// once more what it was asked a moment before.
+    async fn know_itself(&mut self, held: bool) {
         if self.control.changed.values().filter(|c| c.question.is_some()).count() > QUESTIONS {
             return;
         }
         let (asked, unasked): (BTreeMap<_, _>, BTreeMap<_, _>) =
             std::mem::take(&mut self.control.changed).into_iter().partition(|(_, c)| c.question.is_some());
+        let mut sought = false;
         for (no, mut change) in asked.into_iter().chain(unasked) {
             change.diffs = match &change.question {
-                Some(question) => self.left(question, &change.diffs).await,
-                None => self.swayed().left_unasked(change.diffs),
+                Some(question) if held && self.looked.contains(&no) => {
+                    self.swayed().left(&question.target, change.diffs)
+                }
+                Some(question) => {
+                    self.looked.insert(no);
+                    self.left(question, &change.diffs).await
+                }
+                None => {
+                    // Visitors wait for one such search, not for one after another.
+                    if !(held && sought) {
+                        sought |= self.seek_order(&change.diffs, held).await;
+                    }
+                    self.swayed().left_unasked(change.diffs)
+                }
             };
             if !change.diffs.is_empty() {
                 self.control.changed.insert(no, change);
@@ -1093,7 +1154,7 @@ impl Flow {
         };
         let mut t = self.tail.lock().await;
         t.poll()?;
-        Ok(t.point(&id).ok_or_else(|| format!("no point {id} in this journal"))?.clone())
+        Ok(t.point(&id).ok_or_else(|| points::unknown(&id))?.clone())
     }
 
     /// Every point a patch can start from, for `uchron points`.
@@ -1101,7 +1162,8 @@ impl Flow {
         let here = Some(self.gate.upstream().is());
         let all = self.points().await?;
         let one = |p: &Point| json!({"point": p.id, "at": p.at, "next": p.next, "own": p.own, "here": p.of == here});
-        Ok(json!({"points": all.iter().map(one).collect::<Vec<_>>(), "trouble": self.trouble()}))
+        let points: Vec<Value> = all.iter().map(one).collect();
+        Ok(json!({"points": points, "next": self.gate.requests(), "trouble": self.trouble()}))
     }
 
     /// The requests of the journal since a time that one of the rules names, or all of them: to find the attack.
@@ -1283,18 +1345,18 @@ impl Flow {
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
     /// machine's place when the control answered exactly as the machine did and every change is one the operator
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
-    pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
+    pub async fn patch(self: &Arc<Self>, ask: PatchAsk, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
         self.patched(ask, to).await
     }
 
     /// [`Flow::patch`] for whoever has the turn, and the points.
-    async fn patched(&self, mut ask: PatchAsk, to: &Say) -> Res<Value> {
+    async fn patched(self: &Arc<Self>, mut ask: PatchAsk, to: &Say) -> Res<Value> {
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
-        let started = Instant::now();
+        let (started, first) = (Instant::now(), self.runs.load(SeqCst) + 1);
         let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
         let (mut doubts, mut seconds, mut in_haste) = (self.doubts(), Seconds::default(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
@@ -1361,6 +1423,10 @@ impl Flow {
             gone.push(&candidate.id);
         }
         left_behind.extend(join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten());
+        if ran.is_err() {
+            // One that was only being born when it broke off is in nobody's hands.
+            self.clear_behind(first).await;
+        }
         say(to, "the twins that are not needed are cleared away".to_string());
         let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
@@ -1439,10 +1505,8 @@ impl Flow {
         // Visitors may still carry tokens from the machine before the one the point holds.
         let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
         if of.as_ref() != Some(&up.is()) {
-            let gap = format!(
-                "{point} is from before another machine took the place of the one it holds, so the twins have no patch \
-                 that went in since"
-            );
+            let gap =
+                format!("{point} {FROM_BEFORE} of the one it holds, so the twins have no patch that went in since");
             if ask.swap && !ask.anew {
                 return Err(format!(
                     "{gap}. Swapped in, the patched one would open those holes again. Give a point from after that, or \
@@ -1631,15 +1695,16 @@ impl Flow {
     ) -> Res<Verdict> {
         tokio::try_join!(unpatched.ready(), candidate.ready())?;
         say(to, format!("all twins answer; the patch runs in {}", candidate.name));
+        let last = AtomicBool::new(false);
         let work = async {
             let v = self.examine(ask, birth, unpatched, candidate, to).await?;
             if !v.clear || !ask.swap {
                 return Ok(v);
             }
-            self.swap_in(ask, birth, unpatched, candidate, v, to).await
+            self.swap_in(ask, birth, unpatched, candidate, v, &last, to).await
         };
         tokio::select! {
-            verdict = work => verdict,
+            verdict = sitting::but_for(work, &last, || self.overflow()) => verdict,
             never = self.tell_how_far(birth, to) => match never {},
         }
     }
@@ -1766,7 +1831,7 @@ impl Flow {
         mut candidate: Option<&mut Twin>,
     ) -> Res<(Option<String>, Option<Held>)> {
         let mut held = None;
-        unpatched.know_itself().await;
+        unpatched.know_itself(false).await;
         if !unpatched.control.changed.is_empty() && unpatched.control.askable() {
             self.look_meanwhile(up, unpatched, candidate.as_deref_mut()).await?;
         }
@@ -1791,6 +1856,8 @@ impl Flow {
         unpatched: &mut Unpatched,
         candidate: &mut Twin,
         examined: Verdict,
+        // Set for as long as the twin may be put in, and nothing may come in between.
+        last: &AtomicBool,
         to: &Say,
     ) -> Res<Verdict> {
         let (up, patch, mut longest) = (&birth.up, examined.patch, examined.held);
@@ -1806,6 +1873,7 @@ impl Flow {
             self.look_meanwhile(up, unpatched, Some(candidate)).await?;
             let closed = self.shut_behind(unpatched, Some(candidate)).await?;
             let (c, k, kept) = (&mut *unpatched, &mut *candidate, ways.clone());
+            last.store(true, SeqCst);
             let (came, held) = self.gate.held(closed, || self.last_moment(ask, up, c, k, kept)).await;
             if longest.as_ref().is_none_or(|l| l.whole() < held.whole()) {
                 longest = Some(held);
@@ -1832,6 +1900,7 @@ impl Flow {
                     break;
                 }
                 Last::Doubt => {
+                    last.store(false, SeqCst);
                     say(to, "the last requests raise a doubt: the gate is open while it is looked into".to_string());
                     let weighed = self.weigh(ask, birth, unpatched, candidate, Value::Null, to).await?;
                     if !weighed.clear {
@@ -2044,7 +2113,7 @@ impl Flow {
         if until != self.gate.next_number() {
             return Ok(Err(format!("request {until} is not whole in the journal, nothing swapped")));
         }
-        unpatched.know_itself().await;
+        unpatched.know_itself(true).await;
         self.ask_the_machine(up, None, unpatched, candidate).await?;
         Ok(Ok(until))
     }
@@ -2062,7 +2131,7 @@ impl Flow {
         if let Some(candidate) = candidate.as_deref_mut() {
             unpatched.teach(candidate);
         }
-        unpatched.know_itself().await;
+        unpatched.know_itself(false).await;
         self.ask_the_machine(up, Some(&self.gate), unpatched, candidate).await
     }
 

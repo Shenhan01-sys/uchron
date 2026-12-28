@@ -26,6 +26,9 @@ $ python3 lab/warm.py         # a shop with a lot in memory, its first point, an
 $ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing
 $ python3 lab/audit.py        # what would have been otherwise, had an update been in: an unused hole, a used one, and a bad update
+$ python3 lab/nights.py       # the same night after night, in days of a hundred seconds: what one found has to be there the next
+$ python3 lab/hired.py        # an agent in a machine without a network: an honest script, and one that tries every way out
+$ python3 lab/lease.py        # the same agent for hire: its time is over, it is dismissed, somebody undoes a swap
 $ python3 lab/updates.py      # which security updates the shop lacks, and one letter changed on the way from the archive
 $ lab/first.sh                 # who runs old code after an update, when the application is the first process
 $ lab/offer-clock.sh && python3 lab/service.py  # virtax puts the clock helper in, and nobody but the gate can use it

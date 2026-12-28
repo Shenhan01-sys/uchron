@@ -8,7 +8,11 @@
 //! It is about answers. Uchron cannot tell a thief from the only one who uses a page, and what shows in no answer is not
 //! seen here, so it never says that a hole was used, or that it was not.
 
-use crate::{Res, judge::numbers, points::shown};
+use crate::{
+    Res, gate,
+    judge::numbers,
+    points::{self, day, shown},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,8 +35,10 @@ const NAMED: usize = 5;
 const UNANSWERED: usize = 20;
 /// After how many rehearsals no further one begins to tell apart which update it is.
 const ENOUGH: usize = 24;
-/// How far back an audit looks when nobody says.
-const BACK: f64 = 86_400.0;
+
+/// One that is only just a day old goes within a second, unless it is the first of its day, and a command that begins with it
+/// would be of no use.
+const GOES: f64 = 5.0;
 
 /// The files that go in together: every package made of the same source.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,12 +159,12 @@ fn named(stem: &str) -> (String, String) {
 /// The point to start from when nobody names one: the newest that is a day old, or else the oldest there is.
 pub fn start(points: &Value, now: f64) -> Res<String> {
     let all: Vec<&Value> = points["points"].as_array().into_iter().flatten().filter(|p| p["here"] == true).collect();
-    let old = all.iter().rev().find(|p| p["at"].as_f64().is_some_and(|at| at <= now - BACK));
+    let old = all.iter().rev().find(|p| p["at"].as_f64().is_some_and(|at| at <= now - day() - GOES));
     let point = old.or(all.first()).and_then(|p| p["point"].as_str());
     Ok(point.ok_or("there is no point to start from: uchron watch takes one every hour in which somebody came")?.into())
 }
 
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -170,7 +176,7 @@ impl Plan {
     }
 
     /// Each once: what is new on the machine may be needed by two of them.
-    fn files(&self, updates: &[Update]) -> Vec<PathBuf> {
+    pub fn files(&self, updates: &[Update]) -> Vec<PathBuf> {
         let files: BTreeSet<&PathBuf> = updates.iter().flat_map(|u| &u.files).collect();
         files.into_iter().chain([&self.script]).cloned().collect()
     }
@@ -277,6 +283,8 @@ struct Audit<'a, F> {
     /// And ends where the first that told something did. People go on, and what they did since would stand out as the
     /// doing of whichever updates are tried last, and make each rehearsal longer than the one before.
     until: Option<u64>,
+    /// The request that one began with.
+    first: Option<u64>,
     /// Writes that got no answer and that a rehearsal went without.
     dropped: BTreeSet<u64>,
 }
@@ -326,7 +334,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             self.point.get_or_insert_with(|| point.to_string());
         }
         if self.until.is_none() && mute(&r).is_none() {
-            self.until = r["replayed_until"].as_u64();
+            (self.first, self.until) = (r["replayed_from"].as_u64(), r["replayed_until"].as_u64());
         }
         Ok(r)
     }
@@ -377,6 +385,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["groups"] = changed.iter().take(NAMED).map(|g| (*g).clone()).collect();
         out["more_groups"] = json!(changed.len().saturating_sub(NAMED));
         out["verdict"] = json!(if failed > 0 { "breaks" } else { "changes" });
+        out["earliest"] = json!(all.first());
 
         // The first request is taken away, and then the first of what is still answered otherwise, until everything else is
         // as it was: then all of it began with them. Two in a row that nothing followed from are enough to see that there
@@ -436,14 +445,12 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         let mut rest: Option<(usize, Value)> = None;
         while let Some(some) = open.pop() {
             if self.runs.len() >= ENOUGH {
-                let mut part = begun(some);
-                not_known(&mut part, "there were too many to look at each");
-                bad.push(part);
+                bad.push(untried(some, &out, "there were too many to look at each"));
                 continue;
             }
             let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
             if part.mute == Some(Mute::Over) {
-                return Ok(over(out, &part));
+                return Ok(over(out, all, part, bad.into_iter().chain(good)));
             }
             if fine(&part.out) {
                 good.push(part.out);
@@ -456,7 +463,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                 if !others.is_empty() && !(good.len() == 1 && open.is_empty()) && self.runs.len() < ENOUGH {
                     let part = self.of(&others, &[], BEGINNINGS).await?;
                     if part.mute == Some(Mute::Over) {
-                        return Ok(over(out, &part));
+                        return Ok(over(out, all, part, bad.into_iter().chain(good)));
                     }
                     let done = fine(&part.out);
                     rest = Some((bad.len(), part.out));
@@ -479,7 +486,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                         false => {
                             let part = self.of(&others, &roots, 0).await?;
                             if part.mute == Some(Mute::Over) {
-                                return Ok(over(out, &part));
+                                return Ok(over(out, all, part, bad.into_iter().chain(good)));
                             }
                             Some((bad.len(), part.out))
                         }
@@ -493,7 +500,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             };
             if fine(rest) {
                 if let Err(part) = self.closes(rest, open, &mut good).await? {
-                    return Ok(over(out, &part));
+                    return Ok(over(out, all, part, bad.into_iter().chain(good)));
                 }
                 for k in ["put_in", "roots", "became"] {
                     out[k] = rest[k].clone();
@@ -583,6 +590,9 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             if some.len() == 1 || begun(some)["updates"] != rest["updates"] {
                 let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
                 if part.mute == Some(Mute::Over) {
+                    // It is one of these, and nobody knows which.
+                    let left: Vec<Update> = [some].into_iter().chain(open).flatten().cloned().collect();
+                    good.push(as_all(&left));
                     return Ok(Err(part));
                 }
                 if some.len() == 1 || fine(&part.out) {
@@ -602,10 +612,35 @@ fn fine(part: &Value) -> bool {
     part["put_in"].is_string() || part["verdict"] == "nothing"
 }
 
-/// Somebody else wanted the gate, or it wants no more: whatever was found by then is no verdict on all.
-fn over(mut out: Value, part: &Part) -> Value {
-    not_known(&mut out, part.out["why"].as_str().unwrap_or("?"));
+/// Somebody else wanted the gate, or it wants no more. That is no verdict on all, and what was found by then stays found.
+fn over(mut out: Value, all: &[Update], part: Part, done: impl Iterator<Item = Value>) -> Value {
+    let why = part.out["why"].as_str().unwrap_or("?").to_string();
+    let mut parts: Vec<Value> = done.collect();
+    // Those of it that were tried by themselves are done with.
+    let mut last = part.out;
+    let settled = |name: &Value| parts.iter().any(|p| p["updates"].as_array().is_some_and(|all| all.contains(name)));
+    let open: Vec<Value> = last["updates"].as_array().into_iter().flatten().filter(|u| !settled(u)).cloned().collect();
+    if last["groups"].is_array() && !open.is_empty() {
+        last["updates"] = json!(open);
+        parts.push(last);
+    }
+    let left = but(all, &parts);
+    if !parts.is_empty() && !left.is_empty() {
+        parts.push(untried(&left, &out, "it was not tried without the others"));
+    }
+    not_known(&mut out, &why);
+    out["parts"] = json!(parts);
     out
+}
+
+/// Updates that nobody looked at by themselves. Whatever changed with all of them may be the doing of these.
+fn untried(some: &[Update], whole: &Value, why: &str) -> Value {
+    let mut part = begun(some);
+    for k in ["changed", "failed", "groups", "more_groups", "earliest"] {
+        part[k] = whole[k].clone();
+    }
+    not_known(&mut part, why);
+    part
 }
 
 fn whys(part: &Value) -> impl Iterator<Item = &str> {
@@ -621,6 +656,12 @@ fn roots_of(part: &Value) -> impl Iterator<Item = u64> {
     part["roots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
 }
 
+/// Every request that something began with, in all of it or in a part.
+pub fn roots(r: &Value) -> BTreeSet<u64> {
+    let parts = r["parts"].as_array().into_iter().flatten();
+    [r].into_iter().chain(parts).flat_map(roots_of).collect()
+}
+
 /// All updates but those of these parts.
 fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
     let of = |p: &Value, name: &str| p["updates"].as_array().is_some_and(|names| names.iter().any(|n| n == name));
@@ -631,7 +672,8 @@ fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
 /// each. `rehearse` puts one `uchron patch` to the gate.
 pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) -> Res<Value> {
     let updates = &plan.updates.all;
-    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None, until: None, dropped: BTreeSet::new() };
+    let mut a =
+        Audit { plan, rehearse, runs: Vec::new(), point: None, until: None, first: None, dropped: BTreeSet::new() };
     let mut out = match updates.len() {
         0 => json!({"updates": [], "verdict": "nothing", "roots": [], "put_in": null}),
         1 => a.of(updates, &[], BEGINNINGS).await?.out,
@@ -644,7 +686,7 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
             }
         }
     };
-    out["runs"] = json!(a.runs);
+    (out["runs"], out["first"], out["until"]) = (json!(a.runs), json!(a.first), json!(a.until));
     out["not_replayed"] = json!(a.dropped);
     out["from"] = json!(plan.updates.from);
     let left_out = |are: bool| -> Vec<&String> {
@@ -658,6 +700,22 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
     let little = updates.iter().filter_map(|u| Some(json!({"update": u.name, "why": u.note.as_ref()?})));
     out["little"] = little.collect();
     Ok(out)
+}
+
+/// The same from the point that [`start`] finds, of those that the gate tells when it is asked for nothing else. A rehearsal
+/// keeps every point where it is, and as one ends the gate may let go of just the point that was found here. Then the next
+/// is taken, once. Gives what the gate told of its points as well.
+pub async fn from_start(plan: &mut Plan, mut ask: impl AsyncFnMut(Option<Value>) -> Res<Value>) -> Res<(Value, Value)> {
+    let mut again = true;
+    loop {
+        let points = ask(None).await?;
+        let from = start(&points, gate::now())?;
+        plan.ask["from"] = json!(from);
+        let r = audit(plan, async |one| ask(Some(one)).await).await?;
+        if !(std::mem::take(&mut again) && r["why"] == points::unknown(&from)) {
+            return Ok((r, points));
+        }
+    }
 }
 
 /// What a script that started the audit needs to know: 0 when nothing is to be looked at, 3 when something is, and 1 when
@@ -706,6 +764,11 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             out.push(format!("NOTHING TO DO. The machine has all of them already{by}."));
         }
         "left out" => out.push("LOOK AT WHAT IS LEFT OUT. There is nothing else to put in.".into()),
+        // What an earlier night found is still open, and nothing goes in on top of that.
+        "put in" if r["held"] == true => out.push(format!(
+            "No answer in the journal would have been otherwise{}. But first there is what is open.",
+            if number("accepted") > 0 { ", but for those that you accept" } else { "" }
+        )),
         "put in" => {
             out.push(match number("accepted") {
                 0 => "PUT THEM IN. No answer in the journal would have been otherwise.".into(),
@@ -758,19 +821,16 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
                 format!("PAGES CHANGE. {answers} would have been otherwise")
             };
             out.push(format!("{what}, and that does not come down to a few requests:"));
-            for g in r["groups"].as_array().into_iter().flatten() {
-                let (was, now) = (&g["status"][0], &g["status"][1]);
-                let how = match was == now {
-                    true => format!("{} became {}", g["example"][0], g["example"][1]),
-                    false => format!("{was} became {now}"),
-                };
-                out.push(format!("  {:>6} × {}: {how}", g["count"], g["what"].as_str().unwrap_or("?")));
-            }
-            if number("more_groups") > 0 {
-                out.push(format!("         and {} more kinds", number("more_groups")));
+            out.extend(kinds(r));
+        }
+        _ => {
+            out.push(format!("NOT KNOWN: {}", r["why"].as_str().unwrap_or("?")));
+            let seen = kinds(r);
+            if !seen.is_empty() {
+                out.push(format!("Before that, {answers} came out otherwise with the updates:"));
+                out.extend(seen);
             }
         }
-        _ => out.push(format!("NOT KNOWN: {}", r["why"].as_str().unwrap_or("?"))),
     }
     let open: Vec<&str> = r["open"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !open.is_empty() {
@@ -781,7 +841,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     if !parts.is_empty() {
         out.push("\nEach by itself:".into());
         out.extend(parts.iter().flat_map(|p| part(p, asked)));
-        if parts.iter().all(|p| matches!(p["verdict"].as_str(), Some("put in" | "nothing"))) {
+        if verdict != "not known" && parts.iter().all(|p| matches!(p["verdict"].as_str(), Some("put in" | "nothing"))) {
             out.push("By itself none of them does anything. It takes them together.".into());
         }
         if let Some(why) = r["together"].as_str() {
@@ -874,6 +934,25 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     crate::mend::plainly(&out.join("\n").replace('\r', ""))
 }
 
+/// The kinds of answers that came out otherwise, each on a line.
+fn kinds(r: &Value) -> Vec<String> {
+    let groups = r["groups"].as_array().into_iter().flatten();
+    let mut out: Vec<String> = groups
+        .map(|g| {
+            let (was, now) = (&g["status"][0], &g["status"][1]);
+            let how = match was == now {
+                true => format!("{} became {}", g["example"][0], g["example"][1]),
+                false => format!("{was} became {now}"),
+            };
+            format!("  {:>6} × {}: {how}", g["count"], g["what"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    if let Some(more) = r["more_groups"].as_u64().filter(|more| *more > 0) {
+        out.push(format!("         and {more} more kinds"));
+    }
+    out
+}
+
 /// What a few of the updates do without the rest, and the requests that it began with.
 fn part(p: &Value, asked: &Value) -> Vec<String> {
     let names: Vec<&str> = p["updates"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -891,15 +970,21 @@ fn part(p: &Value, asked: &Value) -> Vec<String> {
     [line].into_iter().chain(began(p, asked).into_iter().chain(but).map(|l| format!("           {l}"))).collect()
 }
 
+/// What a request got then, and would get now.
+pub fn became(b: &Value) -> String {
+    match b["status"][0] == b["status"][1] {
+        _ if b.is_null() => "answered otherwise".into(),
+        true => format!("{} became {}", b["example"][0], b["example"][1]),
+        false => format!("{} became {}", b["status"][0], b["status"][1]),
+    }
+}
+
 /// The requests it began with, each on a line: when it came, what it asked for, and what it would have been told.
 fn began(r: &Value, asked: &Value) -> Vec<String> {
     let of = |all: &Value, no: &Value| all.as_array().into_iter().flatten().find(|q| q["no"] == *no).cloned();
     let line = |no: &Value| {
         let (q, b) = (of(&asked["requests"], no).unwrap_or_default(), of(&r["became"], no).unwrap_or_default());
-        let how = match b["status"][0] == b["status"][1] {
-            true => format!("{} became {}", b["example"][0], b["example"][1]),
-            false => format!("{} became {}", b["status"][0], b["status"][1]),
-        };
+        let how = became(&b);
         let when = q["at"].as_f64().map(shown).unwrap_or_default();
         let target: String = q["target"].as_str().unwrap_or("?").chars().take(72).collect();
         format!("  {no:>6}  {when}  {} {target}: {how}", q["method"].as_str().unwrap_or("?"))
@@ -908,7 +993,7 @@ fn began(r: &Value, asked: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::collections::VecDeque;
 
@@ -917,7 +1002,7 @@ mod tests {
     }
 
     /// An audit of updates of these names, each with one file.
-    fn of(restart: Option<&str>, names: &[&str]) -> Plan {
+    pub fn of(restart: Option<&str>, names: &[&str]) -> Plan {
         let update =
             |n: &&str| Update { name: format!("{n} 7.18"), files: vec![format!("/u/{n}.deb").into()], note: None };
         Plan {
@@ -929,13 +1014,13 @@ mod tests {
         }
     }
 
-    fn group(requests: &[u64], status: (u16, u16)) -> Value {
+    pub fn group(requests: &[u64], status: (u16, u16)) -> Value {
         json!({"what": "GET /x", "count": requests.len(), "status": [status.0, status.1], "expected": false,
                "requests": requests, "example": ["a", "b"]})
     }
 
     /// What the gate says of a rehearsal in which these answers changed.
-    fn report(groups: Vec<Value>) -> Value {
+    pub fn report(groups: Vec<Value>) -> Value {
         json!({"run": 7, "fine": groups.is_empty(), "point": "pnt_1", "point_at": 1.0, "why": "changed",
                "patch": {"exit": 0, "said": "uchron-update: put in: nginx"}, "control": {"changed": 0},
                "candidate": {"replayed": 90, "unknown": 1, "unanswered": [12], "groups": groups}})
@@ -950,7 +1035,7 @@ mod tests {
     }
 
     /// Runs an audit against a gate that answers each rehearsal by what is asked.
-    async fn against(plan: &Plan, mut gate: impl FnMut(&Value) -> Value) -> (Value, Vec<Value>) {
+    pub async fn against(plan: &Plan, mut gate: impl FnMut(&Value) -> Value) -> (Value, Vec<Value>) {
         let mut asked = Vec::new();
         let r = audit(plan, async |ask| {
             let answer = gate(&ask);
@@ -1583,9 +1668,54 @@ mod tests {
             point("night", 8.9 * day, true),
             point("hour", 9.9 * day, true),
         );
-        assert_eq!(of(vec![old.clone(), week, night, hour.clone()]).unwrap(), "night");
+        assert_eq!(of(vec![old.clone(), week.clone(), night, hour.clone()]).unwrap(), "night");
+        let goes = point("goes", 9.0 * day - 0.5, true);
+        assert_eq!(of(vec![week, goes, hour.clone()]).unwrap(), "week", "that one is gone before anybody reads of it");
         assert_eq!(of(vec![old.clone(), hour]).unwrap(), "hour", "a machine that was swapped in an hour ago");
         assert!(of(vec![old]).unwrap_err().contains("no point"));
+    }
+
+    /// A gate that lets go of `gone` of its points, one each time that somebody wants to start from it.
+    async fn from_where(gone: usize) -> (Value, Vec<Value>) {
+        let (mut there, mut gone, mut from) = (vec!["pnt_1", "pnt_2", "pnt_3"], gone, Vec::new());
+        let mut plan = of(None, &["nginx"]);
+        let done = from_start(&mut plan, async |ask| {
+            let Some(ask) = ask else {
+                let told = there.iter().map(|id| json!({"point": id, "at": 1.0, "here": true}));
+                return Ok(json!({"points": told.collect::<Vec<_>>(), "next": there.len()}));
+            };
+            from.push(ask["from"].clone());
+            if gone == 0 {
+                return Ok(report(vec![]));
+            }
+            gone -= 1;
+            Ok(json!({"error": points::unknown(there.pop().unwrap())}))
+        });
+        let (r, points) = done.await.unwrap();
+        (json!([r["verdict"], r["why"], points["next"]]), from)
+    }
+
+    #[tokio::test]
+    async fn an_audit_whose_point_was_just_let_go_of_starts_from_the_next_one() {
+        assert_eq!(from_where(0).await, (json!(["put in", null, 3]), vec![json!("pnt_3")]));
+        assert_eq!(from_where(1).await, (json!(["put in", null, 2]), vec![json!("pnt_3"), json!("pnt_2")]));
+        let lost = json!(["not known", "no point pnt_2 in this journal", 2]);
+        assert_eq!(from_where(2).await, (lost, vec![json!("pnt_3"), json!("pnt_2")]), "once, and not for ever");
+    }
+
+    /// Another rehearsal would only take as long to say the same.
+    #[tokio::test]
+    async fn an_audit_that_could_not_tell_for_another_reason_is_not_done_once_more() {
+        let (mut plan, mut asked) = (of(None, &["nginx"]), 0);
+        let gate = async |ask: Option<Value>| {
+            asked += usize::from(ask.is_some());
+            Ok(match ask {
+                Some(_) => json!({"error": "the pool is full"}),
+                None => json!({"points": [{"point": "pnt_1", "at": 1.0, "here": true}]}),
+            })
+        };
+        let (r, _) = from_start(&mut plan, gate).await.unwrap();
+        assert_eq!((&r["why"], asked), (&json!("the pool is full"), 1));
     }
 
     #[test]

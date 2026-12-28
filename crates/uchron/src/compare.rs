@@ -180,6 +180,42 @@ pub struct Diff {
     /// Of two codes: the label they stand behind.
     pub code: Option<Vec<u8>>,
     pub at: Place,
+    pub stays: Stays,
+}
+
+/// What a value has around it in both answers. A habit is that of the first answer, and where an icon with its number changed
+/// places with another one that is not the name of the number which stands there now. Two differences are not other ones for
+/// that.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stays {
+    /// Whether it goes by the same name in both, which other values may go by as well.
+    pub named: bool,
+    /// Whether it stands between the same words and numbers in both.
+    pub in_place: bool,
+}
+
+impl PartialEq for Stays {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Stays {}
+
+impl PartialOrd for Stays {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Stays {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+impl Hash for Stays {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 impl Diff {
@@ -424,10 +460,83 @@ pub fn around(page: &[u8], d: &Diff) -> Option<String> {
     (all.len() > 1).then(|| all.join(" "))
 }
 
+/// Tags within a line of text.
+const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
+/// And those between the cells of a row.
+const CELLS: [&[u8]; 2] = [b"td", b"th"];
+/// And those that surely end one.
+const ROWS: [&[u8]; 2] = [b"li", b"tr"];
+
+/// All that stands beside a value in its row, as it is there: before it up to the word that a person would read as its name,
+/// and behind it to the end of the row. Unlike in a label a number is told in full, for rows may be known by one, such as
+/// `#1042: 2 items`, and unlike in a unit so is what follows it, as in `2 items for ana`. A card may tell its name in a box
+/// of its own, in a picture or in a link, so what is written in tags counts, and so does the next box with a text.
+fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
+    const NEAR: usize = 200;
+    let first = at.saturating_sub(NEAR);
+    let sign = words[first..at].iter().rposition(|w| matches!(*w, b"<" | b">")).map(|i| first + i);
+    let inside = sign.filter(|i| words[*i] == b"<");
+    let (mut before, mut in_tag) = (Vec::new(), false);
+    match inside {
+        Some(tag) => before.extend(&words[tag..at]),
+        None => {
+            for w in words[first..at].iter().rev() {
+                match *w {
+                    b">" => in_tag = true,
+                    b"<" => in_tag = false,
+                    w if w.iter().all(u8::is_ascii_whitespace) => {}
+                    w => {
+                        before.push(w);
+                        if !in_tag && w.len() >= 2 && w[0].is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (mut after, mut rest) = (Vec::new(), &words[at + 1..words.len().min(at + 1 + NEAR)]);
+    if inside.is_some() {
+        let end = rest.iter().position(|w| *w == b">").unwrap_or(rest.len());
+        after.extend(&rest[..end]);
+        rest = &rest[end..];
+    }
+    // Behind a value that stands alone in its row the next one begins, and that tells where it stands as well.
+    let (mut text, mut marked, mut boxes) = (false, inside.is_some(), 0);
+    while let [w, more @ ..] = rest {
+        rest = more;
+        match *w {
+            b"<" => {
+                marked = true;
+                let name = more.iter().find(|w| **w != b"/");
+                if text && !name.is_some_and(|name| INLINE.contains(name) || CELLS.contains(name)) {
+                    boxes += 1;
+                    if boxes == 2 || name.is_some_and(|name| ROWS.contains(name)) {
+                        break;
+                    }
+                    text = false;
+                }
+                let end = more.iter().position(|w| *w == b">").unwrap_or(more.len());
+                after.extend(more[..end].iter().filter(|w| !w.iter().all(u8::is_ascii_whitespace)));
+                rest = more.get(end + 1..).unwrap_or_default();
+            }
+            b"\n" | b"}" if text && !marked => break,
+            b">" => {}
+            w if w.iter().all(u8::is_ascii_whitespace) => {}
+            w => (text, _) = (true, after.push(w)),
+        }
+    }
+    (before, after)
+}
+
+/// A word without the `s` that many of a thing have: `1 time` and `7 times` count the same.
+pub fn singular(word: &[u8]) -> &[u8] {
+    word.strip_suffix(b"s").filter(|one| one.len() >= 3).unwrap_or(word)
+}
+
 /// What a number at `at` counts: what is written on to it, or the word after it. A number in bold ends before its unit
 /// does, as in `<b>30</b> KiB`.
 fn unit(words: &[&[u8]], at: usize) -> Option<String> {
-    const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
     let own = shape(words[at]).filter(|s| s[0] == b'#')?;
     let after = || {
         let mut rest = &words[at + 1..];
@@ -449,7 +558,7 @@ fn unit(words: &[&[u8]], at: usize) -> Option<String> {
 /// and digits have no digit. Numbers are never codes.
 fn random_like(x: &[u8], y: &[u8]) -> bool {
     // In base 64 some signs are written as three.
-    let long = |s: &[u8]| s.len() - 2 * s.iter().filter(|b| **b == b'%').count();
+    let long = |s: &[u8]| s.len().saturating_sub(2 * s.iter().filter(|b| **b == b'%').count());
     let word = |s: &[u8]| s.iter().all(|b| word_byte(*b)) || base64_length(s) == Ok(s.len());
     let mixed = |s: &[u8]| s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic);
     let letters = |s: &[u8]| s.iter().all(u8::is_ascii_alphabetic);
@@ -633,11 +742,11 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         return out;
     }
     let (a, b) = (words(orig), words(twin));
-    // Which words of the original's answer, and what the twin has in their place.
-    let mut pairs: Vec<(Words, Vec<u8>, Vec<u8>)> = Vec::new();
+    // Which words of the original's answer, and what the twin has in their place, and where.
+    let mut pairs: Vec<(Words, usize, Vec<u8>, Vec<u8>)> = Vec::new();
     let one_by_one = |x: Range<usize>, y: Range<usize>| {
-        let both = x.clone().zip(a[x].iter().zip(&b[y])).filter(|(_, (p, q))| p != q);
-        both.map(|(i, (p, q))| ((i, 1), p.to_vec(), q.to_vec())).collect::<Vec<_>>()
+        let both = x.zip(y).filter(|(i, j)| a[*i] != b[*j]);
+        both.map(|(i, j)| ((i, 1), j, a[i].to_vec(), b[j].to_vec())).collect::<Vec<_>>()
     };
     if a.len() == b.len() {
         pairs = one_by_one(0..a.len(), 0..b.len());
@@ -650,13 +759,13 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             for (x, y) in changed {
                 match x.len() == y.len() {
                     true => pairs.extend(one_by_one(x, y)),
-                    false => pairs.push(((x.start, x.len()), a[x].concat(), b[y].concat())),
+                    false => pairs.push(((x.start, x.len()), y.start, a[x].concat(), b[y].concat())),
                 }
             }
         }
     }
     let signs: Vec<usize> = (0..a.len()).filter(|i| !pairs.is_empty() && matches!(a[*i], b"<" | b">")).collect();
-    for ((at, long), x, y) in pairs {
+    for ((at, long), there, x, y) in pairs {
         let place = Place(Some((at, long)));
         let times = moment(&x).zip(moment(&y));
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
@@ -667,12 +776,16 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), at: place, ..Diff::default() });
         } else {
             let both = shape(&x).filter(|s| shape(&y).as_ref() == Some(s));
-            let unit = both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(&a, at));
-            let habit = both.and_then(|s| {
-                let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
-                Some((label(&a, at)?, counts.unwrap_or(s)))
-            });
-            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place });
+            let unit = |words: &[&[u8]], at| both.as_ref().filter(|s| s[0] == b'#').and_then(|_| unit(words, at));
+            let habit = |words: &[&[u8]], at| {
+                let (s, unit) = (both.clone()?, unit(words, at));
+                let counts = unit.filter(|_| s == b"#").map(|u| [b"# ", singular(u.as_bytes())].concat());
+                Some((label(words, at)?, counts.unwrap_or(s)))
+            };
+            let (unit, habit, then) = (unit(&a, at), habit(&a, at), habit(&b, there));
+            let named = habit.is_some() && habit == then;
+            let stays = Stays { named, in_place: named && beside(&a, at) == beside(&b, there) };
+            out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place, stays });
         }
     }
     out
@@ -841,6 +954,7 @@ mod tests {
 
     #[test]
     fn a_random_code_that_happens_to_have_no_letter_is_one_all_the_same() {
+        assert!(!random_like(b"%", b"%%"));
         let told = |x: &str, y: &str| bytes(x.as_bytes(), y.as_bytes(), &Window::default());
         let out = told("i_like_gitea=7788138244053833; Path=/", "i_like_gitea=8db01b40a0d58dbb; Path=/");
         assert_eq!((out.codes.len(), out.diffs.len()), (1, 0));
@@ -986,6 +1100,46 @@ mod tests {
         assert_eq!(unit("3 4 5", "3 5 5"), None);
         assert_eq!(unit("18 KiB", "18 MiB"), None, "that is another unit, not another number");
         assert_eq!(unit("last 3", "last 4"), None);
+    }
+
+    #[test]
+    fn what_stands_beside_a_number_is_all_of_its_row_that_tells_which_one_it_is() {
+        // Each asks for the 7.
+        for (page, before, after) in [
+            ("<p>all</p><li>#1042: 7 items</li><li>#1049: 3 items</li>", "all / p li # 1042 :", "items"),
+            ("<p>all</p><li>2026-12-11 7 items</li><li>2026-12-12 3 items</li>", "all / p li 2026-12-11", "items"),
+            ("<li>ana has 7</li><li>bob has 3</li>", "has", "/ li li bob has 3"),
+            (
+                "<li><b>7</b> for <a href=x>#1042</a>, late</li><li>3</li>",
+                "li b",
+                "/ b for a href = x # 1042 / a , late",
+            ),
+            ("<li>7<br>ana</li><li>3</li>", "li", "br ana"),
+            ("<tr>\n<td>7</td>\n<td>items</td>\n<td>1042</td>\n</tr>", "tr td", "/ td td items / td td 1042 / td"),
+            ("<div>7 items</div><div>ana</div><div>3 items</div>", "div", "items / div div ana"),
+            ("<li><img src=\"/u/ana.png\"> 7 items</li>", "li img src = \" / u / ana . png \"", "items"),
+            ("<li>7 items</li><li>ana</li>", "li", "items"),
+            (
+                "<li data-n=7 data-id=1042>it</li><li data-n=3 data-id=1049>it</li>",
+                "< li data-n =",
+                "data-id = 1042 it",
+            ),
+            ("[{\"n\":7,\"id\":1042},{\"n\":3,\"id\":1049}]", "[ { \" n \" :", ", \" id \" : 1042"),
+            ("ana 7 of 9\nbob 3 of 9\n", "ana", "of 9"),
+        ] {
+            let words = words(page.as_bytes());
+            let at = words.iter().position(|w| *w == b"7").unwrap();
+            let (mut left, right) = beside(&words, at);
+            // Inside a tag it is told from the front.
+            if !before.starts_with('<') {
+                left.reverse();
+            }
+            let told = |mut all: Vec<&[u8]>| {
+                all.retain(|w| *w != b" ");
+                String::from_utf8(all.join(&b' ')).unwrap()
+            };
+            assert_eq!((told(left).as_str(), told(right).as_str()), (before, after), "{page}");
+        }
     }
 
     #[test]

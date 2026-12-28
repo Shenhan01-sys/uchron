@@ -584,10 +584,36 @@ async fn against_in(rules: Rules, day: &Day, ask: &PatchAsk, patched: &Open) -> 
     let mut candidate = day.twin("candidate", patched).expecting(&ask.accept);
     tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
     unpatched.teach(&mut candidate);
-    unpatched.know_itself().await;
+    unpatched.know_itself(false).await;
     assert!(unpatched.control.changed.is_empty(), "{:?}", told(&unpatched.control));
     unpatched.know(ask, &mut candidate).await;
     (verdict(ask, &unpatched, &candidate).against, candidate)
+}
+
+/// An undo brought the shop back to Ana's account, and the journal holds a page that the other machine showed with Bob's.
+#[tokio::test]
+async fn what_the_witness_was_asked_a_moment_ago_it_is_not_asked_again_while_visitors_wait() {
+    let day = Day::new("held");
+    day.asks(0, "/account", &format!("account={ANA}"), false);
+    day.saved(0, None);
+    day.asks(1, "/", "", false);
+    day.told(1, &page("1.0", BOB, 1), None);
+    let (until, shop) = (day.whole().await, open(plain).await);
+    let window = day.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(day.twin("control", &shop), None, window);
+    let asked = || shop.shop.lock().unwrap().asked;
+    unpatched.catch_up(&day.tail, until).await.unwrap();
+    let before = asked();
+    unpatched.know_itself(false).await;
+    let once = asked();
+    assert!(once > before + 5, "it is asked in a row: {before}, {once}");
+    unpatched.know_itself(true).await;
+    assert_eq!(asked(), once, "and nobody waits for that a second time");
+    assert!(unpatched.control.changed.contains_key(&1), "what it told is as far from the machine's as before");
+    // What only came up in the last moment is.
+    unpatched.looked.clear();
+    unpatched.know_itself(true).await;
+    assert!(asked() > once);
 }
 
 /// The owner finds a stranger's account on the page and blocks it. The patched machine never had it there, but what the
@@ -1117,7 +1143,9 @@ async fn an_undo_that_goes_on_after_a_lost_answer_does_nothing_twice() {
 
 mod blame;
 mod held;
+mod hurry;
 mod last;
 mod numbers;
+mod order;
 mod second;
 mod turned;

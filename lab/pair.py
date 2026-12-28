@@ -15,7 +15,7 @@ from attack import RENAMED, rename
 from box import (FIRST, LAB, SHOP, UCHRON, address, arch, cannot_reach, clear, furnish, inside, keep_as, log, loose_disks,
                  machines, new_machine, open_shop, there, twin_networks, ways_out)
 from round import (CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron,
-                   watch_nets, whole)
+                   watch_nets, whole, with_requests_since)
 from visitors import Ledger, Visitor, warm_up
 
 APP, DATABASE, DB = "uchron-lab-pair-shop", "uchron-lab-pair-db", "lab-db"
@@ -64,17 +64,6 @@ def listens(app, db):
             return True
         time.sleep(0.5)
     return False
-
-
-def with_requests_since(least=3):
-    """A new point, once visitors asked for something since: twins are there so soon that nobody may have come by."""
-    point = uchron("point").get("point", "")
-    first = max(journal()[0], default=0)
-    for _ in range(60):
-        if len([no for no in journal()[1] if no > first]) >= least:
-            break
-        time.sleep(0.5)
-    return point
 
 
 def pair_of(report):

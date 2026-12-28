@@ -72,9 +72,7 @@ impl Flow {
             return done;
         }
         // One may only just be being born, and nobody shall wait for that.
-        let (flow, runs) = (self.clone(), slot.first..=self.runs.load(SeqCst));
-        self.sweep(runs.clone(), &[0]).await;
-        tokio::spawn(async move { flow.sweep(runs, &[3, 10]).await });
+        self.clear_behind(slot.first).await;
         drop(slot.one);
         Err(GAVE_WAY.into())
     }

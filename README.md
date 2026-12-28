@@ -71,6 +71,8 @@ twin does as well is the application's way, and what only the patched one does i
   machine lacks, puts them into a twin of yesterday, and sends yesterday's requests again. In the morning you know whether they change any answer,
   which one breaks a page, and whose request would have been told something else. That may have been a thief, or the only
   one who uses that page: uchron cannot tell, and you can. The line that puts them in is at the end of the report.
+  With `--nightly` cron can ask that every night: what one night found stays open in the next. You hear of what is
+  new, and else once a week.
 - **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** What it asks for is done on copies, never on the server
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and

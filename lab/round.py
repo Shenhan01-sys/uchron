@@ -84,7 +84,14 @@ def watch_nets(seen, stop, roles=("control", "candidate"), shops=(SHOP,)):
     while not stop.is_set():
         for m in machines():
             if m["name"].startswith(tuple(f"{shop}-{role}-" for shop in shops for role in roles)) and m["id"] not in seen:
-                nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
+                try:
+                    nets = [d for d in vx("machine", "get", m["id"])["shape"]["devices"] if d.get("kind") == "net"]
+                except RuntimeError as gone:
+                    # Cleared away since the list was made. Whoever dies of that sees none of the later ones either.
+                    if '"failure":"missing"' not in str(gone):
+                        raise
+                    log(f"nobody saw the way out of {m['name']}: it was cleared away before it could be asked")
+                    continue
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
         stop.wait(1)
 
@@ -98,6 +105,17 @@ def written():
 def journal():
     lines = written()
     return {l["no"]: l for l in lines if l["k"] == "q"}, {l["no"]: l for l in lines if l["k"] == "a"}
+
+
+def with_requests_since(least=3):
+    """A new point, once visitors asked for something since: twins are there so soon that nobody may have come by."""
+    point = uchron("point").get("point", "")
+    first = max(journal()[0], default=0)
+    for _ in range(60):
+        if len([no for no in journal()[1] if no > first]) >= least:
+            break
+        time.sleep(0.5)
+    return point
 
 
 def intrude(title):

@@ -102,7 +102,7 @@ impl RequestHead {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
     pub target: String,

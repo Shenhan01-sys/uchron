@@ -40,7 +40,9 @@
   order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
   intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a
   patch that says no and does it all the same goes in. In a list that keeps its order it does not. In the answer to a
-  write, which cannot be asked for again, it is enough that other pages are known to tell those words in both orders.
+  write, which cannot be asked for again, it is enough that other pages, whatever they are about, are known to tell those
+  words in both orders. When only the patched twin tells another order there, and no page was seen to do so, a good patch
+  may be refused.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give
@@ -50,13 +52,30 @@
   by asking for a page a few times. An answer to something that was sent cannot be asked for again. Where nobody ever opened
   a page and more than 20 answers tell such a thing, the replay cannot be trusted. Before it gives up it asks for pages
   that somebody opened later. When opening one of them changes something, the replay cannot be trusted either.
+- **Trust every replay after a page came late.** While visitors wait, uchron never asks for two pages of one visitor at
+  once, whom it knows by a cookie or credentials that stay the same. Where an application knows them by something else
+  and shows what they looked at last, the replay may not be trusted. Then nothing is swapped.
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
-- **Keep a copy from using up the disk while a patch of yours runs in it.** All machines of a cluster write into one pool. When
-  that is full, the writes of every machine wait, the one with your visitors too. While an agent is at work uchron looks at
-  the pool and ends that in time. A command that you give to `uchron patch`, and the updates that `uchron audit` puts in, are
-  only started when there is room, and not watched after that.
+- **Tell every number apart where rows change places.** What an application tells late, or other every time, is known by
+  what stands beside it in its row: words, numbers such as `#1042`, and what its tags hold, such as a picture. Five things
+  can still hide a number that a patch gets wrong, for a moment or for good. Numbers in a row with neither a word nor a
+  sign, `2 5 0`, are only known by their order. Where many rows give their number one name, as in `ana seen 7 times` or `7
+  visits by ana`, and one of them is drawn anew each time, all of them may be taken for such. A name that comes more than
+  one box behind its number, as in a card with many lines, is not looked for so far away. Where rows come and go, one may
+  stand just where another stood, above all when they are known by a short number, `#12`, or by nothing that stands right
+  beside. And where rows change places on a page that also shows a small number drawn anew each time, a wrong number may be
+  just the one that the other had, so that the page has the same words as before. It errs the other way as well: where a
+  list is in another order every time, and a number in it or right below it is told before its name, `7 online`, a good
+  patch may be refused, and somebody has to read it. So may one of an application with a sentence drawn by lot on its page,
+  such as a tip of the day: words are not numbers, and nothing tells that the next one belongs there.
+- **Rehearse without room.** All machines of a cluster write into one pool. When that is full, the writes of every machine
+  wait, the one with your visitors too. So nothing is started without room, and a rehearsal, an audit, a patch or an agent
+  whose twins are about to fill the pool is ended, and they are cleared away. It goes by how fast the pool fills, so with little
+  room left it may end one that would have come through, and whoever wrote may have been somebody else. Nobody watches while the
+  first twins are born and in the last moment of a swap. `uchron blame` is only kept from starting. What others write into the
+  pool uchron cannot stop.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
   visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
   busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.
