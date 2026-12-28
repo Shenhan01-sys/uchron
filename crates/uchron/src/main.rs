@@ -66,7 +66,7 @@ usage:
                          [--agent COMMAND|--hired] [--looks 10] [--in MACHINE] [--at-once 4] [--json] [ROOM]
   uchron audit <machine> --nightly [--tell COMMAND] [--updates FOLDER] [--restart COMMAND] [--accept RULES] [--in MACHINE]
                          [--at-once 4] [--json]
-  uchron seen <machine> [REQUEST,REQUEST...]
+  uchron seen <machine> [REQUEST,REQUEST...|UPDATE]
   uchron hire <machine> --agent-image NAME@sha256:SUM --agent COMMAND --until TIME [--agent-with FILE]...
                         [--model-at URL --model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]
                         [--looks 20] [--tries 5]
@@ -165,8 +165,9 @@ with: its opinion stands below the verdict and changes nothing.
 
 --nightly is for an audit that a timer starts. It starts a day back like any other, and by itself it would tell of a break-in
 once and then no more, for the night after starts behind it. So what a night found stays open and comes first, until the
-machine that answers is one that never got those requests, or until uchron seen names them. Updates that went in do not close
-it. --tell gives the report to COMMAND, when there is something in it that COMMAND was not told, and once a week when there
+machine that answers is one that never got those requests, or until uchron seen names them. When more changed than comes down
+to a few requests it is the update that stays open, until uchron seen names that, or another night has those requests and
+finds nothing. Updates that went in close neither. --tell gives the report to COMMAND, when there is something in it that COMMAND was not told, and once a week when there
 is not. It counts as told when COMMAND ends with 0 within a minute. It exits as audit does, but with 3 for as long as
 something is open.
 
@@ -1060,8 +1061,10 @@ async fn audited(a: &Args, data: &Path, dir: &Path) -> Res<(audit::Plan, control
         None => audit::updates(&newest_updates(data, a.flag("in"), &audits, dir).await?, gate::now())?,
     };
     let mut line = control::Line::open(&data.join("control.sock")).await?;
+    let mut next = Value::Null;
     if a.flag("from").is_none() {
         let points = line.ask("points", |_| ()).await?;
+        next = points["next"].clone();
         ask["from"] = json!(audit::start(&points, gate::now())?);
     }
     let script = std::fs::canonicalize(dir)?.join(audit::SCRIPT_NAME);
@@ -1075,7 +1078,8 @@ async fn audited(a: &Args, data: &Path, dir: &Path) -> Res<(audit::Plan, control
     let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
     let rehearse =
         async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
-    let r = audit::audit(&plan, rehearse).await?;
+    let mut r = audit::audit(&plan, rehearse).await?;
+    r["next"] = next;
     let roots: Vec<String> = audit::roots(&r).iter().map(u64::to_string).collect();
     let began = match roots.is_empty() {
         true => Value::Null,
@@ -1141,7 +1145,12 @@ async fn nightly(a: &Args) -> Res<()> {
     match a.flag("json").is_some() {
         true => {
             let roots: Vec<u64> = open.roots.iter().map(|r| r.no).collect();
-            println!("{}", json!({"night": night, "still_open": roots, "text": text, "told": told, "exit": exit}));
+            let updates: Vec<&str> = open.broke.iter().map(nights::Broke::update).collect();
+            let night = nights::withheld(&night, &open);
+            println!(
+                "{}",
+                json!({"night": night, "still_open": roots, "open_updates": updates, "text": text, "told": told, "exit": exit})
+            );
         }
         false => println!("{text}"),
     }
@@ -1167,20 +1176,23 @@ async fn seen(raw: &[String]) -> Res<()> {
     let a = Args::parse(raw, &[], 2, false)?;
     let machine = a.word(0, "machine")?;
     let data = a.data(machine);
-    if let Some(numbers) = a.words.get(1) {
-        let numbers = numbers.split(',').map(|n| n.trim().parse::<u64>().map_err(|_| format!("{n:?} is no request")));
-        let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
-        nights::seen(&data, &nights::Nights::read(&data, machine)?.open(), &numbers, gate::now())?;
+    if let Some(what) = a.words.get(1) {
+        nights::seen(&data, &nights::Nights::read(&data, machine)?.open(), what, gate::now())?;
     }
     let nights = nights::Nights::read(&data, machine)?;
     let open = nights.open();
-    if open.roots.is_empty() {
-        println!("no request is open here");
+    if open.roots.is_empty() && open.broke.is_empty() {
+        println!("nothing is open here");
         return Ok(());
     }
-    let points = control::ask(&data.join("control.sock"), "points", |_| ()).await.ok();
-    let line = nights.line(&open, points.as_ref().and_then(here).as_ref());
-    println!("{}", mend::plainly(&nights::standing(&named(machine), &open, &line)));
+    if !open.roots.is_empty() {
+        let points = control::ask(&data.join("control.sock"), "points", |_| ()).await.ok();
+        let line = nights.line(&open, points.as_ref().and_then(here).as_ref());
+        println!("{}", mend::plainly(&nights::standing(&named(machine), &open, &line)));
+    }
+    if let Some(text) = nights::changed(&named(machine), open.broke.iter()) {
+        println!("{}", mend::plainly(&text));
+    }
     std::process::exit(REFUSED);
 }
 

@@ -55,8 +55,10 @@
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.
 - **Rehearse without room.** All machines of a cluster write into one pool. When that is full, the writes of every machine
   wait, the one with your visitors too. So nothing is started without room, and a rehearsal, an audit, a patch or an agent
-  whose twins are about to fill the pool is ended, and they are cleared away. `uchron blame` is only kept from starting. What
-  others write into the pool uchron cannot stop.
+  whose twins are about to fill the pool is ended, and they are cleared away. It goes by how fast the pool fills, so with little
+  room left it may end one that would have come through, and whoever wrote may have been somebody else. Nobody watches while the
+  first twins are born and in the last moment of a swap. `uchron blame` is only kept from starting. What others write into the
+  pool uchron cannot stop.
 - **Overtake a machine that is busier than its twins are fast.** They live through everything since the point while new
   visitors keep coming. Three twins that are to catch up need about seven times the processors the application itself keeps
   busy, for some minutes. When they have not caught up after 15 minutes, nothing is swapped.

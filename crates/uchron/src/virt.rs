@@ -45,6 +45,10 @@ const SAID: usize = 256 << 10;
 /// How much of a file goes to a machine at a time.
 const CHUNK: usize = 256 << 10;
 
+/// The id and the name of each.
+#[cfg(test)]
+pub type Pretended = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
 pub struct Virt {
     /// What the networks made for twins are called, each with its twin's name behind it.
     nets: String,
@@ -55,6 +59,9 @@ pub struct Virt {
     together: Vec<String>,
     /// The addresses that were given to twins, and are given to nobody again.
     given: Mutex<HashSet<Ipv4Addr>>,
+    /// The machines there are, id and name, in tests that have no virtax.
+    #[cfg(test)]
+    pub pretended: Option<Pretended>,
 }
 
 /// The names of the twins that are only there for a flow, kept in a file next to the journal. A name is written down
@@ -216,7 +223,15 @@ impl Drop for LooseDisk {
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
         let (nets, client) = (format!("{nets}-"), Client::from_env().await?);
-        Ok(Virt { nets, client, passing: Passing::default(), together: Vec::new(), given: Mutex::default() })
+        Ok(Virt {
+            nets,
+            client,
+            passing: Passing::default(),
+            together: Vec::new(),
+            given: Mutex::default(),
+            #[cfg(test)]
+            pretended: None,
+        })
     }
 
     /// One that nobody answers, for tests of what needs none.
@@ -230,6 +245,7 @@ impl Virt {
             passing: Passing::default(),
             together: Vec::new(),
             given: Mutex::default(),
+            pretended: None,
         }
     }
 
@@ -349,6 +365,10 @@ impl Virt {
     /// The ids and names of all machines whose name is one of these. Machines that belong together are one, by the name of
     /// the first, also when that one is gone already.
     pub async fn named(&self, wanted: impl Fn(&str) -> bool) -> Res<Vec<(String, String)>> {
+        #[cfg(test)]
+        if let Some(all) = &self.pretended {
+            return Ok(self.as_one(all.lock().unwrap().clone().into_iter().map(|(id, name)| (name, id)), wanted));
+        }
         let all = within(CLEAR, "the list of machines", self.client.machines().list()).await?;
         Ok(self.as_one(all.into_iter().map(|m| (m.name, m.id.to_string())), wanted))
     }
@@ -774,6 +794,11 @@ impl Virt {
 
     /// The networks that the machine was on, and why it is still there when it is.
     async fn remove_one(&self, machine: &str) -> (Vec<virtax::NetworkId>, Option<String>) {
+        #[cfg(test)]
+        if let Some(all) = &self.pretended {
+            all.lock().unwrap().retain(|(id, _)| id != machine);
+            return (Vec::new(), None);
+        }
         let handle = self.client.machine(virtax::MachineId::from(machine));
         let seen = handle.get().await.ok();
         let nets = seen.iter().flat_map(|m| m.shape.nets().map(|n| n.network.clone()).collect::<Vec<_>>()).collect();

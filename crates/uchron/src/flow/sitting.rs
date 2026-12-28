@@ -150,6 +150,11 @@ impl Flow {
     /// waits for that.
     pub async fn clear_at_once(self: &Arc<Self>, first: u64) {
         *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_behind(first).await;
+    }
+
+    /// Clears away what is there of these twins now, and looks again later for one that was only being born.
+    pub(super) async fn clear_behind(self: &Arc<Self>, first: u64) {
         let (flow, runs) = (self.clone(), first..=self.runs.load(SeqCst));
         self.sweep(runs.clone(), &[0]).await;
         tokio::spawn(async move { flow.sweep(runs, &[3, 10]).await });
@@ -206,6 +211,25 @@ mod tests {
         };
         assert!(but_for(work, &last, full).await.is_err());
         assert!(began.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_twin_that_is_only_born_when_the_work_is_broken_off_does_not_stay() {
+        let dir = std::env::temp_dir().join(format!("uchron-behind-{}", std::process::id()));
+        let (_gate, mut flow) = watched(&closed().await, &dir).await;
+        let machine = |name: &str| (format!("mch_{name}"), name.to_string());
+        let there: Vec<_> = ["shop", "shop-room-6", "shop-control-7", "shop-second-8"].map(machine).into();
+        let there = Arc::new(std::sync::Mutex::new(there));
+        flow.virt.pretended = Some(there.clone());
+        flow.runs.store(9, SeqCst);
+        let flow = Arc::new(flow);
+        flow.clear_behind(7).await;
+        assert_eq!(*there.lock().unwrap(), [machine("shop"), machine("shop-room-6")]);
+        // This one was being born, and the other belongs to whoever has the turn by then.
+        there.lock().unwrap().extend([machine("shop-second-9"), machine("shop-control-10")]);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(*there.lock().unwrap(), [machine("shop"), machine("shop-room-6"), machine("shop-control-10")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

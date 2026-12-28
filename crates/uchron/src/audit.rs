@@ -164,7 +164,7 @@ pub fn start(points: &Value, now: f64) -> Res<String> {
     Ok(point.ok_or("there is no point to start from: uchron watch takes one every hour in which somebody came")?.into())
 }
 
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -385,6 +385,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         out["groups"] = changed.iter().take(NAMED).map(|g| (*g).clone()).collect();
         out["more_groups"] = json!(changed.len().saturating_sub(NAMED));
         out["verdict"] = json!(if failed > 0 { "breaks" } else { "changes" });
+        out["earliest"] = json!(all.first());
 
         // The first request is taken away, and then the first of what is still answered otherwise, until everything else is
         // as it was: then all of it began with them. Two in a row that nothing followed from are enough to see that there
@@ -444,14 +445,12 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
         let mut rest: Option<(usize, Value)> = None;
         while let Some(some) = open.pop() {
             if self.runs.len() >= ENOUGH {
-                let mut part = begun(some);
-                not_known(&mut part, "there were too many to look at each");
-                bad.push(part);
+                bad.push(untried(some, &out, "there were too many to look at each"));
                 continue;
             }
             let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
             if part.mute == Some(Mute::Over) {
-                return Ok(over(out, &part));
+                return Ok(over(out, all, part, bad.into_iter().chain(good)));
             }
             if fine(&part.out) {
                 good.push(part.out);
@@ -464,7 +463,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                 if !others.is_empty() && !(good.len() == 1 && open.is_empty()) && self.runs.len() < ENOUGH {
                     let part = self.of(&others, &[], BEGINNINGS).await?;
                     if part.mute == Some(Mute::Over) {
-                        return Ok(over(out, &part));
+                        return Ok(over(out, all, part, bad.into_iter().chain(good)));
                     }
                     let done = fine(&part.out);
                     rest = Some((bad.len(), part.out));
@@ -487,7 +486,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
                         false => {
                             let part = self.of(&others, &roots, 0).await?;
                             if part.mute == Some(Mute::Over) {
-                                return Ok(over(out, &part));
+                                return Ok(over(out, all, part, bad.into_iter().chain(good)));
                             }
                             Some((bad.len(), part.out))
                         }
@@ -501,7 +500,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             };
             if fine(rest) {
                 if let Err(part) = self.closes(rest, open, &mut good).await? {
-                    return Ok(over(out, &part));
+                    return Ok(over(out, all, part, bad.into_iter().chain(good)));
                 }
                 for k in ["put_in", "roots", "became"] {
                     out[k] = rest[k].clone();
@@ -591,6 +590,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             if some.len() == 1 || begun(some)["updates"] != rest["updates"] {
                 let part = self.of(some, &[], if some.len() == 1 { BEGINNINGS } else { 0 }).await?;
                 if part.mute == Some(Mute::Over) {
+                    good.extend(open.into_iter().chain([some]).map(as_all));
                     return Ok(Err(part));
                 }
                 if some.len() == 1 || fine(&part.out) {
@@ -610,10 +610,30 @@ fn fine(part: &Value) -> bool {
     part["put_in"].is_string() || part["verdict"] == "nothing"
 }
 
-/// Somebody else wanted the gate, or it wants no more: whatever was found by then is no verdict on all.
-fn over(mut out: Value, part: &Part) -> Value {
-    not_known(&mut out, part.out["why"].as_str().unwrap_or("?"));
+/// Somebody else wanted the gate, or it wants no more. That is no verdict on all, and what was found by then stays found.
+fn over(mut out: Value, all: &[Update], part: Part, done: impl Iterator<Item = Value>) -> Value {
+    let why = part.out["why"].as_str().unwrap_or("?").to_string();
+    let mut parts: Vec<Value> = done.collect();
+    if part.out["groups"].is_array() {
+        parts.push(part.out);
+    }
+    let left = but(all, &parts);
+    if !parts.is_empty() && !left.is_empty() {
+        parts.push(untried(&left, &out, "it was not tried without the others"));
+    }
+    not_known(&mut out, &why);
+    out["parts"] = json!(parts);
     out
+}
+
+/// Updates that nobody looked at by themselves. Whatever changed with all of them may be the doing of these.
+fn untried(some: &[Update], whole: &Value, why: &str) -> Value {
+    let mut part = begun(some);
+    for k in ["changed", "failed", "groups", "more_groups", "earliest"] {
+        part[k] = whole[k].clone();
+    }
+    not_known(&mut part, why);
+    part
 }
 
 fn whys(part: &Value) -> impl Iterator<Item = &str> {
@@ -778,19 +798,16 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
                 format!("PAGES CHANGE. {answers} would have been otherwise")
             };
             out.push(format!("{what}, and that does not come down to a few requests:"));
-            for g in r["groups"].as_array().into_iter().flatten() {
-                let (was, now) = (&g["status"][0], &g["status"][1]);
-                let how = match was == now {
-                    true => format!("{} became {}", g["example"][0], g["example"][1]),
-                    false => format!("{was} became {now}"),
-                };
-                out.push(format!("  {:>6} × {}: {how}", g["count"], g["what"].as_str().unwrap_or("?")));
-            }
-            if number("more_groups") > 0 {
-                out.push(format!("         and {} more kinds", number("more_groups")));
+            out.extend(kinds(r));
+        }
+        _ => {
+            out.push(format!("NOT KNOWN: {}", r["why"].as_str().unwrap_or("?")));
+            let seen = kinds(r);
+            if !seen.is_empty() {
+                out.push(format!("Before that, {answers} came out otherwise with the updates:"));
+                out.extend(seen);
             }
         }
-        _ => out.push(format!("NOT KNOWN: {}", r["why"].as_str().unwrap_or("?"))),
     }
     let open: Vec<&str> = r["open"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !open.is_empty() {
@@ -801,7 +818,7 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     if !parts.is_empty() {
         out.push("\nEach by itself:".into());
         out.extend(parts.iter().flat_map(|p| part(p, asked)));
-        if parts.iter().all(|p| matches!(p["verdict"].as_str(), Some("put in" | "nothing"))) {
+        if verdict != "not known" && parts.iter().all(|p| matches!(p["verdict"].as_str(), Some("put in" | "nothing"))) {
             out.push("By itself none of them does anything. It takes them together.".into());
         }
         if let Some(why) = r["together"].as_str() {
@@ -892,6 +909,25 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
     }
     // Much of it is the machine's word, and a terminal obeys more than letters.
     crate::mend::plainly(&out.join("\n").replace('\r', ""))
+}
+
+/// The kinds of answers that came out otherwise, each on a line.
+fn kinds(r: &Value) -> Vec<String> {
+    let groups = r["groups"].as_array().into_iter().flatten();
+    let mut out: Vec<String> = groups
+        .map(|g| {
+            let (was, now) = (&g["status"][0], &g["status"][1]);
+            let how = match was == now {
+                true => format!("{} became {}", g["example"][0], g["example"][1]),
+                false => format!("{was} became {now}"),
+            };
+            format!("  {:>6} × {}: {how}", g["count"], g["what"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    if let Some(more) = r["more_groups"].as_u64().filter(|more| *more > 0) {
+        out.push(format!("         and {more} more kinds"));
+    }
+    out
 }
 
 /// What a few of the updates do without the rest, and the requests that it began with.

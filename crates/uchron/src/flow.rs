@@ -1122,7 +1122,8 @@ impl Flow {
         let here = Some(self.gate.upstream().is());
         let all = self.points().await?;
         let one = |p: &Point| json!({"point": p.id, "at": p.at, "next": p.next, "own": p.own, "here": p.of == here});
-        Ok(json!({"points": all.iter().map(one).collect::<Vec<_>>(), "trouble": self.trouble()}))
+        let points: Vec<Value> = all.iter().map(one).collect();
+        Ok(json!({"points": points, "next": self.gate.requests(), "trouble": self.trouble()}))
     }
 
     /// The requests of the journal since a time that one of the rules names, or all of them: to find the attack.
@@ -1304,18 +1305,18 @@ impl Flow {
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
     /// machine's place when the control answered exactly as the machine did and every change is one the operator
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
-    pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
+    pub async fn patch(self: &Arc<Self>, ask: PatchAsk, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
         self.patched(ask, to).await
     }
 
     /// [`Flow::patch`] for whoever has the turn, and the points.
-    async fn patched(&self, mut ask: PatchAsk, to: &Say) -> Res<Value> {
+    async fn patched(self: &Arc<Self>, mut ask: PatchAsk, to: &Say) -> Res<Value> {
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
-        let started = Instant::now();
+        let (started, first) = (Instant::now(), self.runs.load(SeqCst) + 1);
         let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
         let (mut doubts, mut seconds, mut in_haste) = (self.doubts(), Seconds::default(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
@@ -1382,6 +1383,10 @@ impl Flow {
             gone.push(&candidate.id);
         }
         left_behind.extend(join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten());
+        if ran.is_err() {
+            // One that was only being born when it broke off is in nobody's hands.
+            self.clear_behind(first).await;
+        }
         say(to, "the twins that are not needed are cleared away".to_string());
         let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
