@@ -105,6 +105,8 @@ pub fn beginning(journal: &Path) -> PathBuf {
 const LONGEST: f64 = 330.0;
 /// How many bytes of the journal one turn of a replay may take, unless a single request is larger.
 const TURN: usize = 64 << 20;
+/// And how many requests are read at once by whoever only wants to see all of them.
+const FEW: usize = 64;
 
 /// Where a line stands in the journal.
 #[derive(Clone, Copy)]
@@ -574,17 +576,33 @@ impl Tail {
         let second = first.t0.floor();
         let company = |no: &u64| self.entry(*no).is_some_and(|e| !alone(e) && e.t0.floor() == second);
         let more = if alone(first) { 0 } else { longest.saturating_sub(1) };
-        let size = |no: u64| {
-            let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.answer]);
-            halves.into_iter().flatten().map(|place| place.len).sum::<usize>()
-        };
-        let mut held = size(no);
+        let mut held = self.size(no);
         let fits = |no: &u64| {
-            held += size(*no);
+            held += self.size(*no);
             held <= TURN
         };
         let numbers = std::iter::once(no).chain((no + 1..until).take_while(company).take(more).take_while(fits));
         numbers.filter_map(|no| self.record(no).transpose()).collect()
+    }
+
+    /// How much of the journal a request and its answer take.
+    fn size(&self, no: u64) -> usize {
+        let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.answer]);
+        halves.into_iter().flatten().map(|place| place.len).sum()
+    }
+
+    /// The next requests from `no` on that take no more than so many bytes, or one that is larger by itself, and where to
+    /// go on behind them. Nothing when there is none any more.
+    pub fn few(&self, no: u64, bytes: usize) -> io::Result<Option<(Vec<Record>, u64)>> {
+        let (first, mut held) = (no.max(self.first), 0);
+        let fits = |no: &u64| {
+            held += self.size(*no);
+            held <= bytes || *no == first
+        };
+        let numbers: Vec<u64> = (first..self.complete).take(FEW).take_while(fits).collect();
+        let Some(last) = numbers.last() else { return Ok(None) };
+        let all: io::Result<Vec<Record>> = numbers.iter().filter_map(|no| self.record(*no).transpose()).collect();
+        Ok(Some((all?, last + 1)))
     }
 
     pub fn point(&self, id: &str) -> Option<&Point> {

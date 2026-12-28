@@ -24,8 +24,6 @@ const TOLD: usize = 12_000;
 /// How much of a request's or an answer's body is shown, and how many requests at most.
 const SHOWN: usize = 1_500;
 const SHOWN_AT_ONCE: usize = 6;
-/// How many requests are read at a time.
-const ABREAST: usize = 64;
 /// From how many of the newest requests secrets are learned. Older ones are told by their look alone.
 const REMEMBERED: u64 = 50_000;
 
@@ -216,15 +214,7 @@ impl Exam {
             })
             .collect();
         // What came before the point as well: the copy holds it.
-        let mut next = self.until.saturating_sub(REMEMBERED);
-        loop {
-            // A few at a time, for the gate needs the tail as well.
-            let some =
-                flow.tail.lock().await.since(next, 0.0).take(ABREAST).collect::<std::io::Result<Vec<Record>>>()?;
-            let Some(last) = some.last() else { break };
-            next = last.no + 1;
-            secrets::with(&self.secrets, move |s| some.iter().for_each(|r| s.learn(r))).await;
-        }
+        secrets::learn(&self.secrets, &flow.tail, self.until.saturating_sub(REMEMBERED)).await?;
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
             "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
@@ -235,13 +225,14 @@ impl Exam {
     }
 
     async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
-        let tail = self.flow.tail.lock().await;
-        let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
-        let records: Vec<Record> = records.collect();
-        drop(tail); // the gate needs it, and cleaning takes a while
-        let near = near.map(String::from);
-        let show = move |s: &mut Secrets| records.iter().map(|r| exhibit(r, near.as_deref(), s)).collect();
-        secrets::with(&self.secrets, show).await
+        let (near, mut all) = (near.map(String::from), Vec::new());
+        // One after the other: a body may have many megabytes, and what is shown of it has few.
+        for no in numbers.iter().take(SHOWN_AT_ONCE) {
+            let Some(r) = self.flow.tail.lock().await.record(*no).ok().flatten() else { continue };
+            let near = near.clone();
+            all.push(secrets::with(&self.secrets, move |s| exhibit(&r, near.as_deref(), s)).await);
+        }
+        all
     }
 
     /// What of a command's words may be told.

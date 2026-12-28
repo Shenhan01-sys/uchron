@@ -61,6 +61,12 @@ for a few bytes of each become a hundred times as many in memory, and of a text 
 be hidden the model is told only that it was left out. They are read one after the other, on a thread that serves no visitor.
 Of one job at most 1 GiB of questions and answers is kept, and then nothing more is asked.
 
+Before the agent hears anything, uchron goes through the last 50,000 requests and remembers every password, key, cookie and
+token in them. The first 200,000 are told as numbers, the same one for the same value. Of up to ten million more only the words
+are remembered, and are left out without a number: a value with a blank in it is then hidden word by word, and words shorter
+than four letters are not. If more than that went through your gate, and somebody may send them for no other reason, the agent is
+told nothing at all, and `mend` or the agent's part of an audit ends with an error that says so.
+
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.
 

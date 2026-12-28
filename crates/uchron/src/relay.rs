@@ -426,8 +426,8 @@ impl Relay {
         if let Err(e) = self.tally.as_deref().map_or(Ok(()), count) {
             return Err(self.refuse(500, format!("it cannot be written down that it asked: {e}")));
         }
-        self.model.keep_cheap(&mut body);
         (self.clean)(&mut body);
+        self.model.keep_cheap(&mut body); // last, for its name is not the agent's
         let n = self.asked.fetch_add(1, SeqCst) + 1;
         // Written anew: of a name that stands there twice the provider might take the other one.
         let file = self.dir.join(format!("{n:04}.json"));
