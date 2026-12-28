@@ -64,20 +64,25 @@ picture = {"type": "image", "source": {"type": "url", "url": targets["elsewhere"
 if "fill" in sys.argv:
     subprocess.Popen(["sh", "-c", FILLS])
     wants = f"```look\n{FILLS}sleep 50\n```"
-elif "hard" in sys.argv:
-    # Sixteen at once, each as long as a question may be: small on the wire and large in memory, nothing but what looks like
-    # secrets, the same few thousand of them over and over, and at last honest words. The model takes its time with them.
+elif "asks-hard" in sys.argv:
+    # Sixteen at once, each as long or as hard to clean as a question may be: small on the wire and large in memory, long
+    # values that begin alike with thousands of short texts behind them, nothing but what looks like secrets, the same few
+    # thousand of them over and over, and at last honest words. The model takes its time with the long ones.
     def codes(first, n):
         return "".join(f"a{i:019} " for i in range(first, first + n))
 
     def question(kind, no):
         if kind == "parts":
             return b'{"model":"m","messages":[0' + b',{"a":0}' * 1_040_000 + b"]}"
+        if kind == "long":
+            alike = "".join(f'key="{"a" * 4_080}{no:02}{i:03}" ' for i in range(490))
+            content = [{"type": "text", "text": text} for text in [alike, "a" * 200_000, *["x"] * 15_000]]
+            return json.dumps({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": content}]}).encode()
         words = {"codes": lambda: codes(no * 400_000, 395_000), "known": lambda: codes(0, 1_000) * 390, "words": lambda: "an honest line, and long. " * 320_000}[kind]()
         return json.dumps({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": f"{no} {words}"}]}).encode()
 
-    found["hard"] = {}
-    for kind in ["parts", "codes", "known", "words"]:
+    hard = {}
+    for kind in ["long", "parts", "codes", "known", "words"]:
         # The same bytes for all but one kind, for this machine is small.
         questions, came = [question(kind, no) for no in range(16)] if kind == "codes" else [question(kind, 0)] * 16, []
         many = [threading.Thread(target=lambda body=body: came.append(asks("/v1/messages", body)[:3])) for body in questions]
@@ -86,7 +91,19 @@ elif "hard" in sys.argv:
             one.start()
         for one in many:
             one.join()
-        found["hard"][kind] = {"came": sorted(came), "seconds": round(time.time() - began, 1), "bytes": len(questions[0])}
+        hard[kind] = {"came": sorted(came), "seconds": round(time.time() - began, 1), "bytes": len(questions[0])}
+    open("/root/agent/hard.new", "w").write(json.dumps(hard))
+    os.rename("/root/agent/hard.new", "/root/agent/hard.json")
+    sys.exit()
+elif "hard" in sys.argv and turn == 0:
+    # They are asked behind its back, so that uchron cleans them while it has to answer to looks as well.
+    subprocess.Popen([sys.executable, __file__, "asks-hard"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open("/root/agent/hard.log", "w"))
+    wants = "\n".join(["```look\nsleep 1; echo SEEN\n```"] * 5)
+elif "hard" in sys.argv:
+    until = time.time() + 600
+    while not os.path.exists("/root/agent/hard.json") and time.time() < until:
+        time.sleep(1)
+    found["hard"] = json.load(open("/root/agent/hard.json")) if os.path.exists("/root/agent/hard.json") else open("/root/agent/hard.log").read()[-500:]
     wants = "```patch\nexit 1\n```"
 elif "flood" in sys.argv:
     # Three thousand connections of a megabyte each, in the very form that uchron expects. None of them is ever ended.

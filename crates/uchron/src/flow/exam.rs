@@ -8,7 +8,7 @@ use super::{
     AGAIN_IN_STEP, AGAIN_SLOWLY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
     hurried, last_chars, refused, say,
 };
-use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
+use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +24,8 @@ const TOLD: usize = 12_000;
 /// How much of a request's or an answer's body is shown, and how many requests at most.
 const SHOWN: usize = 1_500;
 const SHOWN_AT_ONCE: usize = 6;
+/// How many requests are read at a time.
+const ABREAST: usize = 64;
 /// From how many of the newest requests secrets are learned. Older ones are told by their look alone.
 const REMEMBERED: u64 = 50_000;
 
@@ -214,8 +216,14 @@ impl Exam {
             })
             .collect();
         // What came before the point as well: the copy holds it.
-        for r in flow.tail.lock().await.since(self.until.saturating_sub(REMEMBERED), 0.0) {
-            self.secrets().learn(&r?);
+        let mut next = self.until.saturating_sub(REMEMBERED);
+        loop {
+            // A few at a time, for the gate needs the tail as well.
+            let some =
+                flow.tail.lock().await.since(next, 0.0).take(ABREAST).collect::<std::io::Result<Vec<Record>>>()?;
+            let Some(last) = some.last() else { break };
+            next = last.no + 1;
+            secrets::with(&self.secrets, move |s| some.iter().for_each(|r| s.learn(r))).await;
         }
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
@@ -223,10 +231,7 @@ impl Exam {
             "affected": without.changed.len(),
         });
         whole_words(&mut brief["effects"]);
-        for part in ["attack", "effects"] {
-            self.secrets().clean_all(&mut brief[part]);
-        }
-        Ok(brief)
+        Ok(self.cleaned(brief, &["attack", "effects"]).await)
     }
 
     async fn exhibits(&self, numbers: &[u64], near: Option<&str>) -> Vec<Value> {
@@ -234,11 +239,23 @@ impl Exam {
         let records = numbers.iter().take(SHOWN_AT_ONCE).filter_map(|no| tail.record(*no).ok().flatten());
         let records: Vec<Record> = records.collect();
         drop(tail); // the gate needs it, and cleaning takes a while
-        records.iter().map(|r| exhibit(r, near, &mut self.secrets())).collect()
+        let near = near.map(String::from);
+        let show = move |s: &mut Secrets| records.iter().map(|r| exhibit(r, near.as_deref(), s)).collect();
+        secrets::with(&self.secrets, show).await
     }
 
-    fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {
-        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
+    /// What of a command's words may be told.
+    async fn told(&self, said: String) -> String {
+        secrets::with(&self.secrets, move |s| told(&s.clean(&said))).await
+    }
+
+    /// The same with these parts of it cleaned.
+    async fn cleaned(&self, mut v: Value, parts: &'static [&'static str]) -> Value {
+        let clean = move |s: &mut Secrets| {
+            parts.iter().for_each(|part| s.clean_all(&mut v[*part]));
+            v
+        };
+        secrets::with(&self.secrets, clean).await
     }
 
     /// Runs a command on the workbench, a copy of the machine from before the attack.
@@ -253,7 +270,7 @@ impl Exam {
             Ok(Err(e)) => (Value::Null, format!("it could not be run: {e}")),
             Err(_) => (Value::Null, format!("it did not end within {} seconds", LOOK.as_secs())),
         };
-        json!({"exit": exit, "said": told(&self.secrets().clean(&said))})
+        json!({"exit": exit, "said": self.told(said).await})
     }
 
     /// Runs each patch in a new twin of its own, all side by side, and holds them against the unpatched ones. The
@@ -268,9 +285,7 @@ impl Exam {
             whole_words(&mut answer["examples"]);
             // Uchron's own names stay as they are: the point is a code too, and the command that puts the patch in must
             // name it. The report is for the operator.
-            for part in ["against", "why", "patch", "examples"] {
-                self.secrets().clean_all(&mut answer[part]);
-            }
+            *answer = self.cleaned(answer.take(), &["against", "why", "patch", "examples"]).await;
         }
         Ok(answers)
     }
@@ -315,7 +330,7 @@ impl Exam {
         report["in_haste"] = json!(in_haste);
         // The writer is told more of what the script said than the report keeps.
         let said = report["patch"]["said"].as_str().unwrap_or("").to_string();
-        let for_the_writer = told(&self.secrets().clean(&said));
+        let for_the_writer = self.told(said.clone()).await;
         report["patch"]["said"] = json!(last_chars(&said, SAID));
         report["patch"]["command"] = json!(script);
         report["seconds"] = json!(began.elapsed().as_secs_f64());

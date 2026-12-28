@@ -330,8 +330,22 @@ async fn asked(dir: &Path, command: &str) -> Res<Value> {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// Has large pieces of memory given back as soon as they are free. The C library takes more and more of them out of its own
+/// stock otherwise, one for each thread, and a gate that once held a few large answers never gets smaller again.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_memory_back() {
+    // SAFETY: it only sets a number, and nothing else runs yet.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
+}
+
+fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_memory_back();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+    runtime.expect("the threads that serve visitors").block_on(run());
+}
+
+async fn run() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let rest = raw.get(1..).unwrap_or_default();
     let done = match raw.first().map(String::as_str) {

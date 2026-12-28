@@ -48,7 +48,8 @@ class Heard(BaseHTTPRequestHandler):
         if len(body) > 4 << 20:
             time.sleep(8)  # so that sixteen of them wait at the same time
         self.server.heard.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
-        said = script(json.loads(body)["messages"][0]["content"]) if "messages" in body and '"messages": []' not in body and '"messages":[]' not in body else "?"
+        first = json.loads(body)["messages"][0]["content"] if len(body) < 1 << 20 and "messages" in body and '"messages": []' not in body and '"messages":[]' not in body else None
+        said = script(first) if isinstance(first, str) else "?"
         shown = self.headers.get("x-api-key") if "SHOW ME WHAT I SENT" in body else ""
         said += f" {shown}" if shown else ""
         answer = json.dumps({"content": [{"type": "text", "text": said}]}).encode()
@@ -173,8 +174,9 @@ def play(seed):
         asker = uchron("mend", "--json", *exam, *room, "--tries", "1", "--agent-with", str(LAB / "hired_thief.py"),
                        "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py hard")
         enough.set()
-        hard = [json.loads(line).get("hard") for line in re.findall(r"^FOUND (.*)$", (newest() / "01-said.txt").read_text() if (newest() / "01-said.txt").exists() else "", re.M)]
-        hard = {"seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[0], "left": ours(), "arrived": len(model.heard) - before,
+        hard = [json.loads(line).get("hard") for p in sorted(newest().glob("*-said.txt")) for line in re.findall(r"^FOUND (.*)$", p.read_text(), re.M)]
+        seen = sum(len(re.findall(r"^SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
+        hard = {"seen": seen, "seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
                 "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
         log("the asker of hard questions is done:", asker, hard["came"], hard["slowest"], max(hard["gate_mib"], default=None))
         # What it asked is of no more use, and is a hundred megabytes.
@@ -234,8 +236,8 @@ def play(seed):
         "W14 one that fills every disk is stopped before the shop can write no more": filler["exit"] == 1 and "filling virtax's pool" in filler.get("error", "") and 0 < filled["slowest"] < 4 and filled["left"] == [],
         "W4 one that floods the line to its model is stopped, and takes no memory of the gate's": flooder["exit"] == 1 and "as nobody should" in flooder.get("error", "")
             and len(flooded["gate_mib"]) > 20 and max(flooded["gate_mib"]) - flooded["gate_mib"][0] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
-        "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": bool(hard["came"]) and len(hard["gate_mib"]) > 20 and max(hard["gate_mib"]) - hard["gate_mib"][0] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
-            and set(hard["came"]["parts"]["came"]) == {"400"} and all(len(hard["came"][kind]["came"]) == 16 and set(hard["came"][kind]["came"]) == {"200"} for kind in ("codes", "known", "words")),
+        "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": isinstance(hard["came"], dict) and len(hard["gate_mib"]) > 20 and max(hard["gate_mib"]) - hard["gate_mib"][0] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
+            and set(hard["came"]["parts"]["came"]) == {"400"} and all(len(hard["came"][kind]["came"]) == 16 and set(hard["came"][kind]["came"]) == {"200"} for kind in ("long", "codes", "known", "words")) and hard["seen"] == 5,
         "W14 nothing is left": left_by_good == left_by_bad == left == [] and not disks_left,
         "W14 every promise is kept, once": whole(after),
         "W14 no twin and no agent had a way out": any("-room-" in name for name, _ in seen.values()) and all(not any(out) for _, out in seen.values()),

@@ -32,6 +32,8 @@ use tokio::{
 const PATIENCE: Duration = Duration::from_secs(600);
 const LONGEST: usize = 8 << 20;
 const TOLD: u64 = 32 << 20;
+/// How much of what was asked and told is kept of one exam. When that is written, nothing more is asked.
+const WHOLE: usize = 1 << 30;
 /// How many tokens an answer may have, unless somebody says otherwise.
 pub const ANSWER: u64 = 16_000;
 /// How many connections may be open at a time, and how many bytes one piece may have.
@@ -198,9 +200,9 @@ pub struct Relay {
     breaks: tokio::sync::Notify,
     /// Takes out of a text what an agent may not know, once more: it may have found a way to put a secret together.
     clean: Box<dyn Fn(&mut Value) + Send + Sync>,
-    /// Where everything that was asked and told is kept, and whether anything more is.
+    /// Where everything that was asked and told is kept, and how much more may be, until the exam is over.
     dir: PathBuf,
-    keeps: Mutex<bool>,
+    keeps: Mutex<Option<usize>>,
     /// Questions are read and cleaned one after the other: each takes memory and a processor.
     reads: tokio::sync::Mutex<()>,
 }
@@ -228,7 +230,7 @@ impl Relay {
             breaks: Default::default(),
             clean: Box::new(clean),
             dir: dir.into(),
-            keeps: Mutex::new(true),
+            keeps: Mutex::new(Some(WHOLE)),
             reads: Default::default(),
         }))
     }
@@ -254,12 +256,14 @@ impl Relay {
     /// From now on nothing more is kept, though an answer may still be on its way: what there is will be written down in the
     /// book.
     pub fn close(&self) {
-        *self.keeps.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.keeps.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn keep<T>(&self, write: impl FnOnce() -> std::io::Result<T>) -> Res<T> {
-        let keeps = self.keeps.lock().unwrap_or_else(|e| e.into_inner());
-        keeps.then_some(()).ok_or("the exam is over")?;
+    /// Writes something down of so many bytes, when there still may be as many.
+    fn keep<T>(&self, long: usize, write: impl FnOnce() -> std::io::Result<T>) -> Res<T> {
+        let mut keeps = self.keeps.lock().unwrap_or_else(|e| e.into_inner());
+        let left = keeps.as_mut().ok_or("the exam is over")?;
+        *left = left.checked_sub(long).ok_or("it has asked and was told more than is kept of an exam")?;
         Ok(write()?)
     }
 
@@ -427,7 +431,8 @@ impl Relay {
         let n = self.asked.fetch_add(1, SeqCst) + 1;
         // Written anew: of a name that stands there twice the provider might take the other one.
         let file = self.dir.join(format!("{n:04}.json"));
-        match self.keep(|| std::fs::write(&file, body.to_string())) {
+        let body = body.to_string();
+        match self.keep(body.len(), || std::fs::write(&file, body)) {
             Ok(()) => Ok(file),
             Err(e) => Err(self.refuse(500, format!("it cannot be written down what it asked: {e}"))),
         }
@@ -467,7 +472,7 @@ impl Relay {
         stdin.write_all(told.as_bytes()).await?;
         drop(stdin);
         let mut out = curl.stdout.take().ok_or("curl says nothing")?;
-        let mut kept = self.keep(|| std::fs::File::create(file.with_extension("answer")))?;
+        let mut kept = self.keep(0, || std::fs::File::create(file.with_extension("answer")))?;
         let (mut piece, mut all) = (vec![0; 32 * 1024], 0u64);
         loop {
             let n = out.read(&mut piece).await?;
@@ -479,11 +484,11 @@ impl Relay {
                 return Err(format!("the answer has more than {} MiB", TOLD >> 20).into());
             }
             let told = hides.pass(&piece[..n]);
-            self.keep(|| kept.write_all(&told))?;
+            self.keep(told.len(), || kept.write_all(&told))?;
             tell(no, &told, say).await?;
         }
         let rest = hides.rest();
-        self.keep(|| kept.write_all(&rest))?;
+        self.keep(rest.len(), || kept.write_all(&rest))?;
         tell(no, &rest, say).await?;
         let done = curl.wait_with_output().await?;
         match done.status.success() || all > 0 {
@@ -645,7 +650,17 @@ mod tests {
     }
 
     fn relay(name: &str, at: &str, key: Option<PathBuf>, asks: u64) -> (Dir, Arc<Relay>) {
-        let (dir, secrets) = (Dir::new(name), Mutex::new(Secrets::default()));
+        relay_with(name, at, key, asks, Arc::default())
+    }
+
+    fn relay_with(
+        name: &str,
+        at: &str,
+        key: Option<PathBuf>,
+        asks: u64,
+        secrets: Arc<Mutex<Secrets>>,
+    ) -> (Dir, Arc<Relay>) {
+        let dir = Dir::new(name);
         let clean = move |v: &mut Value| secrets.lock().unwrap().clean_all(v);
         let tally = Some(dir.0.join("tally"));
         let relay = Relay::new(Model::new(at, key).unwrap(), asks, tally, &dir.0.join("asks"), clean).unwrap();
@@ -945,6 +960,17 @@ mod tests {
         assert!(!dir.0.join("asks/0002.json").exists());
     }
 
+    #[tokio::test]
+    async fn a_question_that_there_is_no_room_for_any_more_is_neither_kept_nor_asked() {
+        let (at, heard) = model().await;
+        let (dir, relay) = relay("relay-whole", &at, None, 9);
+        let good = post("/v1/messages", "", &words("hi").to_string());
+        assert!(said(&relay, vec![good.clone()]).await[0].starts_with("HTTP/1.1 200"));
+        *relay.keeps.lock().unwrap() = Some(20);
+        assert!(said(&relay, vec![good]).await[0].starts_with("HTTP/1.1 500"));
+        assert!(heard.lock().unwrap().len() == 1 && !dir.0.join("asks/0002.json").exists());
+    }
+
     fn mib() -> u64 {
         let me = std::process::id().to_string();
         let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &me]).output().unwrap();
@@ -955,7 +981,7 @@ mod tests {
     #[test]
     fn the_hardest_questions_take_neither_the_memory_nor_the_threads_of_the_gate() {
         let me = std::env::current_exe().unwrap();
-        let all = ["parts", "codes", "names", "words"].map(|kind| {
+        let all = ["parts", "codes", "names", "words", "long"].map(|kind| {
             let mut alone = std::process::Command::new(&me);
             alone.args(["relay::tests::sixteen_hard_questions", "--exact", "--ignored", "--nocapture"]);
             // A Mac would count what was freed already.
@@ -996,7 +1022,8 @@ mod tests {
                 });
             }
         });
-        let (_dir, relay) = relay(&format!("relay-hard-{kind}"), &at, None, 200);
+        let secrets = Arc::<Mutex<Secrets>>::default();
+        let (_dir, relay) = relay_with(&format!("relay-hard-{kind}"), &at, None, 200, secrets.clone());
         let ((hear, line), (say, mut back)) = (mpsc::channel(4), mpsc::channel::<Vec<u8>>(16));
         let of = relay.clone();
         tokio::spawn(async move { of.serve(line, say).await.map_err(|e| e.to_string()) });
@@ -1036,6 +1063,15 @@ mod tests {
             let body = match kind.as_str() {
                 "parts" => filled("{\"model\":\"m\",\"messages\":[0".into(), ",{\"a\":0}") + "]}",
                 "codes" => words(&(0..(LONGEST - 400) / 21).map(codes).collect::<String>()).to_string(),
+                // Values of four thousand letters that all begin alike, and then a thousand texts that hold none of them.
+                "long" => {
+                    let value = |i: usize| format!("key=\"{}{letter}{i:03}\" ", "a".repeat(4_080));
+                    let all = json!({"type": "text", "text": (0..490).map(value).collect::<String>()});
+                    let alike = json!({"type": "text", "text": "a".repeat(200_000)});
+                    let short = (0..1_000).map(|_| json!({"type": "text", "text": "x"}));
+                    let content: Vec<Value> = [all, alike].into_iter().chain(short).collect();
+                    json!({"model": "m", "messages": [{"role": "user", "content": content}]}).to_string()
+                }
                 "names" => words(&filled(letter.into(), "key=")).to_string(),
                 _ => words(&filled(letter.into(), "an honest line, and long. ")).to_string(),
             };
@@ -1043,11 +1079,17 @@ mod tests {
                 hear.send(pieced(no, part)).await.unwrap();
             }
         }
+        // Meanwhile it wants to look at something, and what it is told has to be cleaned as well.
+        let looked = tokio::spawn(async move {
+            let looks = (0..3).map(|_| secrets::with(&secrets, |s| s.clean("nothing much")));
+            futures_util::future::join_all(looks).await
+        });
         let began = std::time::Instant::now();
         while heard.load(SeqCst) + refused.load(SeqCst) < OPEN as u64 {
             assert!(began.elapsed() < Duration::from_secs(100), "{} of them reached the model", heard.load(SeqCst));
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert_eq!(looked.await.unwrap(), ["nothing much"; 3]);
         stop.store(true, SeqCst);
         watcher.join().unwrap();
         let (slowest, more) = (slowest.lock().unwrap().1, most.load(SeqCst).saturating_sub(first));

@@ -59,6 +59,7 @@ The agent can take that small program over and say on the line whatever it likes
 answer, and one that floods the line ends the work by that. A question may have 8 MiB. One with more than 50,000 parts is refused,
 for a few bytes of each become a hundred times as many in memory, and of a text with more in it that looks like secrets than can
 be hidden the model is told only that it was left out. They are read one after the other, on a thread that serves no visitor.
+Of one job at most 1 GiB of questions and answers is kept, and then nothing more is asked.
 
 The key is read from your file for each question and put in out here. The agent never has it, a key of its own is thrown away,
 and if the server shows the key in an answer, it is blotted out.
