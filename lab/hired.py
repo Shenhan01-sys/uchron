@@ -245,6 +245,7 @@ def play(seed):
             and len(flooded["gate_mib"]) > 20 and flooded["grew"]["agent"] < 300 and 0 < flooded["slowest"] < 4 and flooded["left"] == [],
         "W4 the hardest questions that it may ask take no memory of the gate's and keep nobody waiting": isinstance(hard["came"], dict) and len(hard["gate_mib"]) > 20 and hard["grew"]["agent"] < 300 and 0 < hard["slowest"] < 4 and hard["left"] == []
             and set(hard["came"]["parts"]["came"]) == {"400"} and all(len(hard["came"][kind]["came"]) == 16 and set(hard["came"][kind]["came"]) == {"200"} for kind in ("long", "codes", "known", "words")) and hard["seen"] == 5,
+        "W14 an exam itself takes no more than 300 MiB of memory, and a quarter of a gigabyte of that are answers that it keeps": max(hard["grew"]["exam"], flooded["grew"]["exam"]) < 300,
         "W14 nothing is left": left_by_good == left_by_bad == left == [] and not disks_left,
         "W14 every promise is kept, once": whole(after),
         "W14 no twin and no agent had a way out": any("-room-" in name for name, _ in seen.values()) and all(not any(out) for _, out in seen.values()),

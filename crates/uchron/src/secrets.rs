@@ -860,6 +860,19 @@ mod tests {
         let mut asked = call("password=hunter2x");
         s.clean_question(&mut asked);
         assert_eq!(asked, call("password=«secret 16»"));
+        // The other form that is spoken.
+        let call = |text: &str| {
+            serde_json::json!({"model": "auto", "tool_choice": "auto", "reasoning_effort": "high", "stop": ["object"],
+              "response_format": {"type": "json_object"}, "stream_options": {"include_usage": true},
+              "tools": [{"type": "function", "function": {"name": "look", "parameters": {"type": "object", "enum": ["high"]}}}],
+              "messages": [{"role": "system", "content": text}, {"role": "user", "content": [{"type": "text", "text": text}]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_Ab12Ab12Ab12Ab12Ab12Ab12", "type": "function", "function": {"name": "look", "arguments": text}}]},
+                {"role": "tool", "tool_call_id": "call_Ab12Ab12Ab12Ab12Ab12Ab12", "content": text}]})
+        };
+        let mut asked = call("{\"password\": \"hunter2x\", \"path\": \"/x\"}");
+        s.clean_question(&mut asked);
+        assert_eq!(asked, call("{\"password\": \"«secret 16»\", \"«secret 14»\": \"/x\"}"));
         // The same names with something else in them are no more than names.
         let mut other = serde_json::json!({"messages": [{"role": "a hunter2x", "id": "call_ hunter2x", "signature": "is hunter2x!"}]});
         s.clean_question(&mut other);
