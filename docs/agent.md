@@ -82,5 +82,10 @@ each time before it starts anything:
 It ends when the time is over, when you say `dismiss`, and for that job when anybody asks for an undo. In our lab the agent's
 machine was gone 0.2 to 0.6 seconds after the first two, and an undo began within 0.3. What it had found until then stays.
 
+Everything it was told, said and asked its model is kept in the folder of that job, and a line in `hired-book` holds the
+paper and a SHA-256 of each file, chained to the line before it. `uchron hired shop --check` reads all of it again and finds a
+letter that was changed since. That does not stop somebody who may write in that folder from writing the whole book anew. So it
+shows the last sum: keep that elsewhere, and `--known SUM` tells whether it still stands in there.
+
 Uchron takes no money and knows no market of agents. Whom you pay and how is between you and them. Only do not let them run
 the model as well, if it is not meant that they read everything.

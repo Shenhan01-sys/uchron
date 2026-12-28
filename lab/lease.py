@@ -155,6 +155,14 @@ def play(seed):
         by_undo, serving = job.told, uchron("status").get("machine")
         asked = json.loads(cli("hired", "--json")[1])["asked"]
         cli("dismiss")
+        # What it did stays written down when nobody is hired any more, and one letter in an old text is noticed.
+        written = json.loads(cli("hired", "--check", "--json")[1])
+        old = sorted((DATA / "mends").glob("*/01-told.txt"))[0]
+        was = old.read_text()
+        old.write_text(was.replace("e", "3", 1))
+        altered = cli("hired", "--check")
+        old.write_text(was)
+        kept_elsewhere, unknown = cli("hired", "--check", "--known", written["last"]), cli("hired", "--check", "--known", "a1" * 32)
         time.sleep(2)
         go_home()
         after, (came, answered) = promises(ledger.promised, shop), journal()
@@ -180,12 +188,15 @@ def play(seed):
         "W7 an undo begins within ten seconds": swapped.get("swapped") is True and bool(starts) and starts[0] <= 10,
         "W7 the undo comes to its end": undone[1] == 0 and serving == SHOP and "goes first" in text_of(by_undo),
         "what it asked counts for all of its time": asked == 1 and len(model.heard) == 3 and all(h["headers"].get("x-api-key", "").startswith("sk-lab") for h in model.heard),
+        "W12 what it did is written down, each time": written["works"] >= 3 and written["wrong"] == [] and kept_elsewhere[0] == 0,
+        "W12 one letter that is changed is noticed, and a book without the sum that was kept": altered[0] == 3 and old.parent.name in altered[1]
+            and unknown[0] == 3,
         "W14 nobody waited for more than four seconds": slowest is not None and slowest < 4,
         "W14 nothing is left": left == [] and all(g[1] is not None for k, g in gone.items() if k != "undo"),
         "every promise is kept, once": whole(after),
     }, {"kind": "lease", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:3], "promises": after, "gone_after_s": gone,
         "undo_began_after_s": starts, "slowest_request_s": slowest, "sat": sat, "asked": asked, "heard": len(model.heard), "left": left,
-        "disks_left": sorted(disks_left), "serving": serving, "swapped": swapped.get("swapped"), "paper": paper[1], "undone": undone[0][-400:],
+        "disks_left": sorted(disks_left), "serving": serving, "swapped": swapped.get("swapped"), "paper": paper[1], "written": written, "altered": altered[1][-300:], "undone": undone[0][-400:],
         "told": {k: text_of(v)[-300:] for k, v in {"nobody": nobody, "other": other, "dismissal": by_dismissal, "again": again, "time": by_time, "late": late, "undo": by_undo}.items()}}
 
 

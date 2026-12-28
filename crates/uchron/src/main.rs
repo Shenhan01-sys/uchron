@@ -7,6 +7,7 @@
 
 mod align;
 mod audit;
+mod book;
 mod clock;
 mod compare;
 mod control;
@@ -64,7 +65,7 @@ usage:
   uchron hire <machine> --agent-image NAME@sha256:SUM --agent COMMAND --until TIME [--agent-with FILE]...
                         [--model-at URL [--model-key-file FILE] [--model NAME] [--answer-tokens 16000] [--asks 200]]
                         [--looks 20] [--tries 5]
-  uchron hired <machine> [--json]
+  uchron hired <machine> [--check [--known SUM]] [--json]
   uchron dismiss <machine>
   uchron undo <machine> [--anyway]
   uchron keep <machine>
@@ -142,7 +143,9 @@ reads what the agent does: pages of the copy, and what stands on its disk.
 hire writes down that somebody else's agent may work here, and mend --hired and audit --hired then have it do that. It
 always lives in a ROOM. The gate starts only the image and the files that were hired, until the time is over, and --asks
 counts for all of that time. dismiss ends it at once: what the agent is at is broken off, and its machine goes. So does an
-undo, which waits for no agent. hired tells who it is, what is left, and who reads what it sees. Uchron takes no money.
+undo, which waits for no agent. hired tells who it is, what is left, and who reads what it sees. All that a hired agent was
+told, said and asked is written down with its sums, and hired --check finds a letter that was changed since. Uchron takes no
+money.
 
 audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
 since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
@@ -184,7 +187,7 @@ const STARTS: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 6] = ["swap", "json", "anew", "anyway", "beside", "hired"];
+const SWITCHES: [&str; 7] = ["swap", "json", "anew", "anyway", "beside", "hired", "check"];
 
 const WATCHING: [&str; 13] = [
     "with",
@@ -806,6 +809,15 @@ fn on_paper(a: &Args, data: &Path) -> Res<(mend::Agent, usize, usize)> {
     Ok((mend::Agent { command, room: Some(json!({"hired": true})) }, number("looks"), number("tries")))
 }
 
+/// Writes into the book what a hired agent did, when it was one, and whatever came of it.
+fn written_down(a: &Args, data: &Path, work: &str, paper: &Option<Value>, dir: &Path) -> Res<()> {
+    if a.flag("hired").is_none() {
+        return Ok(());
+    }
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or("a piece of work without a folder")?;
+    book::write(data, &format!("{work}s/{name}"), json!({"work": work, "paper": paper}), gate::now())
+}
+
 /// Writes down that an agent may work for this gate.
 fn hire(raw: &[String]) -> Res<()> {
     let known: Vec<&str> = ROOM.iter().copied().chain(["agent", "until", "looks", "tries"]).collect();
@@ -829,8 +841,16 @@ fn hire(raw: &[String]) -> Res<()> {
 
 /// Tells who is hired. It exits with 3 when nobody is, or the time is over.
 fn hired(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw, &["json"], 1, false)?;
+    let a = Args::parse(raw, &["json", "check", "known"], 1, false)?;
     let data = a.data(a.word(0, "machine")?);
+    if a.flag("check").is_some() || a.flag("known").is_some() {
+        let r = book::check(&data, a.flag("known"))?;
+        println!("{}", if a.flag("json").is_some() { r.to_string() } else { book::text(&r) });
+        if r["wrong"].as_array().is_some_and(|wrong| !wrong.is_empty()) {
+            std::process::exit(REFUSED);
+        }
+        return Ok(());
+    }
     let (paper, asked, now) = (lease::read(&data)?, lease::asked(&data), gate::now());
     let holds = paper.as_ref().is_some_and(|p| p["until"].as_f64().is_some_and(|until| until > now));
     match (a.flag("json").is_some(), &paper) {
@@ -920,7 +940,10 @@ async fn mend(raw: &[String]) -> Res<()> {
         looks: number("looks", 20)?.min(looks),
         dir: std::fs::canonicalize(&dir)?,
     };
-    let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await?;
+    let paper = lease::read(&data)?;
+    let r = mend::mend(&mut control::Line::open(&data.join("control.sock")).await?, &plan).await;
+    written_down(&a, &data, "mend", &paper, &plan.dir)?;
+    let r = r?;
     let told = plan.dir.display().to_string();
     let Some(script) = r["script"].as_str() else {
         if a.flag("json").is_some() {
@@ -1038,6 +1061,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         true => Value::Null,
         false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
     };
+    let paper = lease::read(&data)?;
     // The verdict is there before anybody is asked for an opinion, and stays as it is.
     // Whether the agent is still hired is found out only now: when it is not, there is a verdict all the same.
     let agent = match (a.flag("hired"), a.flag("agent")) {
@@ -1064,6 +1088,7 @@ async fn audit(raw: &[String]) -> Res<()> {
         r["agent"] = told.unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
     std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;
+    written_down(&a, &data, "audit", &paper, &dir)?;
     match a.flag("json").is_some() {
         true => println!("{r}"),
         false => println!("\n{}", audit::text(machine, &r, &began)),
