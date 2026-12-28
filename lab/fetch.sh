@@ -24,7 +24,8 @@ if [ "${1:-shop}" = store ]; then
 fi
 get kanboard-1.2.60.zip https://github.com/kanboard/kanboard/archive/refs/tags/v1.2.60.zip &
 lp=https://launchpad.net/ubuntu/+archive/primary/+files
-get nginx-common_1.24.0-2ubuntu7.15_all.deb "$lp/nginx-common_1.24.0-2ubuntu7.15_all.deb" &
-for v in 7.15 7.16 7.18; do get "nginx_1.24.0-2ubuntu${v}_$arch.deb" "$lp/nginx_1.24.0-2ubuntu${v}_$arch.deb" & done
+for v in 7.15 7.16 7.18; do
+  for part in "nginx_1.24.0-2ubuntu${v}_$arch.deb" "nginx-common_1.24.0-2ubuntu${v}_all.deb"; do get "$part" "$lp/$part" & done
+done
 wait
 (cd parts && sha256sum --check --ignore-missing --strict ../SHA256SUMS)

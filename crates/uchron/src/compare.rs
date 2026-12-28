@@ -188,6 +188,7 @@ impl Diff {
             was: text(&c.was),
             now: text(&c.now),
             code: Some(c.label.clone().unwrap_or_default()),
+            at: c.at,
             ..Diff::default()
         }
     }
@@ -199,6 +200,8 @@ pub struct Code {
     pub was: Vec<u8>,
     pub now: Vec<u8>,
     pub label: Option<Vec<u8>>,
+    /// Two things may have one code, and one of them another somewhere else.
+    pub at: Place,
 }
 
 /// What one comparison found.
@@ -265,7 +268,8 @@ fn http_date_length(b: &[u8]) -> Option<usize> {
 }
 
 /// How long the code at the start of `b` is, when it is one in base 64: that may hold signs which otherwise end a word,
-/// and in a cookie or a link they are written as `%2B`. When it is none, how far no code begins either.
+/// and in a cookie or a link they are written as `%2B`. When it is none, how far no code begins either. One in ninety
+/// thousand of 16 bytes has no small letter. Such a one is known by what it is filled up with, to a length of fours.
 fn base64_length(b: &[u8]) -> Result<usize, usize> {
     let escaped = |at: usize, signs: [&[u8]; 2]| {
         signs.iter().any(|s| b[at..].len() >= 3 && b[at..at + 3].eq_ignore_ascii_case(s))
@@ -282,16 +286,20 @@ fn base64_length(b: &[u8]) -> Result<usize, usize> {
         long += 1;
     }
     let body = &b[..i];
+    let mut filled = long;
     for _ in 0..2 {
         match b.get(i) {
             Some(b'=') => (i, signs) = (i + 1, signs + 1),
             Some(b'%') if escaped(i, [b"%3D", b"%3D"]) => (i, signs) = (i + 3, signs + 1),
             _ => break,
         }
+        filled += 1;
     }
     let has = |kind: fn(&u8) -> bool| body.iter().any(kind);
     let mixed = has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
-    if long >= 20 && signs > 0 && mixed { Ok(i) } else { Err(body.len()) }
+    let ends = filled > long && filled % 4 == 0 && !b.get(i).is_some_and(|c| word_byte(*c));
+    let one_case = ends && has(u8::is_ascii_digit) && has(u8::is_ascii_alphabetic);
+    if long >= 20 && signs > 0 && (mixed || one_case) { Ok(i) } else { Err(body.len()) }
 }
 
 /// Whether a code in base 64 may begin here: with a letter or a digit, or right behind a sign that opens a value.
@@ -655,7 +663,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
         if times.is_some_and(|(u, v)| window.explains(u, v)) {
             out.times += 1;
         } else if times.is_none() && random_like(&x, &y) {
-            out.codes.push(Code { was: x, now: y, label: code_label(&a, at) });
+            out.codes.push(Code { was: x, now: y, label: code_label(&a, at), at: place });
         } else if drawn(&a, &signs, at) {
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), at: place, ..Diff::default() });
         } else {
@@ -692,8 +700,8 @@ pub fn answers(orig: &Response, twin: &Response, window: &Window) -> Outcome {
         return out;
     }
     let mut headers = bytes(&compared_headers(orig), &compared_headers(twin), window);
-    for d in &mut headers.diffs {
-        d.at.0 = d.at.0.map(|(at, long)| (at + HEADERS, long));
+    for at in headers.diffs.iter_mut().map(|d| &mut d.at).chain(headers.codes.iter_mut().map(|c| &mut c.at)) {
+        at.0 = at.0.map(|(at, long)| (at + HEADERS, long));
     }
     out.add(headers);
     out.add(bytes(&window.compared(orig.plain()), &window.compared(twin.plain()), window));
@@ -800,10 +808,22 @@ mod tests {
         let orig = b"<input value=\"a1b2c3d4e5f6g7h8\"> made 1767225601 by ana";
         let twin = b"<input value=\"z9y8x7w6v5u4t3s2\"> made 1767225600 by ana";
         let out = bytes(orig, twin, &w);
-        let Code { was, now, label } = &out.codes[0];
+        let Code { was, now, label, .. } = &out.codes[0];
         assert_eq!((was.as_slice(), now.as_slice()), (&b"a1b2c3d4e5f6g7h8"[..], &b"z9y8x7w6v5u4t3s2"[..]));
         assert_eq!(label.as_deref(), Some(&b"<input value=\""[..]));
         assert_eq!((out.times, out.diffs.len()), (1, 0));
+    }
+
+    /// It is one code whatever letters it happened to be drawn with, and a path or a name before a value is none.
+    #[test]
+    fn a_code_in_base_64_without_a_small_letter_is_a_code() {
+        let odd = b"sid=0GOQ9BPDDXZI2U%2FKWPEFR4KR4GCPQV0%3D; path=/";
+        let out = bytes(b"sid=FWc5j6BZFM8jUyvtsJHWjf1uOjm5tb8%3D; path=/", odd, &Window::default());
+        assert_eq!((out.codes.len(), out.diffs.len()), (1, 0), "{out:?}");
+        assert_eq!(out.codes[0].now, b"0GOQ9BPDDXZI2U%2FKWPEFR4KR4GCPQV0%3D");
+        for none in ["thenumberofthething2026=17", "/a/long/way/to/the/thing/20=17"] {
+            assert!(!words(none.as_bytes()).iter().any(|w| w.len() > 24), "{none}");
+        }
     }
 
     #[test]

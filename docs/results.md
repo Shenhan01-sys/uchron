@@ -4,18 +4,18 @@
 
 <!--series-->
 The [x86-64 workflow](../.github/workflows/x86-64.yml) builds everything from nothing on clean servers of GitHub's,
-every round on a new one. On 27 December it ran each of 21 kinds of rounds three times, every time with other visitors:
-**all 63 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52102994298) is public, with
+every round on a new one. On 28 December it ran each of 23 kinds of rounds three times, every time with other visitors:
+**all 69 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52208553057) is public, with
 the log of each, and what each said at its end is in [`results/`](../results). The code is that of
-[`86c7c4e`](https://github.com/Shenhan01-sys/uchron/commit/86c7c4e), on virtax 0.1.23.
+[`4cf6eae`](https://github.com/Shenhan01-sys/uchron/commit/4cf6eae), on virtax 0.1.23.
 
-The applications had promised to keep 3,042 tasks, issues, commits and orders. None was lost and none doubled. By the
-reports that the rounds left behind, patched machines took over 69 times, and in each of 129 tries to patch the
+The applications had promised to keep 4,347 tasks, issues, commits and orders. None was lost and none doubled. By the
+reports that the rounds left behind, patched machines took over 75 times, and in each of 192 tries to patch the
 unpatched twin showed that the replay could be trusted. Tries on a journal that we had falsified on purpose are not
 among them: what became of those is in the results of the rounds called tamper.
 
 One goal we had set beforehand was not reached, though no round fails by it. Replaying requests side by side, as they
-came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.04 to 1.10 times as
+came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.00 to 1.11 times as
 fast.
 
 Three points took too long and gave way to visitors, who had waited 4.0 seconds at most. The table below has only the
@@ -25,28 +25,23 @@ points that were taken.
 <!--waits-->
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 113 | 0.064 s | 0.16 s | 0.82 s |
-| the same, eighty in a row and three times over | 245 | 0.066 s | 0.11 s | 2.56 s |
-| a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.063 s | 0.21 s | 0.33 s |
-| a point of the shop and its database, with the gate shut for both | 9 | 0.15 s | 0.24 s | 0.78 s |
-| a point of Gitea being taken | 12 | 0.067 s | 0.76 s | 2.82 s |
-| the patched shop taking over | 57 | 0.006 s | 0.017 s | 1.53 s |
-| the patched shop and its database taking over | 6 | 0.013 s | 0.045 s | 0.85 s |
-| the patched Gitea taking over | 6 | 0.005 s | 0.10 s | 0.82 s |
+| a point of the shop being taken | 125 | 0.066 s | 0.14 s | 0.82 s |
+| the same, eighty in a row and three times over | 244 | 0.063 s | 0.088 s | 1.91 s |
+| a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.16 s | 0.26 s | 1.02 s |
+| a point of the shop and its database, with the gate shut for both | 9 | 0.23 s | 0.40 s | 0.81 s |
+| a point of Gitea being taken | 12 | 0.072 s | 0.90 s | 1.18 s |
+| the patched shop taking over | 63 | 0.005 s | 0.020 s | 0.99 s |
+| the patched shop and its database taking over | 6 | 0.011 s | 0.020 s | 0.17 s |
+| the patched Gitea taking over | 6 | 0.004 s | 0.050 s | 0.77 s |
 <!--/waits-->
 
 These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
 be judged within 20 seconds, nothing is swapped and the machine goes on. In an earlier series one Gitea, just updated, took
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
-The same workflow draws 500 histories by lot, of an application made up to change its answers in every way we know, with
-20 kinds of patches, good and bad. The answer to each is known beforehand, and uchron's is the same every time. On 27
-December it was not, twice. In one history a second had turned while the application was at a write, and codes made of
-that second went unchecked: a patch that spoils nothing else could have gone in. In another a bad patch was refused, but
-one of the answers it had spoiled was missing from the report. Now a second turns on purpose in a third of these
-histories, and that has a round of its own.
-
-The rounds failed often on the way there, and what each failure taught is in the commits.
+A green series does not mean that uchron makes no mistakes. Of the seven before it, six were red, and in the one that was
+green two bad patches could still have gone in. [Below](#histories-drawn-by-lot) is what went wrong. The days here are those
+of UTC. In Jakarta, where uchron was written, it is seven hours later.
 
 ## What the rounds do
 
@@ -64,7 +59,13 @@ working in it:
 - a receipt that the shop makes right before a second is over, and hands out right behind that: a patch that spoils only
   receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
-- the same from a time instead of a point, on points nobody asked for, eighty of them in a row;
+- security updates held against the hours before: one that closes a hole nobody came through, the one Ubuntu pulled back, one
+  that works, and one with nobody to start the server again. `uchron audit` must blame nobody, name the one that breaks
+  pages, recommend the third, and have no verdict on the last. Then an intruder comes through the hole: now it must name
+  that one request, and its last line must put the update in;
+- what the shop lacks by its own package manager, and `uchron updates` must come to just that; with one letter changed on the
+  way from the archive, or with another archive written into the shop's sources, it must refuse;
+- a patch from a time instead of a point, on points nobody asked for, eighty of them in a row;
 - a shop with 1 GiB in memory that nobody ever took a point of, and then a point every two seconds: the first must be there
   before anybody comes in, one that takes long must give way, and none may get lost or be left over;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
@@ -82,6 +83,50 @@ Then a second application that uchron was not made with in mind, Gitea: one Go p
 A patch that changes nothing must go in without a word, and so must Gitea's own security release, 28.5.0 over 28.4.0.
 It took five rules to say what to expect there: that sizes in KiB differ from machine to machine, that the bell counts
 notifications by who was faster, and three for what the release changes in its pages.
+
+## Histories drawn by lot
+
+The same workflow has 14 more jobs, and each draws 500 histories by lot: an application made up to change its answers in
+many ways, somebody who breaks into it, visitors, and one of 20 kinds of patches, good and bad. The answer to each is known
+beforehand. In the last series uchron's was that one **in all 7,000**, of which 6,000 had never been drawn before.
+
+One thing it cannot know: a patch that says no and does the intruder's bidding all the same goes in when no visitor asks for
+a page that would show it. That was so in 4 of the 318 histories with such a patch.
+
+It took fifteen runs to get there. They drew 102,000 histories, some of them more than once, and in 25 uchron's answer was not
+the known one. Some of these were mistakes of uchron's, such as a good patch refused, and some were in what we had written down
+as known. **In two a bad patch went in**: in number 19438 one that sometimes serves a page of the time before, and in number
+28214 one that closes only one of two holes. Two jobs stopped before their end.
+
+| Run | Code | Histories | Not as known | Job that stopped |
+|---|---|---|---|---|
+| [52142917208](https://github.com/Shenhan01-sys/uchron/actions/runs/52142917208) | `a1192b9` | 3,000 | 615, 830, 1758, 2888 | |
+| [52146205603](https://github.com/Shenhan01-sys/uchron/actions/runs/52146205603) | `d685bec` | 6,000 | | |
+| [52151777261](https://github.com/Shenhan01-sys/uchron/actions/runs/52151777261) | `3ea0cb9` | 1,500 | | |
+| [52153979069](https://github.com/Shenhan01-sys/uchron/actions/runs/52153979069), series 1 | `66d64f1` | 6,000 | 7223, 8715, 9411, 10964 | |
+| [52157589061](https://github.com/Shenhan01-sys/uchron/actions/runs/52157589061) | `f71a2b5` | 9,000 | 12723 | |
+| [52160088207](https://github.com/Shenhan01-sys/uchron/actions/runs/52160088207) | `8d92f0e` | 9,500 | 8829, 16952, **19438**, 19985, 20227, 22142, 23582, 23584, 23845 | |
+| [52164289103](https://github.com/Shenhan01-sys/uchron/actions/runs/52164289103) | `de8de10` | 9,500 | 25305, **28214**, 28341 | |
+| [52167564756](https://github.com/Shenhan01-sys/uchron/actions/runs/52167564756) | `702f302` | 9,000 | | from 33501 |
+| [52169889292](https://github.com/Shenhan01-sys/uchron/actions/runs/52169889292), series 2 | `cb20f0f` | 7,000 | 39943 | |
+| [52174420192](https://github.com/Shenhan01-sys/uchron/actions/runs/52174420192), series 3 | `cc096bd` | 6,500 | | from 47501 |
+| [52177614697](https://github.com/Shenhan01-sys/uchron/actions/runs/52177614697), series 4 | `35ce64f` | 7,000 | 55989, 56640 | |
+| [52180525533](https://github.com/Shenhan01-sys/uchron/actions/runs/52180525533), series 5 | `f4b1a49` | 7,000 | | |
+| [52184436342](https://github.com/Shenhan01-sys/uchron/actions/runs/52184436342), series 6 | `4ccf8ba` | 7,000 | | |
+| [52203218545](https://github.com/Shenhan01-sys/uchron/actions/runs/52203218545), series 7 | `f8ed2ef` | 7,000 | 83068 | |
+| [52208553057](https://github.com/Shenhan01-sys/uchron/actions/runs/52208553057), series 8 | `4cf6eae` | 7,000 | | |
+
+Of the 25, 20 are drawn again whenever the tests run; the other five had the same causes as some of those, as far as we could
+see. With real applications, series 1 failed in 2 of its
+69 rounds, and series 2 and 6 in 1. Those two were the same thing: `uchron blame` named the right request, in 66.9 and in 83.9
+seconds, and we had set a minute. In the last series it took 7.7 to 12.4.
+
+In number 83068 a page tells two things in an order that is rare, and uchron took that for the intruder's work that still showed. A
+good patch could have been refused for the same reason.
+
+What the lot does not draw it does not test. In series 5 all was as known, and yet two bad patches could have gone in, for a
+rule that forgives codes drawn by chance forgave codes made from the time as well. The made-up application has no code that is
+made of the minute, so no history could have shown it. Somebody who had not written that rule found it, by trying to break it.
 
 ## A store on a busy day
 

@@ -7,13 +7,16 @@ on:
     inputs:
       kinds:
         description: Which rounds to run
-        default: '["broken", "good", "past", "attack", "turn", "blame", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "warm", "pair", "store", "forge-same", "forge-update"]'
+        default: '["broken", "good", "past", "attack", "turn", "blame", "audit", "updates", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "warm", "pair", "store", "forge-same", "forge-update"]'
       seeds:
         description: How often to run each, every time with other visitors
         default: '[1, 2, 3]'
       histories:
-        description: How many histories to draw by lot
+        description: How many histories to draw by lot, in each part
         default: '500'
+      firsts:
+        description: The history each part begins with. Five hundred take six minutes, so thousands go in parts, side by side
+        default: '[1]'
       clock:
         description: Give service to have virtax run the clock helper in every round, instead of one put in by hand
         default: ''
@@ -38,6 +41,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: lab/first.sh
       - name: The helper with a real clock, and with real connections in a network of their own
         run: |
           tests=$(cargo test -p uchron-clock --lib --no-run 2>&1 | sed -n 's/.*(\(target.*\)).*/\1/p')
@@ -56,6 +60,10 @@ jobs:
   chance:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        first: ${{ fromJSON(inputs.firsts || '[1]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -68,6 +76,7 @@ jobs:
         run: cargo test --release chance -- --nocapture
         env:
           UCHRON_HISTORIES: ${{ inputs.histories || '500' }}
+          UCHRON_FIRST: ${{ matrix.first }}
 
   round:
     needs: build
@@ -79,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "turn", "blame", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "warm", "pair", "store", "forge-same", "forge-update"]') }}
+        kind: ${{ fromJSON(inputs.kinds || '["broken", "good", "past", "attack", "turn", "blame", "audit", "updates", "mend", "service", "restart", "outage", "tamper", "speed", "gate", "unasked", "second", "many", "warm", "pair", "store", "forge-same", "forge-update"]') }}
         seed: ${{ fromJSON(inputs.seeds || '[1]') }}
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +153,7 @@ jobs:
             uchron-demo
             /tmp/uchron-lab/reports
             /tmp/uchron-lab/mends
+            /tmp/uchron-lab/audits
             /tmp/uchron-lab/watch.log
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4

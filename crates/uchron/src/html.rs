@@ -9,15 +9,15 @@ use std::collections::BTreeSet;
 const TICKS: usize = 500;
 
 const STYLE: &str = "\
-:root{--bg:#fbfaf7;--ink:#1d1f23;--soft:#6a6f78;--line:#dcd9d0;--tick:#c3c6cb;--bad:#c8372d;--good:#1f8a5b;--own:#d98a00;--card:#fff}\
-@media(prefers-color-scheme:dark){:root{--bg:#15171a;--ink:#e9e7e1;--soft:#9aa0a8;--line:#2c3036;--tick:#4a5058;--bad:#ff6b5e;--good:#4cc38a;--own:#f0b03f;--card:#1c1f23}}\
+:root{--bg:#fbfaf7;--ink:#1d1f23;--soft:#6a6f78;--line:#dcd9d0;--tick:#c3c6cb;--bad:#c8372d;--good:#1f8a5b;--own:#d98a00;--look:#7a4fd0;--card:#fff}\
+@media(prefers-color-scheme:dark){:root{--bg:#15171a;--ink:#e9e7e1;--soft:#9aa0a8;--line:#2c3036;--tick:#4a5058;--bad:#ff6b5e;--good:#4cc38a;--own:#f0b03f;--look:#b79bff;--card:#1c1f23}}\
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif}\
 main{max-width:60rem;margin:0 auto;padding:2.5rem 1.25rem 4rem}h1{font-size:1.7rem;line-height:1.25;margin:.2rem 0 .6rem}\
 h2{font-size:1.05rem;margin:2.4rem 0 .7rem}p{margin:.4rem 0}.soft{color:var(--soft)}\
 .verdict{border-left:5px solid var(--bad);padding:.1rem 0 .1rem 1.1rem}.verdict.fine{border-color:var(--good)}\
 .lane{display:grid;grid-template-columns:11rem 1fr;gap:1rem;align-items:center;padding:.55rem 0}\
 .lane+.lane{border-top:1px solid var(--line)}.lane b{display:block}.lane small{color:var(--soft);display:block;line-height:1.35}\
-svg{width:100%;height:44px;display:block}.t{fill:var(--tick)}.bad{fill:var(--bad)}.good{fill:var(--good)}.own{fill:var(--own)}\
+svg{width:100%;height:44px;display:block}.t{fill:var(--tick)}.bad{fill:var(--bad)}.good{fill:var(--good)}.own{fill:var(--own)}.look{fill:var(--look)}\
 .gone{fill:none;stroke:var(--soft);stroke-width:1;stroke-dasharray:3 3}\
 .key span{margin-right:1.3rem;white-space:nowrap}.key i{display:inline-block;width:.7rem;height:.7rem;border-radius:2px;margin-right:.4rem;vertical-align:-1px}\
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.9rem 1.1rem;margin:.7rem 0}\
@@ -89,10 +89,11 @@ fn histories(r: &Value) -> String {
     };
     let (own, expected) = (groups(false), groups(true));
     let attack = &r["attack"];
-    let (blows, fended) = (numbers(&attack["requests"]), numbers(&attack["fended"]));
+    let (blows, unsure) = (numbers(&attack["requests"]), numbers(&attack["unsure"]));
+    let fended: BTreeSet<u64> = numbers(&attack["fended"]).difference(&unsure).copied().collect();
     let (healed, shows) = (numbers(&attack["healed"]), numbers(&attack["shows"]));
     let hurt: BTreeSet<u64> = healed.union(&shows).copied().collect();
-    let open: BTreeSet<u64> = blows.difference(&fended).copied().collect();
+    let open: BTreeSet<u64> = blows.difference(&fended).copied().filter(|no| !unsure.contains(no)).collect();
     let mut out = String::from("<h2>The same requests, lived through more than once</h2><div class=\"card\">");
     out.push_str(&lane(
         "What happened",
@@ -112,7 +113,15 @@ fn histories(r: &Value) -> String {
         history(
             from,
             count,
-            &[("own", &own), ("bad", &open), ("bad", &shows), ("good", &fended), ("good", &healed), ("t", &expected)],
+            &[
+                ("own", &own),
+                ("bad", &open),
+                ("bad", &shows),
+                ("look", &unsure),
+                ("good", &fended),
+                ("good", &healed),
+                ("t", &expected),
+            ],
         ),
     ));
     out.push_str(
@@ -123,8 +132,38 @@ fn histories(r: &Value) -> String {
             "<span><i style=\"background:var(--bad)\"></i>the attack, and answers that show its work</span>\
              <span><i style=\"background:var(--good)\"></i>as if it had never come</span>",
         );
+        if !unsure.is_empty() {
+            out.push_str("<span><i style=\"background:var(--look)\"></i>the attack, and nobody knows yet whether this is a no</span>");
+        }
     }
     out + "<span><i style=\"background:var(--own)\"></i>changed by the patch, and nobody expects it</span></p>"
+}
+
+/// Both answers to an attack that still got a 200, for somebody to look at.
+fn looks(attack: &Value) -> String {
+    let unsure = numbers(&attack["unsure"]);
+    let mut out = String::new();
+    for b in crate::report::asked_first(attack).into_iter().filter(|b| crate::report::to_look_at(b)) {
+        let (no, both) = (b["no"].as_u64().unwrap_or(0), &b["both"]);
+        let ask = if unsure.contains(&no) {
+            "The patch is refused until you say that this is a no"
+        } else {
+            "Look whether this is a no"
+        };
+        let same = match (both["same"].as_u64(), both["words"].as_u64()) {
+            (Some(same), Some(words)) => format!("{same} of the {words} words it got then are still told."),
+            _ => "Its answers were not kept. Ask for it by hand.".into(),
+        };
+        out.push_str(&format!("<div class=\"card look\"><b>Request {no}</b><p>{ask}. {same}</p>"));
+        for (when, k) in [("Then", "was"), ("Now", "now")] {
+            if let Some(said) = both[k].as_str() {
+                let said = if said.is_empty() { "(nothing)" } else { said };
+                out.push_str(&format!("<p class=\"soft\">{when}</p><pre>{}</pre>", text(said)));
+            }
+        }
+        out.push_str("</div>");
+    }
+    if out.is_empty() { out } else { format!("<h2>What the attack is told now</h2>{out}") }
 }
 
 fn group(g: &Value) -> String {
@@ -178,6 +217,7 @@ pub fn page(r: &Value) -> String {
     }
     out.push_str("</div>");
     out.push_str(&histories(r));
+    out.push_str(&looks(&r["attack"]));
     let groups = r["candidate"]["groups"].as_array().cloned().unwrap_or_default();
     if !groups.is_empty() {
         out.push_str("<h2>What the patch itself changed</h2>");
@@ -250,6 +290,24 @@ mod tests {
         assert_eq!((count(lanes[0], "bad"), count(lanes[0], "good")), (2, 0), "the attack and what it did");
         assert_eq!((count(lanes[1], "gone"), count(lanes[1], "good")), (1, 1));
         assert_eq!((count(lanes[2], "good"), count(lanes[2], "own"), count(lanes[2], "bad")), (2, 2, 0));
+    }
+
+    #[test]
+    fn an_attack_that_may_still_get_in_is_not_drawn_as_fended_off_and_both_answers_are_shown() {
+        let mut r = report();
+        r["attack"]["unsure"] = json!([45]);
+        r["attack"]["became"] = json!([{"no": 45, "status": [200, 200],
+            "both": {"same": 9, "words": 10, "was": "all <b>customers</b>", "now": "Access denied all <b>customers</b>"}}]);
+        let page = page(&r);
+        let last = page.split("<div class=\"lane\">").last().unwrap();
+        assert_eq!(last.matches("<rect class=\"good\"").count(), 1, "only the page that the attack had spoilt");
+        assert_eq!(last.matches("<rect class=\"look\"").count(), 1);
+        assert_eq!(last.matches("<rect class=\"bad\"").count(), 0);
+        for part in
+            ["nobody knows yet", "9 of the 10 words", "Access denied all &lt;b&gt;customers", "refused until you say"]
+        {
+            assert!(page.contains(part), "{part} not in {page}");
+        }
     }
 
     #[test]

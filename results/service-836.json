@@ -1,0 +1,71 @@
+{
+ "kind": "service",
+ "seed": 836,
+ "requests": 121,
+ "failed": [],
+ "promises": {
+  "promised": 26,
+  "missing": 0,
+  "doubled": 0
+ },
+ "strangers": {
+  "B 0\n": "",
+  "T 1000000000\n": "",
+  "K wrong\nT 1000000000\n": "",
+  "K \nT 1000000000\n": "",
+  "K c1d23669293bfae024405d8a46f888dc0466b28a6b81dba\nT 1000000000\n": ""
+ },
+ "copy_off_s": 0.001,
+ "swapped_off_s": -0.006,
+ "saw_today": 0,
+ "went_back": [],
+ "until": 1798424914.477688,
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 51.744358,
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_e793e8288b2c6ef7fdb8, each shut in by itself"
+  ],
+  [
+   1.24,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   1.336,
+   "lab-shop-candidate-1 is patched and replays from request 44"
+  ],
+  [
+   3.617,
+   "84 requests replayed: 10 answers of lab-shop-candidate-1 are other than the machine's, and without the attack 9 are other"
+  ],
+  [
+   3.679,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   3.796,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   3.8,
+   "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "G3 virtax puts the helper in, and nobody else has to": true,
+  "G1 without the key nobody is answered": true,
+  "G1 and nobody changes the clock": true,
+  "with it the gate is": true,
+  "G4 nobody in the machine sees it, or ends it": true,
+  "no visitor's request failed": true,
+  "the right patch goes in, and the replay could be trusted": true,
+  "what the intruder did never happened": true,
+  "every promise is kept, once": true,
+  "G5 a twin never sees today before it has lived through the past": true,
+  "G6 the clock of somebody else's copy runs as ever": true,
+  "after the swap the clock runs, and tells today": true,
+  "only the machine that answers is left": true
+ },
+ "passed": true
+}

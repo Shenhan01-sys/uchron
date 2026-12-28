@@ -4,7 +4,7 @@
 //! patched then make the same code, and it is not the machine's. When the patched one makes a third, the replay is done
 //! once more with the clock held in the other second. If that is no better, that write was not the reason.
 
-use crate::twin::{held, moments};
+use crate::twin::{Heard, held, moments};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How often a replay is done once more for this.
@@ -17,6 +17,8 @@ pub type Turned = (u64, f64, f64);
 pub struct Seconds {
     /// Where the clock is held for a write, when that is not where a twin holds it by itself.
     pub held: BTreeMap<u64, f64>,
+    /// What the replays so far heard: a code that stays the same whatever is moved was made of no second.
+    pub before: Vec<Heard>,
     /// The write that was moved last, where the clock was held for it before, and the first code that was odd then.
     last: Option<(u64, Option<f64>, u64)>,
     tried: BTreeSet<(u64, u64)>,

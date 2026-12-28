@@ -8,6 +8,7 @@
 use crate::{
     Res,
     compare::{self, Diff, SHOWN},
+    http1::Response,
     judge::{Judged, numbers},
     points::shown,
     rules::blank,
@@ -39,6 +40,12 @@ pub fn read(reports: &Path, run: Option<u64>) -> Res<Value> {
 /// How many request numbers the text names before it only counts the rest.
 const NAMED: usize = 5;
 const WIDE: usize = 72;
+/// From how many lines on no more is told of what an attack got.
+const LOOKS: usize = 40;
+/// How many parts are shown that are the same in two answers, how much of one, and how much of a text is kept.
+const PARTS: usize = 3;
+const PART: usize = 240;
+const KEPT: usize = 6_000;
 /// How many headers are named that only some requests for one page carry.
 const ODD: usize = 3;
 
@@ -226,6 +233,174 @@ fn short(text: &str, n: usize) -> String {
     if flat.chars().count() <= n { flat } else { flat.chars().take(n - 1).chain(['…']).collect() }
 }
 
+/// Whether the patch is refused until somebody says that this request got a no.
+fn waits(attack: &Value, no: u64) -> bool {
+    attack["unsure"].as_array().into_iter().flatten().any(|n| *n == no)
+}
+
+/// What became of each request of an attack, and first of those that somebody has to look at.
+pub fn asked_first(attack: &Value) -> Vec<&Value> {
+    let mut all: Vec<&Value> = attack["became"].as_array().into_iter().flatten().collect();
+    all.sort_by_key(|b| !b["no"].as_u64().is_some_and(|no| waits(attack, no)));
+    all
+}
+
+/// What an attack was told then and would be told now, for whoever has to say whether that is a no.
+fn looks(attack: &Value, all: &[u64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in asked_first(attack) {
+        let Some(no) = f["no"].as_u64().filter(|no| all.contains(no)) else { continue };
+        // Those that somebody has to accept by their number are never left out.
+        if out.len() >= LOOKS && !waits(attack, no) {
+            out.push("             and more, in the file of this report".into());
+            break;
+        }
+        for d in f["told"].as_array().into_iter().flatten() {
+            out.push(format!("             {no}: {} became {}", quote(&d[0]), quote(&d[1])));
+        }
+        if let Some(more) = f["more"].as_u64().filter(|n| *n > 0) {
+            out.push(format!("             {no}: and {} more", count(more, "place")));
+        }
+        let both = &f["both"];
+        match (both["same"].as_u64(), both["words"].as_u64()) {
+            (Some(0), Some(0)) => {
+                out.push(format!("             {no}: it was told nothing then, and now {}", quote(&both["now"])))
+            }
+            (Some(0), Some(n)) => {
+                out.push(format!("             {no}: none of its {} is told any more", count(n, "word")))
+            }
+            (Some(same), Some(n)) => {
+                out.push(format!("             {no}: STILL TOLD AS THEN: {same} of {}", count(n, "word")));
+                let like = both["like"].as_array().into_iter().flatten();
+                let part = |v: &Value| ends_of(v.as_str().unwrap_or(""), PART);
+                out.extend(like.map(|v| format!("             {no}:   {:?}", part(v))));
+            }
+            _ => out.push(format!("             {no}: what is the same in both was not kept: ask for it by hand")),
+        }
+    }
+    out
+}
+
+/// Whether somebody has to look at what an attack is answered now: as before it is no refusal by itself.
+pub fn to_look_at(became: &Value) -> bool {
+    let (was, now) = (&became["status"][0], &became["status"][1]);
+    was == now || (was == 304 && now == 200)
+}
+
+/// What an answer tells, as the judge counts it: where it sends somebody on, and all of its body.
+fn told(answer: &Response) -> Vec<u8> {
+    let to = answer.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));
+    let to = to.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+    let way = to.split_once("://").map_or(to.as_str(), |(_, rest)| rest.find('/').map_or("", |at| &rest[at..]));
+    [way.as_bytes(), b" ", &answer.plain()].concat()
+}
+
+/// The same for somebody who reads it. Of a page's tags only the values stay, for a form holds what it is about in those, and
+/// scripts stay whole, for many a page holds its data in one. Styles go.
+fn legible(told: &[u8]) -> String {
+    let page = String::from_utf8_lossy(told);
+    let (mut out, mut at, mut styles) = (String::new(), 0, true);
+    while let Some(from) = page[at..].find('<').map(|n| at + n) {
+        // What only looks like a tag is told as it stands.
+        if !page[from + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+            out.push_str(&page[at..=from]);
+            at = from + 1;
+            continue;
+        }
+        out.push_str(&page[at..from]);
+        out.push(' ');
+        let ends = page[from..].find('>').map_or(page.len(), |n| from + n);
+        values(&page[from + 1..ends], &mut out);
+        at = (ends + 1).min(page.len());
+        if styles && page[from + 1..].get(..5).is_some_and(|name| name.eq_ignore_ascii_case("style")) {
+            match page[at..].find("</") {
+                Some(n) => at += n,
+                None => styles = false,
+            }
+        }
+    }
+    out.push_str(&page[at..]);
+    let plain = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", " "), ("&amp;", "&")];
+    let out = plain.into_iter().fold(out, |out, (coded, sign)| out.replace(coded, sign));
+    let out: String = out.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What is left when a part begins in the middle of a tag's name: that is no word of the page.
+fn behind_a_tag(part: &[u8]) -> &[u8] {
+    let name = part.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'/').count();
+    if part.get(name) == Some(&b'>') { &part[name + 1..] } else { part }
+}
+
+/// The values in a tag, but for those that only say how a page looks.
+fn values(tag: &str, out: &mut String) {
+    let mut rest = tag;
+    while let Some(at) = rest.find('=') {
+        let name = rest[..at].split_whitespace().next_back().unwrap_or("").to_ascii_lowercase();
+        let after = rest[at + 1..].trim_start();
+        let (value, next) = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => after[1..].split_once(q).unwrap_or((&after[1..], "")),
+            _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+        };
+        if !matches!(name.as_str(), "class" | "style" | "id" | "type" | "rel" | "lang" | "charset") {
+            out.push_str(value);
+            out.push(' ');
+        }
+        rest = next;
+    }
+}
+
+/// The beginning and the end of a text that is too long, with what is left out between them: what matters on a page often
+/// stands behind a menu.
+fn ends_of(text: &str, most: usize) -> String {
+    let all = text.chars().count();
+    if all <= most {
+        return text.to_string();
+    }
+    let first: String = text.chars().take(most / 2).collect();
+    let last: String = text.chars().skip(all - most / 2).collect();
+    format!("{first} [… {} characters left out …] {last}", all - most / 2 * 2)
+}
+
+/// Both answers to an attack for somebody to look at, and what is the same in them: how many of the words it got then are
+/// told now, counted as the judge counts them, and the longest parts of that.
+pub fn both(then: &Response, now: &Response) -> Value {
+    let (was, now) = (told(then), told(now));
+    let [a, b] = [&was, &now].map(|page| compare::words(page));
+    let word = |w: &&&[u8]| w.iter().any(u8::is_ascii_alphanumeric);
+    let mut there: HashMap<&[u8], usize> = HashMap::new();
+    b.iter().filter(word).for_each(|w| *there.entry(w).or_default() += 1);
+    let (mut all, mut same) = (0, Vec::new());
+    for w in a.iter().filter(word) {
+        all += 1;
+        if let Some(n) = there.get_mut(w).filter(|n| **n > 0) {
+            *n -= 1;
+            same.push(String::from_utf8_lossy(w).into_owned());
+        }
+    }
+    let soon = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Patience, &a, &b, Some(soon));
+    let parts = ops.iter().filter_map(|op| match op {
+        similar::DiffOp::Equal { old_index, len, .. } => Some(&a[*old_index..old_index + len]),
+        _ => None,
+    });
+    let mut parts: Vec<(usize, &[&[u8]])> = parts.map(|part| (part.iter().filter(word).count(), part)).collect();
+    parts.sort_by_key(|(words, _)| std::cmp::Reverse(*words));
+    let parts =
+        parts.into_iter().take_while(|(words, _)| *words > 0).map(|(_, part)| legible(behind_a_tag(&part.concat())));
+    let mut like: Vec<String> = parts.filter(|part| !part.is_empty()).take(PARTS).collect();
+    if like.is_empty() && !same.is_empty() {
+        like.push(same.join(" ")); // in another order, or in what is not shown
+    }
+    let like: Vec<String> = like.iter().map(|part| ends_of(part, KEPT)).collect();
+    json!({"same": same.len(), "words": all, "like": like, "was": ends_of(&legible(&was), KEPT), "now": ends_of(&legible(&now), KEPT)})
+}
+
+fn quote(text: &Value) -> String {
+    let text = text.as_str().unwrap_or("");
+    if text.trim().is_empty() { "nothing".into() } else { format!("{:?}", short(text, WIDE)) }
+}
+
 fn count(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
@@ -309,8 +484,11 @@ pub fn blamed(r: &Value) -> String {
         let (at, target) = (shown(b["at"].as_f64().unwrap_or(0.0)), short(&word(&b["target"]), WIDE));
         format!("{:>8}  {at}  {}  {} {target}", b["no"], b["status"], word(&b["method"]))
     }));
+    let anyway = r["anyway"] == true;
     let (who, them) = match all.len() {
+        1 if anyway => ("This request brought it to light".to_string(), "it"),
         1 => ("This request did it".to_string(), "it"),
+        n if anyway => (format!("These {n} brought it to light"), "them"),
         n => (format!("Each of these {n} did it by itself"), "them"),
     };
     let reads = all.iter().any(|b| b["method"] == "GET");
@@ -320,12 +498,19 @@ pub fn blamed(r: &Value) -> String {
         _ => String::new(),
     };
     let without = match r["more"] == true {
-        true => format!("There may be more: a twin that got everything but {them} came to the same"),
-        false => format!("A twin that got everything but {them} never came to that"),
+        true => format!("There may be more: a twin without {them} came to the same"),
+        false if anyway => format!(
+            "A twin without {them} came to the same a day later, so somebody before that may have done it, or time alone"
+        ),
+        false => format!("A twin without {them} never came to that"),
     };
     out.extend([String::new(), format!("{who}{among}. {without}.")]);
     if let Some(n) = r["idle"].as_u64().filter(|n| *n > 0) {
-        out.push(format!("Before request {}, {n} reads were left out: nobody needed later what they told.", r["from"]));
+        out.push(format!(
+            "Before request {}, {n} reads were left out, for nobody needed later what they told. If one of them \
+             did more than tell, such as a link that deletes, this may be wrong.",
+            r["from"]
+        ));
     }
     if r["put_away"] == true {
         out.push("It came to light only later: until then others were still given a page from before that.".into());
@@ -467,8 +652,14 @@ pub fn text(r: &Value) -> String {
             became.entry(how).or_default().extend(f["no"].as_u64());
         }
         for (how, all) in &became {
-            let look = if how.starts_with("still") { ": look whether that is a no" } else { "" };
+            let look = match how.starts_with("still") || how == "304 became 200" {
+                true => ": look whether that is a no",
+                false => "",
+            };
             out.push(format!("           {how}, for {}{look}", numbers(all)));
+            if !look.is_empty() {
+                out.extend(looks(attack, all));
+            }
         }
         let silent: Vec<u64> = attack["silent"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         if !silent.is_empty() {
@@ -550,6 +741,7 @@ mod tests {
             target: target.into(),
             marks: marks.iter().map(|m| m.to_string()).collect(),
             status,
+            alike: false,
             diffs: vec![Diff { was: diff.0.into(), now: diff.1.into(), ..Diff::default() }],
             question: None,
             response: None,
@@ -710,6 +902,132 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_says_no_first_and_goes_on_as_before_is_shown_as_that() {
+        let of_body =
+            |status: u16, body: String| Response { status, reason: "OK".into(), headers: vec![], body: body.into() };
+        let page = |first: &str| {
+            let all = "<title>Shop</title><style>b{color:red}</style><h1>Customers</h1><ul><li>ana smith, card 4111</li>\
+                       <li>bob jones, card 4222, a &lt; b</li></ul><script>let x = 1 < 2;</script><p>bye</p>";
+            of_body(200, format!("{first}{all}"))
+        };
+        let both = both(&page(""), &page("<p>Access denied. Please log in.</p>"));
+        assert_eq!((&both["same"], &both["words"]), (&json!(37), &json!(37)), "{both}");
+        assert!(
+            both["like"][0].as_str().unwrap().contains("ana smith, card 4111 bob jones, card 4222, a < b"),
+            "{both}"
+        );
+        assert!(!both.to_string().contains("color"), "{both}");
+        let of = |both: Value, more: u64| {
+            text(&json!({"attack": {"named": "0", "requests": [0], "unsure": [0], "became": [
+                {"no": 0, "status": [200, 200], "told": [["", "Access denied."]], "more": more, "both": both}]}}))
+        };
+        let told = of(both, 2);
+        for part in [
+            "0: nothing became \"Access denied.\"",
+            "0: and 2 places more",
+            "STILL TOLD AS THEN: 37 of 37 words",
+            "ana smith, card 4111",
+        ] {
+            assert!(told.contains(part), "{part} not in {told}");
+        }
+        let gone = super::both(&page(""), &of_body(200, "no".into()));
+        assert!(of(gone, 0).contains("none of its 37 words is told any more"));
+        let known = of_body(304, String::new());
+        assert!(of(super::both(&known, &page("")), 0).contains("told nothing then, and now \"Shop Customers ana"));
+        assert!(of(Value::Null, 0).contains("was not kept"));
+    }
+    /// The judge counts words also where nobody reads them on a page. A report that did not would say that nothing is left of
+    /// an answer that still hands out everything.
+    #[test]
+    fn what_is_still_told_is_counted_as_the_judge_counts_it_whatever_the_answer_looks_like() {
+        let rows = r#"[{"name":"ana","card":"4111","street":"mill7"},{"name":"bob","card":"4222","street":"lane9"}]"#;
+        let form =
+            "<form><input name=name value=\"ana smith\"><input name=card value='4111 2222'><input value=mill7></form>";
+        let page = |status, to: &str, body: String| {
+            let headers = if to.is_empty() { vec![] } else { vec![("Location".to_string(), to.as_bytes().to_vec())] };
+            Response { status, reason: "OK".into(), headers, body: body.into() }
+        };
+        let far = "/files/all-customers.csv?key=letmein";
+        for (then, now, kept) in [
+            (
+                page(200, "", format!("{{\"ok\":true,\"customers\":{rows}}}")),
+                page(200, "", format!("{{\"ok\":false,\"error\":\"denied\",\"customers\":{rows}}}")),
+                "4111",
+            ),
+            (
+                page(200, "", format!("<h1>Profile</h1>{form}")),
+                page(200, "", format!("<h1>Denied</h1>{form}")),
+                "4111 2222",
+            ),
+            (
+                page(200, "", format!("<h1>Customers</h1><script>window.data={rows}</script>")),
+                page(200, "", format!("<h1>Denied</h1><script>window.data={rows}</script>")),
+                "4222",
+            ),
+            (page(302, far, String::new()), page(302, &format!("http://shop{far}"), "Denied".into()), "letmein"),
+            (
+                page(200, "", format!("<nav>{}</nav><p>ana smith card 4111</p>", "menu entry ".repeat(400))),
+                page(
+                    200,
+                    "",
+                    format!("<h1>Denied</h1><nav>{}</nav><p>ana smith card 4111</p>", "menu entry ".repeat(400)),
+                ),
+                "card 4111",
+            ),
+        ] {
+            let both = both(&then, &now);
+            let (same, words) = (both["same"].as_u64().unwrap(), both["words"].as_u64().unwrap());
+            assert!(same * 2 >= words && same > 0, "{both}");
+            for side in ["was", "now"] {
+                assert!(both[side].as_str().unwrap().contains(kept), "{side}: {both}");
+            }
+            let became = json!([{"no": 7, "status": [then.status, now.status], "told": [], "more": 0, "both": both}]);
+            let told = text(&json!({"attack": {"named": "7", "requests": [7], "unsure": [7], "became": became}}));
+            let still: Vec<&str> = told.lines().filter(|l| l.contains("  7:")).collect();
+            assert!(still[0].contains("STILL TOLD AS THEN"), "{told}");
+            assert!(still[1..].iter().any(|l| l.contains(kept)), "{kept} not in {told}");
+        }
+        // What only decorates, and a page that never ends one of its parts.
+        assert_eq!(legible(b"<b class=x>a</b> 1 < 2 <style>b{c:d}</style>e"), "a 1 < 2 e");
+        assert_eq!(legible(b"<style>all of it"), "all of it");
+        let began = std::time::Instant::now();
+        assert!(!legible("<script><style>".repeat(100_000).as_bytes()).contains('<'));
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn those_that_somebody_has_to_accept_are_shown_first_and_never_left_out() {
+        let one = |no: u64| {
+            let told = [["b", "x"], ["d", "y"], ["f", "z"], ["h", "q"]];
+            json!({"no": no, "status": [200, 200], "told": told, "more": 1, "both": {"same": 3, "words": 5, "like": ["it"]}})
+        };
+        let became: Vec<Value> = (1..=40).map(one).collect();
+        let unsure: Vec<u64> = (25..=40).collect();
+        let told = text(&json!({"attack": {"named": "1", "requests": [1], "unsure": unsure, "became": became}}));
+        for no in 25..=40 {
+            assert!(told.contains(&format!("             {no}: STILL TOLD")), "{no} not in {told}");
+        }
+        assert!(told.contains("and more, in the file of this report") && !told.contains(" 1: STILL"), "{told}");
+    }
+
+    #[test]
+    fn whoever_has_to_say_whether_it_is_a_no_is_shown_what_the_attack_would_be_told() {
+        let told = json!([["the book of all customers", "you may not\u{1b}[2J see this"], ["", "sorry"]]);
+        let mut r = json!({"attack": {"named": "40,41", "requests": [40, 41], "became": [
+            {"no": 40, "status": [200, 200], "told": told},
+            {"no": 41, "status": [200, 403], "told": [["the book", "not for you"]]}]}});
+        let page = text(&r);
+        assert!(page.contains("still 200, with other content, for request 40: look whether that is a no"), "{page}");
+        assert!(page.contains("40: \"the book of all customers\" became \"you may not\\u{1b}[2J see this\""), "{page}");
+        assert!(page.contains("40: nothing became \"sorry\"") && !page.contains("not for you"), "{page}");
+        let one = |no: u64| json!({"no": no, "status": [200, 200], "told": [["a", "b"]]});
+        r["attack"]["became"] = (0..50).map(one).collect();
+        let page = text(&r);
+        assert!(page.contains(" 19: \"a\" became \"b\"") && !page.contains(" 20: \"a\""), "{page}");
+        assert!(page.contains("and more, in the file of this report"), "{page}");
+    }
+
+    #[test]
     fn who_is_to_blame_is_told_with_what_speaks_for_it() {
         let look = |no: u64| json!({"no": no, "at": 5.0});
         let one = json!({"no": 92, "at": 5.0, "status": 200, "method": "POST", "target": "/old/rename.php"});
@@ -721,11 +1039,16 @@ mod tests {
             "not yet in request 90",
             "POST /old/rename.php",
             "This request did it, among 2",
-            "everything but it never came",
+            "A twin without it never came",
             "uchron patch shop --attack 92",
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");
         }
+        r["anyway"] = json!(true);
+        let light = blamed(&r);
+        assert!(light.contains("brought it to light, among 2") && light.contains("or time alone"), "{light}");
+        assert!(!light.contains("did it,") && !light.contains("never came"), "{light}");
+        r["anyway"] = json!(false);
         assert!(!said.contains("one visitor") && !said.contains("left out") && !said.contains("came to light"));
         r["put_away"] = json!(true);
         assert!(blamed(&r).contains("came to light only later"));
@@ -743,6 +1066,9 @@ mod tests {
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");
         }
+        (r["anyway"], r["more"]) = (json!(true), json!(false));
+        let light = blamed(&r);
+        assert!(light.contains("These 2 brought it to light") && !light.contains("by itself"), "{light}");
         r["blamed"][1]["method"] = json!("GET");
         r["suspects"] = json!(9);
         assert!(blamed(&r).contains("among all 9 in between"), "a read may have done it, too");

@@ -12,7 +12,11 @@ So nobody writes a test for the patch. The recorded traffic is the test, and the
 it. An empty patch is refused, because the hole is still open. A patch that says no and does the intruder's bidding all the same is
 refused, because its work still shows in what visitors were told. One that closes the first of two holes is refused,
 because every request you call the attack must be answered otherwise than it was. (Only one that had been turned away
-then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) A patch that breaks a page is refused,
+then, with a 4xx, may be turned away again. The report names those, for they do not show whether a hole is closed.) Many an
+application tells the same thing now in one order and then in another, or names the server that made the page. So another
+answer is not enough: when an attack gets the same status and at least half of the words it got then, the patch is refused
+until somebody has looked and says with `--accept` and its number that this is a no. The report shows what
+it was told then and would be told now, and that of an audit ends with the line to go on with, when that was rehearsed. A patch that breaks a page is refused,
 and blamed for that page alone. For a patch that came before anybody broke in, there is no `--attack`: then every answer
 it changes is one that you must expect.
 
@@ -37,7 +41,8 @@ the patch's doing.**
   that second. When a second turned while the machine was at a write, nobody saw on which side it did its work. If both
   unpatched twins then make the same code, and it is not the machine's, they took the wrong side. Where the patched one
   makes a third, the patch does not go in. When nothing else speaks against it, everything is replayed once more on the
-  other side, and that decides.
+  other side, and that decides. A code that stays the same in whichever second each of the writes was done that it may be
+  made of was made of none: two copies of a running program draw alike from what both have in memory.
 
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
@@ -68,7 +73,7 @@ lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62
 
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
-out: whoever broke into it may still be there. When virtax does not take that order, the swap stands all the same, and uchron
-says as it swaps that the machine `STILL HAS A WAY OUT`: shut it in by hand, or let go of it with `uchron keep`. `undo` passes
+out: whoever broke into it may still be there. When virtax does not take that order, uchron gives it again a few times. The swap
+stands all the same, and the report begins with it: shut that machine in by hand, or let go of it with `uchron keep`. `undo` passes
 on to it every request since the swap, once each, and stops with everything as it was when it does not take a write. When it
 does not even say whether it took one, somebody has to look, for it is never given the same write twice.

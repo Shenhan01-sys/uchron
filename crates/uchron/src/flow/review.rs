@@ -70,7 +70,7 @@ fn plain(shop: &mut Shop, req: &Request) -> Response {
     Response::own(200, "OK", "saved")
 }
 
-struct Open {
+pub(super) struct Open {
     addr: SocketAddr,
     clock: u16,
     shop: Arc<Slot<Shop>>,
@@ -281,6 +281,187 @@ async fn half_a_page_is_right_in_two_places_though_a_word_stands_in_both() {
     assert!(witness.changed.is_empty(), "{:?}", told(&witness));
 }
 
+/// And where both lines tell the same code: it is known of each where it stood.
+#[tokio::test]
+async fn half_a_page_is_right_in_two_places_though_one_code_stands_in_both() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>{first}, by Ana</p><p>{second}, by Bob</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists(ANA, EVE),
+        "/" if shop.changes == 1 => lists("now 8boc8", EVE),
+        "/" => lists("now 8boc8", ANA),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("codes");
+    day.asks(0, "/note", "x", false);
+    day.asks(1, "/", "", false);
+    day.saved(0, Some((1, 2)));
+    day.asks(2, "/note", "x", false);
+    day.told(1, &lists(ANA, ANA), Some((0, 3)));
+    day.saved(2, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
+/// The same where two names seem to have changed places. That is no other order, for the page never told them so.
+#[tokio::test]
+async fn half_a_page_is_no_page_in_another_order() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>thing {first}, by Ana</p><p>thing {second}, by Bob</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists("tjrj6", "axv1b"),
+        "/" if shop.changes == 1 => lists("tjrj6", "tjrj6"),
+        "/" if shop.changes == 2 => lists("objtt", "tjrj6"),
+        "/" => lists("objtt", "objtt"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("swapped");
+    day.asks(0, "/note", "x", false);
+    day.saved(0, None);
+    day.asks(1, "/note", "x", false);
+    day.asks(2, "/", "", false);
+    day.saved(1, Some((2, 3)));
+    day.asks(3, "/note", "x", false);
+    day.told(2, &lists("tjrj6", "objtt"), Some((1, 4)));
+    day.saved(3, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
+/// The same behind all of the writes, where it could not be asked for in any later place.
+#[tokio::test]
+async fn half_a_page_is_no_other_order_of_the_last_one_either() {
+    fn lists(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>thing {first}, by Ana</p><p>thing {second}, by Bob</p>"))
+    }
+    let two: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.changes == 0 => lists("tjrj6", "axv1b"),
+        "/" if shop.changes == 1 => lists("axv1b", "objtt"),
+        "/" => lists("objtt", "tjrj6"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("swapped-last");
+    day.asks(0, "/note", "x", false);
+    day.asks(1, "/", "", false);
+    day.saved(0, Some((1, 2)));
+    day.asks(2, "/note", "x", false);
+    day.told(1, &lists("tjrj6", "objtt"), Some((0, 3)));
+    day.saved(2, None);
+    let (until, shop) = (day.whole().await, open(two).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
+/// Everybody only sends something at first, and each answer tells how long it took. Nobody can be asked for that again,
+/// but the page that somebody comes to later tells it too.
+#[tokio::test]
+async fn what_every_answer_tells_anew_is_known_though_nobody_looked_at_a_page_yet() {
+    fn took(ms: i64, more: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"))
+    }
+    let shop: Rules = |shop, req| {
+        shop.kept_at += 1;
+        let more = if req.method == "GET" { "hello" } else { "saved" };
+        took(20 + shop.kept_at * 7 % 60, more)
+    };
+    for (name, reads) in [("sends-first", 3), ("sends-only", 0)] {
+        let day = Day::new(name);
+        for no in 0..25 {
+            day.asks(no, "/send", "x", false);
+            day.told(no, &took(400 + no as i64, "saved"), None);
+        }
+        for no in 25..25 + reads {
+            day.asks(no, "/", "", false);
+            day.told(no, &took(400 + no as i64, "hello"), None);
+        }
+        let (until, shop) = (day.whole().await, open(shop).await);
+        let mut witness = day.twin("control", &shop).strict();
+        assert_eq!(witness.catch_up(&day.tail, until).await.is_ok(), reads > 0, "{name}");
+    }
+}
+
+/// The same, and somebody orders something after all that and looks at it: the code in the address is one they just got.
+/// Asked for before there is any order, the witness would take that code for the visitor's own word.
+#[tokio::test]
+async fn a_page_under_a_code_that_is_not_given_out_yet_is_not_asked_for_before() {
+    fn took(shop: &mut Shop, more: &str) -> Response {
+        shop.kept_at += 1;
+        let ms = 20 + shop.kept_at * 7 % 60;
+        Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"))
+    }
+    let shop: Rules = |shop, req| match req.target.strip_prefix("/order/") {
+        Some(code) if shop.orders.iter().any(|o| o == code) => took(shop, "two shoes"),
+        Some(_) => took(shop, "no such order"),
+        None if req.target == "/order" => {
+            shop.orders.push("77c0a1b2d3e4f596".into());
+            took(shop, "<a href=/order/77c0a1b2d3e4f596>your order</a>")
+        }
+        None => took(shop, if req.method == "GET" { "front" } else { "saved" }),
+    };
+    let day = Day::new("ordered-late");
+    let then = |ms: u64, more: &str| Response::own(200, "OK", &format!("<p>{more}</p><p>Page: <b>{ms}ms</b></p>"));
+    for no in 0..24 {
+        day.asks(no, "/send", "x", false);
+        day.told(no, &then(400 + no, "saved"), None);
+    }
+    for (no, target, body, more) in [
+        (24, "/order", "shoes=2", "<a href=/order/4be1c09d77aa31f0>your order</a>"),
+        (25, "/order/4be1c09d77aa31f0", "", "two shoes"),
+        (26, "/", "", "front"),
+    ] {
+        day.asks(no, target, body, false);
+        day.told(no, &then(500 + no, more), None);
+    }
+    let (until, shop) = (day.whole().await, open(shop).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "{:?}", told(&witness));
+}
+
+/// The answer to a write tells the same list as a page does, now in one order and rarely in another. It cannot be asked for
+/// again, but the page can. Where the list is told otherwise, that counts all the same.
+#[tokio::test]
+async fn an_order_that_a_page_is_known_for_is_no_difference_in_the_answer_to_a_write() {
+    fn list(turn: bool, more: &str) -> Response {
+        let (one, two) = if turn { ("bob", "ana") } else { ("ana", "bob") };
+        Response::own(200, "OK", &format!("<ul><li>{one}</li><li>{two}</li></ul>{more}"))
+    }
+    let shop: Rules = |shop, req| match req.target.as_str() {
+        "/list" | "/join" => {
+            shop.kept_at += 1;
+            list(shop.kept_at % 40 == 1, "")
+        }
+        _ => plain(shop, req),
+    };
+    let spoils: Rules = |shop, req| match req.target.as_str() {
+        "/list" | "/join" => {
+            shop.kept_at += 1;
+            list(shop.kept_at % 40 == 1, if req.target == "/join" { "<p>lost</p>" } else { "" })
+        }
+        _ => plain(shop, req),
+    };
+    let day = Day::new("joins");
+    day.asks(0, "/join", "x", false);
+    day.told(0, &list(true, ""), None);
+    day.asks(1, "/list", "", false);
+    day.told(1, &list(true, ""), None);
+    for (rules, fine) in [(shop, true), (spoils, false)] {
+        let patched = open(rules).await;
+        patched.shop.lock().unwrap().kept_at = 4;
+        let ask = PatchAsk { attack: Vec::new(), ..ask("none") };
+        let (said, twin) = against_in(shop, &day, &ask, &patched).await;
+        assert!(twin.changed.contains_key(&0), "it is told in the other order");
+        assert_eq!(said.is_empty(), fine, "{said:?}");
+    }
+}
+
 /// A shop that puts a page away when it is read, and throws it away with every order. Somebody reads while an order is
 /// taken, and is answered after it: their page is put away behind the order, and stays.
 #[tokio::test]
@@ -383,13 +564,20 @@ fn ask(accept: &str) -> PatchAsk {
         inside: None,
         at_once: 4,
         anew: false,
+        baseline: None,
+        until: None,
     }
 }
 
 /// What uchron has against a patch, by the whole journal, and the patched twin.
 async fn against(day: &Day, ask: &PatchAsk, patched: &Open) -> (Vec<String>, Twin) {
+    against_in(plain, day, ask, patched).await
+}
+
+/// The same in another shop.
+async fn against_in(rules: Rules, day: &Day, ask: &PatchAsk, patched: &Open) -> (Vec<String>, Twin) {
     let until = day.whole().await;
-    let (honest, spared) = (open(plain).await, open(plain).await);
+    let (honest, spared) = (open(rules).await, open(rules).await);
     let window = day.tail.lock().await.window.clone();
     let without = day.twin("without", &spared).sparing(ask.spared());
     let mut unpatched = Unpatched::new(day.twin("control", &honest), Some(without), window);
@@ -469,6 +657,158 @@ async fn lets_a_pretender_in(name: &str, half: bool) -> bool {
 async fn a_patch_that_only_pretends_is_refused_whatever_page_was_read_beside_a_write() {
     assert!(!lets_a_pretender_in("whole", false).await, "it is refused when the page was read before the write");
     assert!(!lets_a_pretender_in("half", true).await, "and let in when half of it was");
+}
+
+/// The page the intruder read tells two things in one order, and once in a long while in the other, as it did then. The
+/// witness happens to tell the same, so nobody has found out that it may be either. That the patched machine tells them
+/// as usual does not close the hole.
+#[tokio::test]
+async fn a_hole_is_not_closed_when_what_it_tells_only_stands_in_another_order() {
+    fn all(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<ul><li>star {first}</li><li>box {second}</li></ul>"))
+    }
+    let shop: Rules = |shop, req| match req.target.as_str() {
+        "/all" => {
+            shop.kept_at += 1;
+            if shop.kept_at % 40 == 1 { all("12", "3") } else { all("3", "12") }
+        }
+        _ => plain(shop, req),
+    };
+    let day = Day::new("still-open");
+    day.asks(0, "/all", "", true);
+    day.told(0, &all("12", "3"), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    let patched = open(shop).await;
+    patched.shop.lock().unwrap().kept_at = 1;
+    let (said, _) = against_in(shop, &day, &ask("none"), &patched).await;
+    assert!(said.iter().any(|s| s.contains("the hole is still open")), "{said:?}");
+}
+
+/// The page tells two things in one order, and once in a long while in the other. It does so in the history without the
+/// attack, in which the account is another as well. That one is right in the patched machine, so only the order is left,
+/// and the witness is asked until it has shown that too.
+#[tokio::test]
+async fn a_rare_order_in_the_history_without_the_attack_is_not_its_work_that_still_shows() {
+    fn all(account: &str, first: &str, second: &str) -> Response {
+        Response::own(
+            200,
+            "OK",
+            &format!("<p>pay to: <b>{account}</b></p><ul><li>star {first}</li><li>box {second}</li></ul>"),
+        )
+    }
+    let shop: Rules = |shop, req| match req.target.as_str() {
+        "/" => {
+            shop.kept_at += 1;
+            if shop.kept_at % 40 < 14 { all(&shop.account, "12", "3") } else { all(&shop.account, "3", "12") }
+        }
+        "/steal" => {
+            shop.kept_at = 14;
+            plain(shop, req)
+        }
+        _ => plain(shop, req),
+    };
+    let closes: Rules = |shop, req| match req.target.as_str() {
+        "/" => all(&shop.account, "3", "12"),
+        "/steal" => Response::own(403, "Forbidden", "no"),
+        _ => plain(shop, req),
+    };
+    let day = Day::new("rare-order");
+    day.asks(0, "/account", &format!("account={ANA}"), false);
+    day.saved(0, None);
+    day.asks(1, "/steal", &format!("account={EVE}"), true);
+    day.saved(1, None);
+    day.asks(2, "/", "", false);
+    day.told(2, &all(EVE, "3", "12"), None);
+    let (said, _) = against_in(shop, &day, &ask("none"), &open(closes).await).await;
+    assert_eq!(said, Vec::<String>::new(), "the patch is right");
+}
+
+/// The same where nobody can find out that the answer is one of several, or which: it was sent, what is rare in it is no
+/// order, or the application settled it as it started. The patched machine is the same shop, so the hole is always open.
+#[tokio::test]
+async fn a_hole_is_not_closed_when_most_of_what_it_tells_is_told_still() {
+    fn all(first: &str, second: &str) -> Response {
+        Response::own(200, "OK", &format!("<ul><li>star {first}</li><li>box {second}</li></ul>"))
+    }
+    fn plans(node: &str) -> Response {
+        Response::own(200, "OK", &format!("<p>secret plans</p><p>served by {node}</p>"))
+    }
+    let order: Rules = |shop, req| match req.target.as_str() {
+        "/search" => {
+            shop.kept_at += 1;
+            if shop.kept_at % 8 == 0 { all("12", "3") } else { all("3", "12") }
+        }
+        _ => plain(shop, req),
+    };
+    let value: Rules = |shop, req| match req.target.as_str() {
+        "/search" | "/all" => {
+            shop.kept_at += 1;
+            plans(if shop.kept_at % 40 == 1 { "west" } else { "east" })
+        }
+        _ => plain(shop, req),
+    };
+    let started: Rules = |shop, req| match req.target.as_str() {
+        "/all" if shop.kept_at == 1 => all("12", "3"),
+        "/all" => all("3", "12"),
+        _ => plain(shop, req),
+    };
+    let stories: [(&str, Rules, &str, &str, Response, i64); 4] = [
+        ("sent-order", order, "/search", "q=x", all("3", "12"), 7),
+        ("sent-value", value, "/search", "q=x", plans("west"), 1),
+        ("rare-value", value, "/all", "", plans("west"), 1),
+        ("started", started, "/all", "", all("3", "12"), 1),
+    ];
+    for (name, shop, target, body, then, at) in stories {
+        let day = Day::new(name);
+        day.asks(0, target, body, true);
+        day.told(0, &then, None);
+        day.asks(1, "/note", "x", false);
+        day.saved(1, None);
+        let patched = open(shop).await;
+        patched.shop.lock().unwrap().kept_at = at;
+        let (said, twin) = against_in(shop, &day, &ask("none"), &patched).await;
+        assert!(twin.changed.contains_key(&0), "{name}: it is answered otherwise");
+        assert!(
+            said.iter().any(|s| s.contains("request 0. Look whether that is a no, and if it is, add --accept 0")),
+            "{name}: {said:?}"
+        );
+        // Somebody looked, and says it is one.
+        let patched = open(shop).await;
+        patched.shop.lock().unwrap().kept_at = at;
+        let (said, _) = against_in(shop, &day, &ask("0"), &patched).await;
+        assert_eq!(said, [] as [&str; 0], "{name}");
+    }
+    // A browser that had the page was told only that it is still the same, and now it gets all of it.
+    fn same() -> Response {
+        Response { status: 304, reason: "Not Modified".into(), headers: vec![], body: vec![] }
+    }
+    let day = Day::new("unchanged");
+    day.asks(0, "/all", "", true);
+    day.told(0, &same(), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    let unchanged: Rules = |shop, req| match req.target.as_str() {
+        "/all" => same(),
+        _ => plain(shop, req),
+    };
+    let (said, _) = against_in(unchanged, &day, &ask("none"), &open(value).await).await;
+    assert!(said.iter().any(|s| s.contains("add --accept 0")), "{said:?}");
+    // And a no that comes with a 200 is one.
+    let closes: Rules = |shop, req| match req.target.as_str() {
+        "/all" => Response::own(200, "OK", "<p>you may not see this</p>"),
+        _ => value_shop(shop, req),
+    };
+    fn value_shop(shop: &mut Shop, req: &Request) -> Response {
+        if req.target == "/all" { plans("east") } else { plain(shop, req) }
+    }
+    let day = Day::new("polite");
+    day.asks(0, "/all", "", true);
+    day.told(0, &plans("east"), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    let (said, _) = against_in(value_shop, &day, &ask("none"), &open(closes).await).await;
+    assert_eq!(said, [] as [&str; 0]);
 }
 
 /// A page that is the one of the time before until it is asked for again, and tells what day it was a week ago.
@@ -628,8 +968,13 @@ fn request(method: &str, target: &str) -> Request {
     Request { method, target, version: 1, headers, body: Vec::new(), framed }
 }
 
+/// A shop nobody buys in.
+pub(super) async fn closed() -> Open {
+    open(plain).await
+}
+
 /// A gate before a shop, and the flows of it, without a virtax.
-async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
+pub(super) async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
     let _ = std::fs::remove_dir_all(dir);
     let clock = crate::clock::Clock::new(SocketAddr::new(shop.addr.ip(), shop.clock), 2);
     let up = Upstream::new("shop".into(), String::new(), shop.addr, clock);
@@ -637,6 +982,15 @@ async fn watched(shop: &Open, dir: &Path) -> (Arc<Gate>, Flow) {
     let gate = Arc::new(Gate::new(up, journal, 0, 1 << 20));
     let flow = Flow::new("shop".into(), gate.clone(), Virt::nowhere().await, tail, dir, None);
     (gate, flow)
+}
+
+/// Whoever broke into the old machine may still be there, and the first line of the report is all that many will read.
+#[test]
+fn a_machine_that_was_not_shut_in_is_named_in_the_first_line() {
+    let fine = swapped("shop-2", "shop", None);
+    assert_eq!(fine, "swapped: shop-2 answers now; shop is kept for undo");
+    let open = swapped("shop-2", "shop", Some("no answer".into()));
+    assert!(open.starts_with("swapped: shop-2 answers now, but shop,") && open.contains("CAN STILL SEND"), "{open}");
 }
 
 /// Somebody who can take no point, or wants none, still gets visitors.
@@ -688,6 +1042,36 @@ async fn a_patched_machine_that_hangs_at_the_last_moment_does_not_keep_the_gate_
     let ended = tokio::time::timeout(LAST_LOOK + Duration::from_secs(2), last).await;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ended.is_ok(), "visitors still wait after {} s", LAST_LOOK.as_secs() + 2);
+}
+
+/// Rehearsals are held against each other, so each ends at the request it is told to, however slow the patched machine is
+/// and whoever came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witness_that_waits_for_the_patched_one_goes_no_further_than_the_end() {
+    let dir = std::env::temp_dir().join(format!("uchron-review-{}-end", std::process::id()));
+    let (shop, honest, slow) = (open(plain).await, open(plain).await, open(plain).await);
+    slow.shop.lock().unwrap().slow = 50;
+    let (gate, flow) = watched(&shop, &dir).await;
+    for _ in 0..6 {
+        gate.pass(&request("POST", "/note")).await;
+        gate.pass(&request("GET", "/")).await;
+    }
+    let shown = Shown::from(0);
+    let twin = |role: &'static str, at: &Open| {
+        Twin::new(role, role.into(), String::new(), at.addr, at.clock, 0).at_once(4).going_by(&shown)
+    };
+    assert_eq!(flow.complete().await.unwrap(), 12);
+    let window = flow.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(twin("control", &honest), None, window);
+    let mut candidate = twin("candidate", &slow);
+    let (swaps, all) = (PatchAsk { until: Some(6), swap: true, ..ask("none") }, flow.complete().await.unwrap());
+    assert_eq!(swaps.enough(all), 12, "whoever takes over has to know everybody");
+    let rehearsal = PatchAsk { swap: false, ..swaps };
+    let race = Race::of(rehearsal.swap, rehearsal.enough(all), &[0, u64::MAX, 0]);
+    race.go();
+    tokio::try_join!(flow.both_keep_up(&mut unpatched, &race), flow.keep_up(&mut candidate, &race, PATCHED)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((unpatched.last(), candidate.next), (6, 6));
 }
 
 /// The same in an undo: the old machine stops answering when it gets the last request, which was inside when the gate was

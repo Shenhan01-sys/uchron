@@ -5,16 +5,19 @@
 //! does not, the replay itself cannot be trusted, and uchron refuses to swap whatever the candidate says. When the
 //! operator tells which requests were the attack, a third twin lives through the history in which they never came.
 
+mod bench;
 mod blame;
 #[cfg(test)]
 mod chance;
 mod doubts;
 mod exam;
 mod needed;
+mod rehearse;
 #[cfg(test)]
 mod review;
 mod seconds;
 
+pub use bench::Bench;
 pub use blame::{BlameAsk, Page, Sign};
 pub use exam::Exam;
 
@@ -32,7 +35,7 @@ use crate::{
     serving::{Owed, Serving},
     twin::{self, AT_LAST, Change, Early, Hearing, Late, QUESTIONS, Shown, Twin, marks},
     virt::{self, Born, Virt, WaysOut, for_twins, shut},
-    ways::{Sways, Unrest},
+    ways::{self, Sways, Unrest},
 };
 use doubts::Doubts;
 use futures_util::future::join_all;
@@ -42,6 +45,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -49,7 +53,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, oneshot};
 
 /// How many requests a twin may lag behind live traffic when the flow decides; the rest is replayed while the gate is
 /// held.
@@ -64,6 +68,8 @@ const LONGEST: Duration = Duration::from_secs(900);
 const LOOK: Duration = Duration::from_secs(1);
 /// How long virtax may be silent when the gate asks whether it can have a first point before it opens.
 const SILENT: Duration = Duration::from_secs(3);
+/// How often virtax is asked once more to shut in the machine that a swap replaced.
+const SHUT_IN: usize = 3;
 /// How soon it looks again after something was wrong that may be over by then.
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long it waits for the requests inside to finish, with every new one waiting behind it: hardly at all while it can
@@ -79,8 +85,8 @@ const PATIENT: Duration = Duration::from_secs(30);
 const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
-/// What the twins of an exam can be.
-const ROLES: [&str; 6] = ["control", "without", "workbench", "candidate", "second", "search"];
+/// What a twin can be.
+const ROLES: [&str; 7] = ["control", "without", "workbench", "candidate", "second", "search", "bench"];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
@@ -106,6 +112,12 @@ const JOURNALS_DISK: &str = "the disk the journal is on";
 const LISTED: usize = 1000;
 /// How many reads a twin replays at once unless told otherwise.
 pub const AT_ONCE: usize = 4;
+
+/// How many of the places are kept in which an attack is answered otherwise: whoever has to say whether that is a no has
+/// to see it.
+const TOLD: usize = 4;
+/// Of how many such requests both answers are kept.
+const LOOKED_AT: usize = 20;
 
 /// What a flow says on the way: passed on to the client as it comes, and kept with its time for the report.
 pub struct Say {
@@ -166,9 +178,19 @@ pub struct PatchAsk {
     pub inside: Option<String>,
     /// The command does everything again that earlier patches did, so the point may be from before them.
     pub anew: bool,
+    /// What the twin runs that is spared the attack, or, without an attack, one more unpatched twin: starting services
+    /// again, say. What comes of that alone is not the patch's doing.
+    pub baseline: Option<String>,
+    /// A rehearsal sees no request from this number on, although there are more by now: so one can be held against another.
+    pub until: Option<u64>,
 }
 
 impl PatchAsk {
+    /// How far to replay when so many requests are there. Only a rehearsal ends early: a swap must know them all.
+    fn enough(&self, ahead: u64) -> u64 {
+        self.until.filter(|_| !self.swap).map_or(ahead, |until| ahead.min(until))
+    }
+
     /// The requests a twin is spared that lives through the history without the attack.
     fn spared(&self) -> Vec<Rule> {
         self.attack.iter().map(|(_, r)| r.clone()).collect()
@@ -328,40 +350,59 @@ impl Unpatched {
         self.swayed().left(&question.target, diffs.to_vec())
     }
 
-    /// Looks whether the witness wavers where it told something else than the machine: then so did the machine.
+    /// Looks whether the witness wavers where it told something else than the machine: then so did the machine. A write
+    /// cannot be asked for again. But where it differs in an order alone, and other pages of the application are known by
+    /// then to tell the same words now in one order and then in another, that is no difference either.
     async fn know_itself(&mut self) {
-        if !self.control.askable() {
+        if self.control.changed.values().filter(|c| c.question.is_some()).count() > QUESTIONS {
             return;
         }
-        for (no, mut change) in std::mem::take(&mut self.control.changed) {
-            if let Some(question) = &change.question {
-                change.diffs = self.left(question, &change.diffs).await;
-            }
+        let (asked, unasked): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.control.changed).into_iter().partition(|(_, c)| c.question.is_some());
+        for (no, mut change) in asked.into_iter().chain(unasked) {
+            change.diffs = match &change.question {
+                Some(question) => self.left(question, &change.diffs).await,
+                None => self.swayed().left_unasked(change.diffs),
+            };
             if !change.diffs.is_empty() {
                 self.control.changed.insert(no, change);
             }
         }
     }
 
-    /// The same for what speaks against the patch, once for each kind of page.
+    /// The same for what speaks against the patch, once for each kind of page, and once more where that is an order alone.
     async fn know_its_ways(&self, ask: &PatchAsk, candidate: &Twin) {
+        let only_order = |diffs: &[Diff]| ways::but_for_order(diffs.to_vec(), |_| true).is_empty();
         let mut asked = BTreeSet::new();
         while asked.len() < QUESTIONS {
             let judged = verdict(ask, self, candidate);
-            let shows = judged.shows.iter().filter_map(|no| self.without.as_ref()?.changed.get(no));
+            // Of a page that shows the attack's work only what the patched twin tells otherwise than the history without it.
+            // What both of them put right would be asked for in vain, and a rare order beside it not often enough.
+            let shows = judged.shows.iter().filter_map(|no| {
+                let c = self.without.as_ref()?.changed.get(no)?;
+                Some((c, judged.still.get(no).unwrap_or(&c.diffs)))
+            });
             let mut next: Vec<(&Request, &[Diff])> = Vec::new();
-            for c in judged.unexpected.values().chain(shows) {
+            for (c, diffs) in judged.unexpected.values().map(|c| (c, &c.diffs)).chain(shows) {
                 if let Some(question) = &c.question
-                    && asked.insert(report::kind(&c.target))
+                    && asked.insert((report::kind(&c.target), only_order(diffs)))
                 {
-                    next.push((question, &c.diffs));
+                    next.push((question, diffs));
                 }
             }
             if next.is_empty() {
-                return;
+                break;
             }
             for (question, diffs) in next {
                 self.left(question, diffs).await;
+            }
+        }
+        // An attack whose answer tells the same in another order may have been answered as it was then. It is put to the
+        // witness after everything else, and only then: whoever does something by it, does it to the witness as well.
+        let judged = verdict(ask, self, candidate);
+        for c in judged.fended.values().filter(|c| only_order(&c.diffs)).take(QUESTIONS) {
+            if let Some(question) = &c.question {
+                self.left(question, &c.diffs).await;
             }
         }
     }
@@ -528,7 +569,10 @@ fn held_against(ask: &PatchAsk, unpatched: &Unpatched, candidate: &Twin) -> Judg
     let still = |all: &BTreeMap<u64, Change>| -> BTreeMap<u64, Change> {
         let all: Vec<(&u64, &Change)> = all.iter().collect();
         let left = twin::at_once(&all, |(no, c)| {
-            let diffs = sways.left(&c.target, c.diffs.clone());
+            let diffs = match &c.question {
+                Some(_) => sways.left(&c.target, c.diffs.clone()),
+                None => sways.left_unasked(c.diffs.clone()),
+            };
             (!diffs.is_empty()).then(|| (**no, Change { diffs, ..Change::clone(c) }))
         });
         left.into_iter().flatten().collect()
@@ -684,6 +728,18 @@ enum Stop {
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// What a swap came to. The machine it replaced may be one that somebody broke into, so whether that can still send
+/// something out is the first thing to know.
+fn swapped(new: &str, old: &str, open: Option<String>) -> String {
+    match open {
+        None => format!("swapped: {new} answers now; {old} is kept for undo"),
+        Some(e) => format!(
+            "swapped: {new} answers now, but {old}, kept for undo, CAN STILL SEND SOMETHING OUT, for virtax did not shut it \
+             in ({e}). Do that by hand, or run uchron keep when undo is not needed"
+        ),
+    }
+}
+
 fn broken(patch: Value) -> Res<Verdict> {
     let why = format!("the patch failed inside the candidate (exit {}), nothing swapped", patch["exit"]);
     refused(patch, why)
@@ -714,6 +770,8 @@ pub struct Flow {
     late: Arc<Late>,
     serving: Serving,
     one: Arc<Mutex<()>>,
+    /// How the flow that has the turn hears that somebody else wants it, when it is one that gives way.
+    gives_way: std::sync::Mutex<Option<Arc<Notify>>>,
     /// Held by whatever needs the points to stay as they are, and by the keeper of points for as long as it is at them.
     points: Mutex<()>,
     /// The machine whose memory was written out before its first point, or of which that was tried.
@@ -754,6 +812,7 @@ impl Flow {
             late: Arc::default(),
             serving: Serving::at(dir),
             one: Arc::new(Mutex::new(())),
+            gives_way: std::sync::Mutex::new(None),
             points: Mutex::new(()),
             warm: Mutex::new(None),
             trouble: std::sync::Mutex::new(None),
@@ -783,7 +842,10 @@ impl Flow {
     /// The turn of a flow: one at a time, and the points stay as they are until it is over. The keeper of points is
     /// done with them as soon as the gate is open again, so a flow waits for it.
     async fn turn(&self) -> Res<(MutexGuard<'_, ()>, MutexGuard<'_, ()>)> {
-        let one = self.one.try_lock().map_err(|_| BUSY)?;
+        let one = match self.one.try_lock() {
+            Ok(one) => one,
+            Err(_) => self.after_who_gives_way(self.one.lock()).await?,
+        };
         self.count_on().await?;
         Ok((one, self.points.lock().await))
     }
@@ -1205,8 +1267,13 @@ impl Flow {
     /// Two twins from a point, one patched, the journal replayed into both, and with `swap` the candidate in the
     /// machine's place when the control answered exactly as the machine did and every change is one the operator
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
-    pub async fn patch(&self, mut ask: PatchAsk, to: &Say) -> Res<Value> {
+    pub async fn patch(&self, ask: PatchAsk, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
+        self.patched(ask, to).await
+    }
+
+    /// [`Flow::patch`] for whoever has the turn, and the points.
+    async fn patched(&self, mut ask: PatchAsk, to: &Say) -> Res<Value> {
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
@@ -1218,7 +1285,7 @@ impl Flow {
             let birth = self.prepare(&ask, in_step, &doubts, &seconds, to).await?;
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
-            if !ask.attack.is_empty() {
+            if !ask.attack.is_empty() || ask.baseline.is_some() {
                 roles.push("without");
             }
             say(to, format!("{} twins are born from {}, each shut in by itself", roles.len(), birth.point));
@@ -1279,7 +1346,7 @@ impl Flow {
         }
         left_behind.extend(join_all(gone.iter().map(|id| self.remove(id))).await.into_iter().flatten());
         say(to, "the twins that are not needed are cleared away".to_string());
-        let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to);
+        let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["left_behind"] = json!(left_behind);
         report["in_haste"] = json!(in_haste);
@@ -1316,6 +1383,7 @@ impl Flow {
     async fn other_second(&self, seconds: &mut Seconds, birth: &Birth, odd: Option<u64>) -> Option<String> {
         let turned = self.tail.lock().await.turned(birth.next, odd?);
         let no = seconds.next(odd?, &turned)?;
+        seconds.before.push(birth.shown.heard());
         Some(format!(
             "a second turned while {} was at request {no}, and a code in the answer to request {} shows that the twins did it \
              in the wrong one: once more, in the other",
@@ -1331,10 +1399,14 @@ impl Flow {
     /// later for one that was only being born.
     pub async fn clear(&self, first: u64, broken_off: bool) {
         *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let last = self.runs.load(SeqCst);
-        for pause in if broken_off { &[0, 3, 10][..] } else { &[0] } {
+        self.sweep(first..=self.runs.load(SeqCst), if broken_off { &[0, 3, 10] } else { &[0] }).await;
+    }
+
+    /// Clears away every twin of these runs, once after each pause.
+    async fn sweep(&self, runs: RangeInclusive<u64>, pauses: &[u64]) {
+        for pause in pauses {
             tokio::time::sleep(Duration::from_secs(*pause)).await;
-            let ours = |name: &str| self.run_of(name).is_some_and(|run| (first..=last).contains(&run));
+            let ours = |name: &str| self.run_of(name).is_some_and(|run| runs.contains(&run));
             let there = self.virt.named(ours).await.unwrap_or_default();
             join_all(there.iter().map(|(id, _)| self.remove(id))).await;
         }
@@ -1365,7 +1437,7 @@ impl Flow {
         }
         let units = ask.accept.iter().filter_map(Rule::unit).collect();
         self.tail.lock().await.window.overlook(ask.accept.iter().filter_map(Rule::line));
-        let (accept, shown) = (ask.accept.clone(), Shown::from(next));
+        let (accept, shown) = (ask.accept.clone(), Shown::after(next, &seconds.before));
         let (at_once, late) = (ask.at_once, self.late.clone());
         let (largest, left_out) = (self.gate.max_body(), Arc::new(doubts.left.clone()));
         let seconds = Arc::new(seconds.held.clone());
@@ -1388,7 +1460,7 @@ impl Flow {
     }
 
     /// What is told of a patch, whatever came of it.
-    fn write_up(
+    async fn write_up(
         &self,
         ask: &PatchAsk,
         birth: &Birth,
@@ -1404,20 +1476,41 @@ impl Flow {
         let without = unpatched.without.as_ref().map(Twin::summary);
         let mut report = json!({
             "machine": birth.up.name, "point": birth.point, "point_at": birth.at, "late": birth.late.at(), "replayed_from": birth.next,
+            "replayed_until": candidate.next,
             "accept": ask.accepting, "swap_asked": ask.swap, "control": unpatched.control.summary(),
             "candidate": candidate.summary(), "without": without, "against": judged.against,
             "left_out": birth.left_out.range(birth.next..candidate.next.max(birth.next)).collect::<Vec<_>>(),
             "other_second": birth.seconds.keys().collect::<Vec<_>>(),
         });
         report["candidate"]["groups"] = json!(report::judged(&judged));
-        if unpatched.without.is_some() {
+        if ask.baseline.is_some() {
+            report["baseline"] = json!({"command": ask.baseline, "as_well": judged.undone});
+        }
+        if !ask.attack.is_empty() {
             let became = |(no, c): (&u64, &Change)| {
-                let example = c.diffs.first().map(|d| json!([d.was, d.now]));
-                json!({"no": no, "status": [c.status.0, c.status.1], "example": example})
+                let places = c.diffs.iter().filter(|d| !(d.was.trim().is_empty() && d.now.trim().is_empty()));
+                let all: Vec<Value> = places.map(|d| json!([d.was, d.now])).collect();
+                let told = &all[..all.len().min(TOLD)];
+                json!({"no": no, "status": [c.status.0, c.status.1], "example": told.first(), "told": told,
+                       "more": all.len() - told.len()})
             };
+            let mut became: Vec<Value> = judged.fended.iter().map(became).collect();
+            // Whoever has to say whether that is a no needs what is the same as well: a page that says no first and goes on
+            // as before has only that to tell it by.
+            let waits = |b: &Value| b["no"].as_u64().is_some_and(|no| judged.unsure.contains(&no));
+            became.sort_by_key(|b| !waits(b));
+            for b in became.iter_mut().filter(|b| report::to_look_at(b)).take(LOOKED_AT.max(judged.unsure.len())) {
+                let no = b["no"].as_u64().unwrap_or(0);
+                let then = self.tail.lock().await.record(no).ok().flatten();
+                let now = judged.fended.get(&no).and_then(|c| c.response.clone());
+                if let Some((then, now)) = then.zip(now) {
+                    b["both"] = report::both(&then.response, &now);
+                }
+            }
+            became.sort_by_key(|b| b["no"].as_u64());
             report["attack"] = json!({"named": ask.attacking, "requests": judged.attack,
-                "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent,
-                "became": judged.fended.iter().map(became).collect::<Vec<_>>(),
+                "fended": judged.fended.keys().collect::<Vec<_>>(), "silent": judged.silent, "unsure": judged.unsure,
+                "became": became,
                 "undone": judged.undone.len(), "healed": judged.undone, "shows": judged.shows});
         }
         match ran {
@@ -1547,6 +1640,17 @@ impl Flow {
         }
     }
 
+    /// Runs in the third twin what is not the patch, but comes with it.
+    async fn run_baseline(&self, ask: &PatchAsk, unpatched: &Unpatched) -> Res<()> {
+        let (Some(command), Some(twin)) = (&ask.baseline, &unpatched.without) else { return Ok(()) };
+        let done = self.carry_in(ask, command, &ask.with, twin).await?;
+        if done["exit"] != 0 {
+            let said = last_chars(done["said"].as_str().unwrap_or(""), SAID);
+            return Err(format!("without the patch, {command:?} ended with {}: {said}", done["exit"]).into());
+        }
+        Ok(twin.ready().await?)
+    }
+
     /// Patches the candidate, replays into every twin, and holds the candidate's answers against the unpatched ones'.
     async fn examine(
         &self,
@@ -1559,8 +1663,12 @@ impl Flow {
         // Nobody waits for another: the unpatched twins set out at once, and the patched one follows them as soon as the
         // patch is in. When that breaks, the others need not go on. A rehearsal has seen enough with what had come when
         // the patch was in. Only a swap must overtake visitors.
-        let ahead = self.complete().await?;
+        let enough = |ahead: u64| ask.enough(ahead);
+        let ahead = enough(self.complete().await?);
         let race = Race::of(ask.swap, ahead, &[unpatched.next(), unpatched.next(), candidate.next]);
+        if let (Some(_), Some(twin)) = (&ask.baseline, &unpatched.without) {
+            candidate.stand_still(twin).await?;
+        }
         let patched = async {
             let patch = self.put_in(ask, candidate).await.map_err(Stop::Failed)?;
             if patch["exit"] != 0 {
@@ -1568,12 +1676,15 @@ impl Flow {
             }
             candidate.ready().await.map_err(|e| Stop::Failed(e.into()))?;
             say(to, format!("{} is patched and replays from request {}", candidate.name, candidate.next));
-            race.end.store(self.complete().await.map_err(Stop::Failed)?, SeqCst);
+            race.end.store(enough(self.complete().await.map_err(Stop::Failed)?), SeqCst);
             race.go();
             self.keep_up(candidate, &race, PATCHED).await.map_err(Stop::Failed)?;
             Ok(patch)
         };
-        let others = async { self.both_keep_up(unpatched, &race).await.map_err(Stop::Failed) };
+        let others = async {
+            self.run_baseline(ask, unpatched).await.map_err(Stop::Failed)?;
+            self.both_keep_up(unpatched, &race).await.map_err(Stop::Failed)
+        };
         let patch = match tokio::try_join!(patched, others) {
             Ok((patch, ())) => patch,
             Err(Stop::Broken(patch)) => return broken(patch),
@@ -1604,6 +1715,7 @@ impl Flow {
     ) -> Res<Verdict> {
         unpatched.know(ask, candidate).await;
         let without = match &unpatched.without {
+            Some(w) if ask.attack.is_empty() => format!(", and without the patch {} are other too", w.changed.len()),
             Some(w) => format!(", and without the attack {} are other", w.changed.len()),
             None => String::new(),
         };
@@ -1680,11 +1792,18 @@ impl Flow {
             match came? {
                 Last::In => {
                     // It gets no more visitors, but whoever broke into it may still be there.
-                    match self.virt.let_out(&up.id, shut(&ways)).await {
-                        Ok(()) => say(to, format!("{} may send nothing out while it waits", up.name)),
-                        Err(e) => say(to, format!("{} STILL HAS A WAY OUT: {e}", up.name)),
+                    let mut shut_in = self.virt.let_out(&up.id, shut(&ways)).await;
+                    for _ in 0..SHUT_IN {
+                        if shut_in.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        shut_in = self.virt.let_out(&up.id, shut(&ways)).await;
                     }
-                    why = format!("swapped: {} answers now; {} is kept for undo", candidate.name, up.name);
+                    if shut_in.is_ok() {
+                        say(to, format!("{} may send nothing out while it waits", up.name));
+                    }
+                    why = swapped(&candidate.name, &up.name, shut_in.err().map(|e| e.to_string()));
                     return Ok(Verdict { hurried, patch, clear: true, swapped: true, why, held: longest });
                 }
                 Last::No(no) => {
@@ -1800,6 +1919,8 @@ impl Flow {
         loop {
             let live = self.end_of(race).await?;
             let until = match lane {
+                // At the end it waits for the others: the next cut would be one behind it.
+                WITNESS if twin.next >= live => twin.next,
                 WITNESS => self.tail.lock().await.cut(twin.next, live.min(twin.next + STRIDE)),
                 _ => race.at[WITNESS].load(SeqCst),
             };

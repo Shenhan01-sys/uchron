@@ -51,9 +51,14 @@ async fn examined_of(name: &str, [machine, copy, patched]: [Rules; 3], tries: us
     seen(2, TURN + 0.2, TURN + 0.21, "/", "", TURN);
     seen(3, TURN + 0.3, TURN + 0.31, "/order", "x", TURN);
     seen(4, TURN + 0.5, TURN + 0.51, "/steal", "x", TURN);
+    examined_day(&day, [copy, patched], tries).await
+}
+
+/// The same of a day that is written already, in which an intruder steals.
+async fn examined_day(day: &Day, [copy, patched]: [Rules; 2], tries: usize) -> (Vec<String>, Vec<u64>, usize) {
     let (until, ask, mut seconds) = (day.whole().await, ask("none"), Seconds::default());
     for replays in 1.. {
-        let (shown, held) = (Shown::from(0), Arc::new(seconds.held.clone()));
+        let (shown, held) = (Shown::after(0, &seconds.before), Arc::new(seconds.held.clone()));
         let shops = [open(copy).await, open(copy).await, open(patched).await];
         let twin = |role, shop: &Open| {
             Twin::new(role, role.into(), String::new(), shop.addr, shop.clock, 0).going_by(&shown).writing_at(&held)
@@ -73,6 +78,7 @@ async fn examined_of(name: &str, [machine, copy, patched]: [Rules; 3], tries: us
         if replays == tries || odd.and_then(|odd| seconds.next(odd, &turned)).is_none() {
             return (judged.against, judged.unexpected.into_keys().collect(), replays);
         }
+        seconds.before.push(shown.heard());
     }
     unreachable!()
 }
@@ -113,6 +119,99 @@ async fn codes_that_two_copies_of_a_program_draw_alike_are_not_held_against_a_go
     let closes: Rules = |shop, req| draws(shop, req, true, 500);
     let (against, _, replays) = examined_of("drawn", [machine, copy, closes], 9).await;
     assert_eq!((against.len(), replays), (0, 1), "{against:?}");
+}
+
+/// The same on a page that nobody had asked for before the second turned. Moved into the other second, the receipts are
+/// others and that code is not, so it was made of none.
+#[tokio::test]
+async fn a_code_that_is_the_same_in_either_second_was_drawn_and_not_made_of_one() {
+    fn forms(shop: &mut Shop, req: &Request, closed: bool, salt: &str, from: u64) -> Response {
+        let mut answer = sells(shop, req, closed, salt);
+        if (req.method.as_str(), req.target.as_str()) == ("GET", "/") && !shop.orders.is_empty() {
+            let code = hash(format!("drawn {from}").as_bytes());
+            answer.body.extend_from_slice(format!("<input name=code value={code:016x}a7>").as_bytes());
+        }
+        answer
+    }
+    let machine: Rules = |shop, req| forms(shop, req, false, "", 100);
+    let copy: Rules = |shop, req| forms(shop, req, false, "", 0);
+    let closes: Rules = |shop, req| forms(shop, req, true, "", 500);
+    let (against, _, replays) = examined_of("drawn-late", [machine, copy, closes], 1).await;
+    assert!(against.len() == 1 && against[0].contains("another code"), "{replays} replay cannot know: {against:?}");
+    let (against, _, replays) = examined_of("drawn-late-twice", [machine, copy, closes], 9).await;
+    assert_eq!((against.len(), replays), (0, 2), "{against:?}");
+    // It is no excuse for one that spoils the receipts.
+    let spoils: Rules = |shop, req| forms(shop, req, true, "spoilt", 500);
+    let (against, blamed, _) = examined_of("drawn-late-spoilt", [machine, copy, spoils], 9).await;
+    assert!(blamed.contains(&1) && blamed.contains(&3), "{blamed:?}: {against:?}");
+}
+
+/// Receipts of the time that only the front page tells: of the second, or of the minute with a `per` of 60.
+fn quiet(shop: &mut Shop, req: &Request, closed: bool, salt: &str, per: i64) -> Response {
+    match (req.target.as_str(), req.method.as_str()) {
+        ("/steal", _) if closed => return Response::own(403, "Forbidden", "no"),
+        ("/steal", _) => shop.account = EVE.into(),
+        ("/order", "POST") => {
+            let of = format!("{salt} {}", shop.now / per);
+            shop.orders.push(format!("{:016x}{:016x}", hash(of.as_bytes()), hash(format!("then {of}").as_bytes())));
+        }
+        ("/", _) => return text(&format!("<p>receipt: <b>{}</b></p>", shop.orders.last().map_or("", |r| r))),
+        _ => {}
+    }
+    text("saved")
+}
+
+/// A page was asked for right before an order and answered behind it, so the receipt shows first at a lower number than
+/// that of the order. A write that has nothing to do with it was moved into another second, and that says nothing of it.
+#[tokio::test]
+async fn a_receipt_on_a_page_read_beside_the_order_is_not_taken_for_drawn() {
+    let copy: Rules = |shop, req| quiet(shop, req, false, "", 1);
+    let closes: Rules = |shop, req| quiet(shop, req, true, "", 1);
+    let spoils: Rules = |shop, req| quiet(shop, req, true, "spoilt", 1);
+    let later = TURN + 11.0;
+    for (name, patched, good) in [("beside-good", closes, true), ("beside-spoilt", spoils, false)] {
+        let (day, mut there) = (Day::new(name), Shop { now: TURN as i64 - 1, ..Shop::default() });
+        let first = copy(&mut there, &request("GET", "/"));
+        day.asks_at(0, TURN - 0.6, "/", "", false);
+        day.journal.answer(0, Some(TURN - 0.59), 0.0, &first, None);
+        day.asks_at(1, TURN - 0.02, "/note", "x", false);
+        day.journal.answer(1, Some(TURN + 0.03), 0.0, &text("saved"), None);
+        there.now = later as i64 - 1;
+        day.asks_at(2, later - 0.03, "/", "", false);
+        day.asks_at(3, later - 0.02, "/order", "x", false);
+        let saved = copy(&mut there, &request("POST", "/order"));
+        day.journal.answer(3, Some(later + 0.03), 0.0, &saved, None);
+        day.journal.answer(2, Some(later + 0.04), 0.0, &copy(&mut there, &request("GET", "/")), Some((2, 4)));
+        day.asks_at(4, later + 0.5, "/steal", "x", true);
+        day.journal.answer(4, Some(later + 0.51), 0.0, &text("saved"), None);
+        let (against, ..) = examined_day(&day, [copy, patched], 9).await;
+        assert_eq!(against.is_empty(), good, "{name}: {against:?}");
+    }
+}
+
+/// An order took two seconds and a half, and the minute turned right before it was written. In most of these seconds a
+/// receipt made of the minute is the same.
+#[tokio::test]
+async fn a_receipt_of_the_minute_is_looked_for_in_every_second_of_the_order() {
+    let copy: Rules = |shop, req| quiet(shop, req, false, "", 60);
+    let closes: Rules = |shop, req| quiet(shop, req, true, "", 60);
+    let spoils: Rules = |shop, req| quiet(shop, req, true, "spoilt", 60);
+    let minute = (TURN / 60.0).ceil() * 60.0;
+    for (name, patched, good) in [("minute-good", closes, true), ("minute-spoilt", spoils, false)] {
+        let (day, mut there) = (Day::new(name), Shop { now: minute as i64, ..Shop::default() });
+        day.asks_at(0, minute - 9.0, "/", "", false);
+        day.journal.answer(0, Some(minute - 8.99), 0.0, &copy(&mut there, &request("GET", "/")), None);
+        day.asks_at(1, minute - 2.5, "/order", "x", false);
+        let saved = copy(&mut there, &request("POST", "/order"));
+        day.journal.answer(1, Some(minute + 0.2), 0.0, &saved, None);
+        day.asks_at(2, minute + 0.5, "/", "", false);
+        day.journal.answer(2, Some(minute + 0.51), 0.0, &copy(&mut there, &request("GET", "/")), None);
+        day.asks_at(3, minute + 0.7, "/steal", "x", true);
+        day.journal.answer(3, Some(minute + 0.71), 0.0, &text("saved"), None);
+        let (against, blamed, _) = examined_day(&day, [copy, patched], 9).await;
+        assert_eq!(against.is_empty(), good, "{name}: {against:?}");
+        assert!(good || blamed == [2], "{blamed:?}");
+    }
 }
 
 /// A second turned over a later receipt, so the witness made another one there. That does not excuse the patch for one that

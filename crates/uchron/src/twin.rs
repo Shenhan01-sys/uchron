@@ -78,8 +78,9 @@ const CROWD: usize = 4;
 /// How often an unpatched twin is asked in a row whether it tells now one thing and then another, as the patched did.
 const SWAYS: usize = 12;
 /// And how often when nothing is left to explain but an order. A program in Go that goes through a map of two things
-/// tells the second one first only once in eight times, so twelve answers show one order only in one case of six.
-const ORDERS: usize = 64;
+/// tells the second one first only once in eight times, so twelve answers show one order only in one case of six, and
+/// sixty-four in one of five thousand, which three thousand histories by lot did come upon.
+const ORDERS: usize = 128;
 /// How many answers of one kind of page that came right only later are looked into.
 const EARLY: usize = 6;
 /// How many words of one kind of page are remembered at most that were seen to change places.
@@ -115,6 +116,9 @@ pub struct Change {
     /// The request's header names in lower case, so that `--accept header:NAME` can tell whose request it was.
     pub marks: Vec<String>,
     pub status: (u16, u16),
+    /// Whether the status is the same, and at least half of what the original told is told here too. A browser that had
+    /// the page already was told only that it is still the same: then a whole page may be that one.
+    pub alike: bool,
     pub diffs: Vec<Diff>,
     /// The request, when it only reads and so can be asked again.
     pub question: Option<Request>,
@@ -131,6 +135,29 @@ impl Change {
     pub fn page(&self) -> Option<String> {
         self.question.as_ref().map(|_| report::kind(&self.target))
     }
+}
+
+/// Whether at least half of the words of one answer are in the other. Where somebody is sent on, that is told as well.
+fn mostly_told(then: &Response, now: &Response) -> bool {
+    let told = |res: &Response| {
+        let to = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));
+        let to = to.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+        let way = to.split_once("://").map_or(to.as_str(), |(_, rest)| rest.find('/').map_or("", |at| &rest[at..]));
+        [way.as_bytes(), b" ", &res.plain()].concat()
+    };
+    let (then, now) = (told(then), told(now));
+    let words = |page| compare::words(page).into_iter().filter(|w: &&[u8]| w.iter().any(u8::is_ascii_alphanumeric));
+    let mut there: HashMap<&[u8], usize> = HashMap::new();
+    words(&now).for_each(|w| *there.entry(w).or_default() += 1);
+    let (mut all, mut told) = (0, 0);
+    for word in words(&then) {
+        all += 1;
+        if let Some(n) = there.get_mut(word).filter(|n| **n > 0) {
+            *n -= 1;
+            told += 1;
+        }
+    }
+    told * 2 >= all
 }
 
 /// The kind of page a request asks for, when it only reads.
@@ -166,6 +193,8 @@ pub fn marks(req: &Request) -> Vec<String> {
     req.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
 }
 
+/// How many requests that never got an answer are named one by one.
+const UNANSWERED: usize = 10_000;
 /// How many questions the last look asks at most: more differences than that are not a matter of moments.
 pub const QUESTIONS: usize = 20;
 /// How many bytes of changed answers a twin keeps, to hold them against another twin's.
@@ -253,6 +282,27 @@ pub struct Shown {
     /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
+    /// The writes in the middle of which a second turned, and the one the witness did them in.
+    turned: Slot<BTreeMap<u64, Over>>,
+    /// What earlier replays heard of the same requests, with some of those writes done in another second.
+    before: Vec<Heard>,
+}
+
+/// The second in which the witness did such a write, and those it may have been done in: from when it came until it was
+/// answered. Of one that never was, nobody knows the last.
+#[derive(Clone, Copy)]
+struct Over {
+    at: i64,
+    from: i64,
+    until: i64,
+}
+
+/// What both unpatched twins of a replay told alike in place of the original's codes, and in which second they did each
+/// write in the middle of which one had turned.
+#[derive(Clone, Default)]
+pub struct Heard {
+    turned: BTreeMap<u64, Over>,
+    codes: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 /// What the witness told in place of a code, and first at which request. When the other unpatched twin tells the same, the
@@ -261,6 +311,8 @@ struct Made {
     now: Vec<u8>,
     label: Vec<u8>,
     no: u64,
+    /// It may be made of what any write before this number did: a page that was read beside writes tells of those, too.
+    behind: u64,
     target: String,
     marks: Vec<String>,
     by_both: bool,
@@ -288,6 +340,8 @@ struct Said {
     told: Told,
     /// Whether it is what the original told, but for what is made anew for every answer and for names.
     fits: bool,
+    /// Whether it is so only when nobody minds in which order the words of it stand.
+    order: bool,
     /// How many names it takes for that which nobody knew.
     names: usize,
     /// Whether something else changed from one of its answers to the next.
@@ -352,6 +406,41 @@ impl Shown {
         })
     }
 
+    /// The same for a replay of what others went through before.
+    pub fn after(next: u64, before: &[Heard]) -> Arc<Self> {
+        let mut shown = Arc::into_inner(Shown::from(next)).expect("nobody else has it yet");
+        shown.before = before.to_vec();
+        Arc::new(shown)
+    }
+
+    /// What the next replay should know of this one.
+    pub fn heard(&self) -> Heard {
+        let by_both = |(was, m): (&Vec<u8>, &Made)| m.by_both.then(|| (was.clone(), m.now.clone()));
+        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect() }
+    }
+
+    fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Over>> {
+        self.turned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this code came out the same in whichever second each of the writes was done that it may be made of. Then it was
+    /// made of none, and two copies of a program drew it alike from what both have in memory. All of its seconds have to be
+    /// tried: one made of the minute stays the same in most of them.
+    fn of_no_second(&self, was: &[u8], m: &Made) -> bool {
+        let told = |h: &&Heard| h.codes.contains_key(was);
+        let same = self.before.iter().filter(told).all(|h| h.codes[was] == m.now);
+        let turned = self.turned();
+        let mut writes = turned.range(..m.behind).peekable();
+        let tried = |no: &u64, second: i64| {
+            self.before.iter().filter(told).any(|h| h.turned.get(no).is_some_and(|over| over.at == second))
+        };
+        let everywhere = |(no, over): (&u64, &Over)| {
+            over.until.saturating_sub(over.from) < SECONDS
+                && (over.from..=over.until).all(|second| second == over.at || tried(no, second))
+        };
+        same && writes.peek().is_some() && writes.all(everywhere)
+    }
+
     /// How far the witness is, and how far the patched twin.
     pub fn how_far(&self) -> (u64, u64) {
         (self.seen.load(SeqCst), self.patched.load(SeqCst))
@@ -378,8 +467,10 @@ impl Shown {
 
     /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn.
     fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
-        let of_a_second = |m: &Made| m.by_both && !self.is_drawn(&m.label, &report::kind(&m.target));
-        self.made().iter().filter(|(_, m)| of_a_second(m)).filter_map(|(was, m)| wanted(was, m)).collect()
+        let drawn =
+            |was: &[u8], m: &Made| self.is_drawn(&m.label, &report::kind(&m.target)) || self.of_no_second(was, m);
+        let of_a_second = |(was, m): &(&Vec<u8>, &Made)| m.by_both && !drawn(was, m);
+        self.made().iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
     }
 
     /// Whether the codes behind this label are drawn, and not made of a second: on this kind of page, or on so many that it
@@ -434,6 +525,9 @@ pub struct Early {
     /// The kind of page, and what the difference was about: the next one like it says nothing new.
     like: (String, BTreeSet<Pair>),
 }
+
+/// Over more seconds than this no write is moved to find out in which of them it was done.
+const SECONDS: i64 = 16;
 
 /// Holding the clock sets it back every few hundredths of a second, so it runs on for that long. This close to the end
 /// of a second it would tell now one second and now the next.
@@ -537,6 +631,8 @@ pub struct Twin {
     set_out: u64,
     /// What this machine makes anew for every answer, so that it tells nothing, and the kinds of page where it does.
     restless: HashMap<Habit, HashSet<String>>,
+    /// Whether the witness has looked at pages of later on, to know that.
+    looked_ahead: bool,
     /// Words that changed places between two of its answers to one question, by the kind of page.
     moves: HashMap<String, HashSet<Vec<u8>>>,
     /// What stayed different although it was given time.
@@ -602,6 +698,8 @@ pub struct Twin {
     pub replayed: u64,
     /// How many of them could not be compared, because nobody knows what the original answered.
     pub unknown: u64,
+    /// The first few of those.
+    unanswered: Vec<u64>,
     /// How many requests were left out, because they never reached the original.
     never: u64,
     /// Answers of which one was right and another was not, with no time between them: the wrong one, and what differed
@@ -690,6 +788,11 @@ fn touch(a: &Diff, b: &Diff) -> bool {
     a.was == b.was || b.was.split_whitespace().any(|w| words.contains(w))
 }
 
+/// Whether a twin told something else there in that place as well.
+fn tells_too(s: &Said, d: &Diff) -> bool {
+    s.told.out.diffs.iter().any(|o| touch(o, d)) || s.told.names.iter().any(|c| c.was == d.was.as_bytes())
+}
+
 /// A turn as lanes to run side by side, one for each visitor; a request that names no visitor has its own.
 fn lanes(turn: Vec<&Record>) -> Vec<Vec<&Record>> {
     let mut lanes: Vec<(Vec<&[u8]>, Vec<&Record>)> = Vec::new();
@@ -717,6 +820,7 @@ impl Twin {
             written_before: Written::default(),
             set_out: next,
             restless: HashMap::new(),
+            looked_ahead: false,
             moves: HashMap::new(),
             stubborn: HashSet::new(),
             stubborn_on: HashSet::new(),
@@ -752,6 +856,7 @@ impl Twin {
             changed: BTreeMap::new(),
             replayed: 0,
             unknown: 0,
+            unanswered: Vec::new(),
             never: 0,
             wavered: BTreeMap::new(),
             wavering: HashSet::new(),
@@ -949,6 +1054,16 @@ impl Twin {
         }
     }
 
+    /// Holds the clocks of both at one moment, while their services are started again: what tells since when it runs then
+    /// tells the same in both. A newborn twin's clock is held too, but each at the last time it saw before its clock leapt to
+    /// today, and those are some hundredths of a second apart: one says 14:20:40 and the other :41. And after a minute it is
+    /// today all the same.
+    pub async fn stand_still(&self, other: &Twin) -> io::Result<()> {
+        let now = self.clock.read().await?;
+        let at = now.min(now.floor() + 0.5);
+        tokio::try_join!(self.clock.set(at, true), other.clock.set(at, true)).map(drop)
+    }
+
     /// Sends one request, in this twin's names.
     async fn send(&self, request: &Request) -> Response {
         self.try_to_send(request).await.0
@@ -1048,7 +1163,9 @@ impl Twin {
                 let cookie = gives_as_cookie(&res, now);
                 if trial || unsure && !cookie {
                     match names.would_learn(was, now, rec.no) {
-                        Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
+                        Err(other) => {
+                            others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
+                        }
                         Ok(false) => {}
                         Ok(true) => {
                             short.extend(compare::beginnings(was, now));
@@ -1067,7 +1184,9 @@ impl Twin {
                 }
                 let new = names.mine().get(was) != Some(now);
                 match names.learn(was.clone(), now.clone(), rec.no) {
-                    Err(other) => others.push(Diff { was: text(was), now: text(&other), ..Diff::default() }),
+                    Err(other) => {
+                        others.push(Diff { was: text(was), now: text(&other), at: code.at, ..Diff::default() })
+                    }
                     Ok(()) => {
                         if new {
                             self.made(&code, rec);
@@ -1128,7 +1247,8 @@ impl Twin {
             drawn(label);
         } else if self.strict {
             let (now, target, marks) = (now.clone(), target.clone(), marks(&rec.request));
-            shown.made().insert(was.clone(), Made { now, label, no: rec.no, target, marks, by_both: false });
+            let behind = rec.beside.map_or(0, |(_, until)| until).max(rec.no + 1);
+            shown.made().insert(was.clone(), Made { now, label, no: rec.no, behind, target, marks, by_both: false });
         } else if self.role == SPARED {
             let mut made = shown.made();
             match made.get_mut(was) {
@@ -1646,7 +1766,7 @@ impl Twin {
     async fn among(&mut self, open: Open, told: Told, window: &Window) -> io::Result<()> {
         let Open { rec, mut said } = open;
         let told = self.as_the_witness(&rec, told, window).await?;
-        said.push(Said { behind: self.behind, told, fits: false, names: 0, anew: false });
+        said.push(Said { behind: self.behind, told, fits: false, order: false, names: 0, anew: false });
         if !self.past_all(&rec) {
             self.open.insert(rec.no, Open { rec, said });
             return Ok(());
@@ -1764,12 +1884,13 @@ impl Twin {
                 told.out.diffs.retain(|d| !d.habit.as_ref().is_some_and(|h| anew.contains(h)));
             }
             // An order that is not known yet is no other content.
-            let fits = self.fits(&rec, &told) || ways::but_for_order(told.out.diffs.clone(), |_| true).is_empty();
+            let order = !self.fits(&rec, &told);
+            let fits = !order || ways::but_for_order(told.out.diffs.clone(), |_| true).is_empty();
             if fits {
                 self.was_hasty(&rec, &first, &told.raw);
             }
             let names = told.names.iter().filter(|c| !drawn.contains(&c.was)).count();
-            (rec, Said { behind: self.behind, told, fits, names, anew: !anew.is_empty() })
+            (rec, Said { behind: self.behind, told, fits, order, names, anew: !anew.is_empty() })
         };
         Ok(all.into_iter().map(end).collect())
     }
@@ -1841,10 +1962,7 @@ impl Twin {
                 }
                 Due::Between(rec, told, said) => (rec, told, said),
             };
-            let there = |s: &Said, d: &Diff| {
-                s.told.out.diffs.iter().any(|o| touch(o, d)) || s.told.names.iter().any(|c| c.was == d.was.as_bytes())
-            };
-            let nowhere = |d: &Diff| said.iter().all(|s| there(s, d));
+            let nowhere = |d: &Diff| said.iter().all(|s| tells_too(s, d));
             if told.out.diffs.iter().any(nowhere) {
                 self.alone(&rec, window, Some(told)).await?;
                 if let Some(c) = self.changed.get_mut(&rec.no) {
@@ -1855,6 +1973,35 @@ impl Twin {
                 }
             }
             self.listen(&rec).await?;
+        }
+        Ok(())
+    }
+
+    /// Where people only sent something so far, nobody could be asked again, and nobody knows what this application tells
+    /// anew every time. Before the witness gives up it looks at pages that somebody comes to later.
+    async fn look_ahead(&mut self, tail: &Mutex<Tail>, window: &Window) -> io::Result<()> {
+        self.looked_ahead = true;
+        let (now, mut pages) = (self.next.saturating_sub(1), HashMap::<String, Record>::new());
+        {
+            let tail = tail.lock().await;
+            let Some(at) = tail.record(now)? else { return Ok(()) };
+            for no in (self.next..tail.clean.min(self.next + KNOCKS)).filter(|no| !tail.is_write(*no)) {
+                let Some(rec) = tail.record(no)? else { continue };
+                // Whoever comes with a code got it in between. Nobody knows here what it is called.
+                if names::codes(rec.request.target.as_bytes()).any(|c| c.iter().any(u8::is_ascii_digit)) {
+                    continue;
+                }
+                let page = report::kind(&rec.request.target);
+                if tells_things(&rec.response) && !pages.contains_key(&page) {
+                    pages.insert(page, Record { t0: at.t0, t1: at.t1, ..rec });
+                }
+                if pages.len() == EVERYWHERE {
+                    break;
+                }
+            }
+        }
+        for rec in pages.values() {
+            self.learn_anew(rec, window).await?;
         }
         Ok(())
     }
@@ -1932,7 +2079,7 @@ impl Twin {
 
     /// Finds out where a read stood, from what this twin told in each place so far.
     async fn weigh(&mut self, rec: Record, mut said: Vec<Said>, window: &Window) -> io::Result<()> {
-        let sure = said.last().is_some_and(|s| s.fits && s.names == 0);
+        let sure = said.last().is_some_and(|s| s.fits && !s.order && s.names == 0);
         if !sure && !self.past_all(&rec) {
             self.open.insert(rec.no, Open { rec, said });
             return Ok(());
@@ -1953,8 +2100,16 @@ impl Twin {
             s.told.out.diffs.extend(told.iter().map(Diff::of_code));
             s.told.names = names;
         }
+        // Two names that seem to have changed places may as well be a page read half here and half there. Then each was
+        // told where it stands in some other place, and no other place told both: one that did has the other order.
+        let halves = |s: &Said| {
+            let right = |o: &Said| s.told.out.diffs.iter().filter(|d| !tells_too(o, d)).count();
+            let somewhere = |d: &Diff| said.iter().any(|o| !tells_too(o, d));
+            let all = s.told.out.diffs.len();
+            s.order && s.told.out.diffs.iter().all(somewhere) && said.iter().all(|o| right(o) < all)
+        };
         // It stood where the fewest names have to be made up for it, and there as early as may be.
-        let places = said.iter().enumerate().filter(|(_, s)| s.fits);
+        let places = said.iter().enumerate().filter(|(_, s)| s.fits && !halves(s));
         let place = places.min_by_key(|(_, s)| (s.names, s.behind)).map(|(i, _)| i);
         let Some(mut there) = place.or(said.len().checked_sub(1)).map(|i| said.remove(i)) else { return Ok(()) };
         self.learn_names(&rec, &mut there.told);
@@ -2032,7 +2187,14 @@ impl Twin {
         self.set_clock(self.held(rec)).await?;
         self.at_write = (self.passes_on.is_some() && rec.writes).then_some(rec.no);
         // Of one that was never answered nobody knows how long it took.
-        self.turned |= rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown);
+        if rec.writes && (rec.turned() > 0.0 || rec.fate == Fate::Unknown) {
+            self.turned = true;
+            if let Some(shown) = self.shown.as_ref().filter(|_| self.strict) {
+                let [at, from, until] = [self.held(rec), rec.t0, rec.t1].map(|t| t.floor() as i64);
+                let until = if rec.fate == Fate::Unknown { i64::MAX } else { until };
+                shown.turned().insert(rec.no, Over { at, from, until });
+            }
+        }
         let told = self.ask(rec, window).await;
         self.at_write = None;
         self.count(rec.no, &told);
@@ -2056,6 +2218,9 @@ impl Twin {
         }
         if rec.fate == Fate::Unknown {
             self.unknown += 1;
+            if self.unanswered.len() < UNANSWERED {
+                self.unanswered.push(rec.no);
+            }
             return Ok(());
         }
         let first = before.as_ref().unwrap_or(&told);
@@ -2195,6 +2360,10 @@ impl Twin {
             target: rec.request.target.clone(),
             marks: marks(&rec.request),
             status: (rec.response.status, res.status),
+            alike: match (rec.response.status, res.status) {
+                (304, 200) => true,
+                (then, now) => then == now && mostly_told(&rec.response, &res),
+            },
             diffs,
             question: (!rec.writes).then(|| rec.request.clone()),
             response: (self.kept <= ROOM).then(|| Arc::new(res)),
@@ -2602,6 +2771,10 @@ impl Twin {
                 if self.lost() {
                     self.settle();
                 }
+                if self.lost() && !self.looked_ahead {
+                    self.look_ahead(tail, &window).await?;
+                    self.settle();
+                }
                 if self.lost() {
                     let first = self.changed.iter().next().map(|(no, c)| {
                         let (was, now) = c.diffs.first().map(pair).unwrap_or_default();
@@ -2658,7 +2831,7 @@ impl Twin {
         anew.extend(self.units.iter().map(|unit| format!("every number of {unit}")));
         anew.sort();
         json!({"role": self.role, "machine": self.name, "replayed": self.replayed, "changed": self.changed.len(),
-               "unknown": self.unknown, "never_arrived": self.never, "spared": self.spared.len(),
+               "unknown": self.unknown, "unanswered": self.unanswered, "never_arrived": self.never, "spared": self.spared.len(),
                "timestamps_explained": self.times, "made_anew": anew, "asked_again": self.asked_again, "asked_behind": self.asked_behind, "moments": self.moments, "agreed": self.agreed, "at_once": self.at_once,
                "side_by_side": self.side_by_side, "replay_seconds": self.busy.as_secs_f64(),
                "slowest_ms": self.slowest.0.as_secs_f64() * 1e3, "slowest_no": self.slowest.1,
@@ -3031,6 +3204,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn services_that_are_started_again_in_two_twins_are_so_at_one_moment() {
+        // Each helper tells its own time until it is told one, and what it was told is written down.
+        let helper = |now: f64, told: Arc<std::sync::Mutex<Vec<String>>>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (rd, mut wr) = listener.accept().await.unwrap().0.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let answer = if line == "B 0" { format!("{now}\n") } else { "ok\n".into() };
+                    told.lock().unwrap().extend((line != "B 0").then_some(line));
+                    wr.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+            addr
+        };
+        for (now, at) in [(100.93, "T 100.500000"), (100.2, "T 100.200000")] {
+            let told = [Arc::default(), Arc::default()];
+            let twins = [
+                helper(now, Arc::clone(&told[0])).await,
+                helper(now + 0.09, Arc::clone(&told[1])).await, // it was looked at a moment later, and a second further
+            ]
+            .map(|clock| Twin::new("candidate", "c".into(), String::new(), clock, clock.port(), 0));
+            twins[0].stand_still(&twins[1]).await.unwrap();
+            assert_eq!(told.map(|t| t.lock().unwrap().clone()), [[at], [at]]);
+        }
+    }
+
     #[test]
     fn a_clock_is_never_held_where_a_second_ends() {
         assert_eq!(held(16.5, 17.2), 16.5);
@@ -3076,6 +3278,30 @@ mod tests {
     fn week_page(version: &str, now: u64) -> String {
         let week = jiff::Timestamp::from_second(now as i64 - 7 * 86400).unwrap();
         format!("<p>since <i title=\"{week}\">a week</i></p><p>shop {version}</p>")
+    }
+
+    #[test]
+    fn a_code_is_of_no_second_only_when_every_write_before_it_was_tried_in_another() {
+        // Each of them came in second 10 or 20, or 30, and was answered in the next.
+        let over = |(no, at): &(u64, i64)| (*no, Over { at: *at, from: at / 10 * 10, until: at / 10 * 10 + 1 });
+        let heard = |turned: &[(u64, i64)], now: &str| Heard {
+            turned: turned.iter().map(over).collect(),
+            codes: HashMap::from([(b"was".to_vec(), now.into())]),
+        };
+        let of_none = |before: &[Heard], turned: &[(u64, i64)]| {
+            let (shown, target) = (Shown::after(0, before), "/".to_string());
+            shown.turned().extend(turned.iter().map(over));
+            let made =
+                Made { now: b"now".to_vec(), label: vec![], no: 5, behind: 6, target, marks: vec![], by_both: true };
+            shown.of_no_second(b"was", &made)
+        };
+        let (first, moved) = (heard(&[(1, 10), (3, 20)], "now"), heard(&[(1, 10), (3, 21)], "now"));
+        assert!(!of_none(&[], &[(3, 20)]), "nothing was tried yet");
+        assert!(of_none(&[heard(&[(3, 20), (9, 30)], "now")], &[(3, 21), (9, 30)]), "what comes later does not count");
+        assert!(!of_none(std::slice::from_ref(&first), &[(1, 10), (3, 21)]), "the first may still be the reason");
+        assert!(of_none(&[first.clone(), moved], &[(1, 11), (3, 20)]));
+        assert!(!of_none(&[first, heard(&[(1, 10), (3, 21)], "other")], &[(1, 11), (3, 20)]), "it was another once");
+        assert!(!of_none(&[heard(&[], "now")], &[]), "no write is the reason, so none can be ruled out");
     }
 
     #[tokio::test]

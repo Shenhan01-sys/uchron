@@ -8,10 +8,14 @@
 - **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
   somebody else's server for part of its answers will answer differently there, and where a visitor asked for such a page
   since the point, uchron refuses to swap.
+- **Patch an `efi` machine.** Nothing of virtax's runs in one, so no command can be run in its twins: neither a patch nor
+  the clock helper gets in. It takes an `oci` machine, which is one made from an image.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
-- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A page nobody asked for since, broken by the patch
-  or by the intruder, is not noticed. So read a patch before you put it in, an agent's above all.
+- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A
+  page nobody asked for since, broken by the patch or by the intruder, is not noticed. So read a patch before you put it
+  in, an agent's above all. That holds for the intruder's work too: a patch that says no and does it all the same goes
+  in when no answer shows that.
 - **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
@@ -23,15 +27,27 @@
   was told the number, it does not notice.
 - **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
   and is gone after a swap.
-- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. The report
-  shows what became of each, and points at those that still got a 200: look whether that is a no. If your application
+- **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. When it still
+  gets the same status and at least half of what it got then, uchron refuses the patch until you have looked and `--accept`
+  that request by its number. Three things pass for a no though the hole may be open: a page that tells mostly something
+  else every time it is asked, a patch that puts what was stolen into a new layout, and an error of the server, a 503 now
+  and then. The report shows what became of each, and points at those that still got a 200. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
+- **See two values trade places on a page that is never in one order.** When an application tells the same things now in one
+  order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
+  intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a
+  patch that says no and does it all the same goes in. In a list that keeps its order it does not. In the answer to a
+  write, which cannot be asked for again, it is enough that other pages are known to tell those words in both orders.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give
   `mend` a model of your own when they must not leave the house, and an agent that has a shell a user of its own: the
   journal is a file that only its owner may read.
+- **Learn from people who only send.** What an application tells anew every time, such as how long it took, uchron finds out
+  by asking for a page a few times. An answer to something that was sent cannot be asked for again. Where nobody ever opened
+  a page and more than 20 answers tell such a thing, the replay cannot be trusted. Before it gives up it asks for pages
+  that somebody opened later. When opening one of them changes something, the replay cannot be trusted either.
 - **Tell every race from a patch.** Many an application puts work off for a moment, and what it finds then depends on who
   was faster. When a few pages speak against a patch, and the application was late without it as well, uchron rehearses
   once more, with as much time after each write as the visitors had left. What still differs counts against the patch.

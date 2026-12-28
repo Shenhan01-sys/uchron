@@ -5,7 +5,7 @@
 //! Everything it tells has been through [`Secrets`].
 
 use super::{
-    AGAIN_IN_STEP, AGAIN_SLOWLY, BUSY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
+    AGAIN_IN_STEP, AGAIN_SLOWLY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
     hurried, last_chars, refused, say,
 };
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets::Secrets, twin::Twin};
@@ -103,7 +103,10 @@ impl Flow {
             return Err("an exam needs --attack: with no attack to fend off, an empty patch is as good as any".into());
         }
         self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
-        let one = self.one.clone().try_lock_owned().map_err(|_| BUSY)?;
+        let one = match self.one.clone().try_lock_owned() {
+            Ok(one) => one,
+            Err(_) => self.after_who_gives_way(self.one.clone().lock_owned()).await?,
+        };
         self.count_on().await?;
         Ok(Turn { one, run: self.next_run() })
     }
@@ -300,7 +303,7 @@ impl Exam {
         };
         let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
-        let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to);
+        let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["in_haste"] = json!(in_haste);
         // The writer is told more of what the script said than the report keeps.

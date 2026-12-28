@@ -51,10 +51,10 @@ No part of virtax is changed. Uchron is a client of its API, in Rust, through th
 4. **Nobody writes a test.** The witness must answer every request as the machine did, or the replay cannot be trusted and
    nothing is swapped. The patched twin gets the attack as well, and must answer like the one that was never attacked. An
    empty patch is refused, because the hole is still open. One that says no and does the intruder's bidding all the same is
-   refused, because its work still shows. One that breaks a page is refused, and blamed for that page alone.
+   refused as soon as an answer shows that work. One that breaks a page is refused, and blamed for that page alone.
 5. **The patched one overtakes the visitors.** When it has caught up, the gate shuts for the last few requests and opens
    onto the new machine. That gets the old one's ways out, and the old one is shut in and waits: `undo` passes on to it
-   what it missed, once each. Should virtax not shut it in, uchron says so as it swaps.
+   what it missed, once each. Should virtax not shut it in, the report begins with that.
 
 No two machines answer alike to the letter: session codes, page times, an order drawn anew for every answer, work done a
 moment after it. One rule tells all of that from a real change, without a word about any application: **what an unpatched
@@ -67,6 +67,10 @@ twin does as well is the application's way, and what only the patched one does i
   tells when the page was last clean. A twin then lives through the few requests after that, and another one without the
   suspect must never come to show it. In the store one request was found among 50,108 in 36 seconds, and no twin had to hear
   more than 768 of them again.
+- **[`uchron audit`](docs/audit.md) asks the security updates about the past.** On Ubuntu and Debian it finds out which ones the
+  machine lacks, puts them into a twin of yesterday, and sends yesterday's requests again. In the morning you know whether they change any answer,
+  which one breaks a page, and whose request would have been told something else. That may have been a thief, or the only
+  one who uses that page: uchron cannot tell, and you can. The line that puts them in is at the end of the report.
 - **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** What it asks for is done on copies, never on the server
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and

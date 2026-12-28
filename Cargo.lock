@@ -1376,6 +1376,7 @@ dependencies = [
  "jiff",
  "memchr",
  "parse_datetime",
+ "ring",
  "rustix",
  "serde_json",
  "similar",

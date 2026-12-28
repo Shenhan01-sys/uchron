@@ -257,6 +257,12 @@ impl Sways {
         left
     }
 
+    /// The same for an answer that nobody may ask for again: what stands in another order there is a way of the
+    /// application's when it is one on any of its pages.
+    pub fn left_unasked(&self, diffs: Vec<Diff>) -> Vec<Diff> {
+        but_for_order(diffs, |w| self.0.values().any(|sway| sway.moved.contains(w)))
+    }
+
     /// The same, with what only changed places told apart.
     pub fn left_apart(&self, target: &str, diffs: &[Diff]) -> Unrest {
         let nothing = Sway::default();

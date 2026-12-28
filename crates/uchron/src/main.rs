@@ -6,9 +6,11 @@
 //! answers with the machine's, and swaps the patched twin in. `uchron undo` swaps back.
 
 mod align;
+mod audit;
 mod clock;
 mod compare;
 mod control;
+mod explain;
 mod flow;
 mod gate;
 mod html;
@@ -24,6 +26,7 @@ mod rules;
 mod secrets;
 mod serving;
 mod twin;
+mod updates;
 mod virt;
 mod ways;
 
@@ -50,13 +53,16 @@ usage:
   uchron point <machine>
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
-  uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap]
-                         [--with FILE]... [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
+  uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
+                         [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json]
+  uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
+                         [--agent COMMAND] [--looks 10] [--in MACHINE] [--at-once 4] [--json]
   uchron undo <machine> [--anyway]
   uchron keep <machine>
   uchron report <machine> [--run N] [--json|--html FILE]
+  uchron updates <machine> --into FOLDER [--in MACHINE] [--json]
   uchron hold <machine> --for MS
   uchron status <machine>
   uchron version
@@ -111,10 +117,29 @@ otherwise than it was, so leave out those that did no harm. If one is answered a
 in --accept as well: then only what it left behind is looked at. What follows from the attack never having
 happened then needs no --accept.
 
+--baseline names what has to be done along with the patch and is none of it, such as starting a service again. It runs in
+a twin nobody patched, before the replay, and what comes of it there needs no --accept. The files of --with are there as well.
+
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
 attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
 touches the machine, it is told no password that came through the gate, and mend never swaps: it ends with a file, and
 with the command by which a person puts it in.
+
+audit tells what would have been otherwise, had the security updates that the machine lacks been in since a day ago, or
+since --from. It gets them as uchron updates does, or takes the .deb files in FOLDER. It puts them into a twin, sends
+every request since again, and looks for the few requests that everything else follows from. When several updates change
+more than that, it tells which of them it is. It never swaps: it ends with a report, and with the command that puts them
+in. Whoever wants something else of the gate meanwhile goes first, and then the audit is over, so it can run every
+night. An update does nothing until what runs the old code is started again. Where systemd runs the services audit does
+that by itself, and elsewhere --restart is the command for it. When something still runs the old code, there is no
+verdict. audit exits with 0 when no answer would have been otherwise, with 3 when there is something to look at, and
+with 1 when it could not tell. --agent asks an agent, as mend does, what it makes of the requests that all of it began
+with: its opinion stands below the verdict and changes nothing.
+
+updates fills FOLDER with the security updates that the machine lacks, each file checked against the archive's signed list,
+and an updates.json that tells what they are. It is for Ubuntu and Debian. A twin of the newest point is asked, not the
+machine, and this computer fetches the files with curl, from the addresses the machine uses. When a list cannot be
+fetched or believed, or is older than two weeks, it exits with 1, for then nobody can tell what is missing.
 
 RULES are separated by commas: all, none (the default), request numbers, header:NAME, path:/PREFIX; and for --accept
 change:WAS=>NOW, that change on whichever page it shows, and blanks, changes of nothing but blanks. Two more say what an
@@ -157,6 +182,7 @@ const WATCHING: [&str; 13] = [
     "keep-all",
     "keep-daily",
 ];
+const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
 const MENDING: [&str; 10] = ["attack", "agent", "from", "accept", "with", "in", "tries", "looks", "json", "at-once"];
 
 struct Args {
@@ -243,6 +269,12 @@ fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The same for what hardly ever needs it.
+fn named(s: &str) -> String {
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if plain { s.to_string() } else { quoted(s) }
+}
+
 /// Asks the running watch and passes on what it says on the way. The watch does the work, so that a lost connection never
 /// leaves it half done; whoever stops waiting is told so.
 async fn asked(dir: &Path, command: &str) -> Res<Value> {
@@ -265,6 +297,8 @@ async fn main() {
         Some("watch") => watch(rest).await,
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
+        Some("audit") => audit(rest).await,
+        Some("updates") => updates(rest).await,
         Some("hold") => hold(rest).await,
         Some("report") => report(rest),
         Some("points") => list(rest).await,
@@ -653,7 +687,7 @@ async fn blame(raw: &[String]) -> Res<()> {
     let data = a.flag("data").map(|data| format!(" --data {}", quoted(data))).unwrap_or_default();
     if !numbers.is_empty() {
         let (from, attack) = (r["point"].as_str().unwrap_or("?"), numbers.join(","));
-        r["patch"] = json!(format!("uchron patch {machine}{data} --from {from} --attack {attack} -- COMMAND"));
+        r["patch"] = json!(format!("uchron patch {}{data} --from {from} --attack {attack} -- COMMAND", named(machine)));
     }
     if a.flag("json").is_some() {
         println!("{r}");
@@ -690,12 +724,12 @@ fn asking(a: &Args) -> Res<Value> {
     Ok(json!({
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
         "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with, "in": a.flag("in"),
-        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?,
+        "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?, "baseline": a.flag("baseline"),
     }))
 }
 
 async fn patch(raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw, &["from", "attack", "accept", "swap", "with", "in", "at-once", "anew", "json"], 1, true)?;
+    let a = Args::parse(raw, &PATCHING, 1, true)?;
     let machine = a.word(0, "machine")?;
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
@@ -749,7 +783,7 @@ async fn mend(raw: &[String]) -> Res<()> {
         std::process::exit(REFUSED);
     };
     let name = Path::new(script).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let mut put_in = format!("uchron patch {machine} --from {}", r["point"].as_str().unwrap_or("?"));
+    let mut put_in = format!("uchron patch {} --from {}", named(machine), r["point"].as_str().unwrap_or("?"));
     for flag in ["data", "attack", "accept", "in", "at-once"] {
         if let Some(v) = a.flag(flag) {
             put_in.push_str(&format!(" --{flag} {}", quoted(v)));
@@ -770,12 +804,132 @@ async fn mend(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+async fn gathered(ask: &updates::Ask<'_>) -> Res<Value> {
+    tokio::select! {
+        v = updates::gather(ask, &|said| eprintln!("uchron: {said}")) => v,
+        _ = tokio::signal::ctrl_c() => Err("it was interrupted, and nothing of it is kept".into()),
+    }
+}
+
+/// How long the files of an audit are kept, for the command that puts them in.
+const KEPT: Duration = Duration::from_secs(14 * 86_400);
+
+/// Fetches what the machine lacks now, for this audit alone: what an earlier one ended with goes on meaning its own files.
+async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &Path) -> Res<PathBuf> {
+    let folder = dir.join("updates");
+    gathered(&updates::Ask { socket: &data.join("control.sock"), inside, into: &folder }).await?;
+    for old in std::fs::read_dir(audits)?.flatten().map(|audit| audit.path().join("updates")) {
+        let age = std::fs::metadata(&old).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > KEPT) {
+            std::fs::remove_dir_all(old)?;
+        }
+    }
+    Ok(folder)
+}
+
+/// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
+async fn audit(raw: &[String]) -> Res<()> {
+    let known = ["updates", "restart", "from", "accept", "agent", "looks", "in", "at-once", "json"];
+    let a = Args::parse(raw, &known, 1, false)?;
+    let machine = a.word(0, "machine")?;
+    let data = a.data(machine);
+    let mut ask = asking(&a)?;
+    let audits = data.join("audits");
+    let dir = audits.join(format!("{:.0}", gate::now()));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let updates = match a.flag("updates") {
+        Some(folder) => audit::updates(Path::new(folder), gate::now())?,
+        None => audit::updates(&newest_updates(&data, a.flag("in"), &audits, &dir).await?, gate::now())?,
+    };
+    let mut line = control::Line::open(&data.join("control.sock")).await?;
+    if a.flag("from").is_none() {
+        let points = line.ask("points", |_| ()).await?;
+        ask["from"] = json!(audit::start(&points, gate::now())?);
+    }
+    let script = std::fs::canonicalize(&dir)?.join(audit::SCRIPT_NAME);
+    std::fs::write(&script, audit::SCRIPT)?;
+    let mut patch = format!("uchron patch {}", named(machine));
+    for flag in ["data", "in", "at-once"] {
+        if let Some(v) = a.flag(flag) {
+            patch.push_str(&format!(" --{flag} {}", quoted(v)));
+        }
+    }
+    let looks = a.flag("looks").unwrap_or("10").parse::<usize>()?;
+    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
+    let rehearse =
+        async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
+    let mut r = audit::audit(&plan, rehearse).await?;
+    let roots: Vec<String> = r["roots"].as_array().into_iter().flatten().map(Value::to_string).collect();
+    let began = match roots.is_empty() {
+        true => Value::Null,
+        false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
+    };
+    // The verdict is there before anybody is asked for an opinion, and stays as it is.
+    if let (Some(agent), false) = (a.flag("agent"), roots.is_empty()) {
+        let mut ask = plan.ask.clone();
+        ask["from"] = r["point"].clone();
+        ask["before"] = Value::Null;
+        ask["attack"] = json!(roots.join(","));
+        ask["command"] = json!("true");
+        ask["with"] = json!([]);
+        let updates = plan.updates.all.iter().map(|u| u.name.clone()).collect();
+        let dir = std::fs::canonicalize(&dir)?;
+        let asked = explain::Plan { ask, updates, agent: agent.to_string(), looks, dir };
+        r["agent"] = explain::explain(&mut line, &asked).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+    }
+    std::fs::write(dir.join("audit.json"), serde_json::to_vec_pretty(&r)?)?;
+    match a.flag("json").is_some() {
+        true => println!("{r}"),
+        false => println!("\n{}", audit::text(machine, &r, &began)),
+    }
+    std::process::exit(audit::exit(&r));
+}
+
+/// Fills a folder with the security updates that the machine lacks.
+async fn updates(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &["into", "in", "json"], 1, false)?;
+    let socket = a.data(a.word(0, "machine")?).join("control.sock");
+    let into = Path::new(a.flag("into").ok_or("updates needs --into FOLDER, one that is not there yet")?);
+    let ask = updates::Ask { socket: &socket, inside: a.flag("in"), into };
+    let v = gathered(&ask).await?;
+    println!("{}", if a.flag("json").is_some() { v.to_string() } else { updates::text(&v, into) });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
         Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)
+    }
+
+    /// The command that an audit ends with is for somebody to copy: a shell and `uchron patch` have to take it as meant.
+    #[tokio::test]
+    async fn the_line_that_an_audit_ends_with_is_one_that_uchron_takes() {
+        let restart = "svc 'nginx' && svc php";
+        let plan = audit::Plan {
+            ask: json!({"from": "pnt_1", "accept": "change:it's=>its,path:/x", "attack": "none"}),
+            restart: Some(restart.into()),
+            updates: audit::Updates {
+                all: vec![audit::Update { name: "a".into(), files: vec!["/u/it's a.deb".into()], note: None }],
+                ..Default::default()
+            },
+            script: "/a/uchron-update.sh".into(),
+            patch: format!("uchron patch {} --data {}", named("a shop"), quoted("/tmp/a b")),
+        };
+        let r = json!({"run": 1, "fine": true, "point": "pnt_1", "patch": {"exit": 0, "said": ""}, "candidate": {"replayed": 9}});
+        let line = audit::audit(&plan, async |_| Ok(r.clone())).await.unwrap()["put_in"].as_str().unwrap().to_string();
+        let shell = format!("set -- {line}\nfor word; do printf '%s\\0' \"$word\"; done");
+        let words = std::process::Command::new("sh").args(["-c", &shell]).output().unwrap().stdout;
+        let words: Vec<String> = String::from_utf8(words).unwrap().split_terminator('\0').map(String::from).collect();
+        assert_eq!(words[..3], ["uchron", "patch", "a shop"]);
+        let a = Args::parse(&words[2..], &PATCHING, 1, true).map_err(|e| e.to_string()).unwrap();
+        let again = format!("UCHRON_RESTART={} sh uchron-update.sh again", quoted(restart));
+        assert_eq!((a.flag("baseline"), a.flag("data")), (Some(again.as_str()), Some("/tmp/a b")), "{line}");
+        assert_eq!(a.flag("with"), Some("/u/it's a.deb\n/a/uchron-update.sh"));
+        assert_eq!((a.flag("accept"), a.flag("swap")), (Some("change:it's=>its,path:/x"), Some("")));
+        assert_eq!(a.rest, [format!("UCHRON_RESTART={} sh uchron-update.sh", quoted(restart))]);
     }
 
     #[test]

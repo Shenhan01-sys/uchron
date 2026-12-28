@@ -278,6 +278,10 @@ def blame(seed, shoppers=300, enough=50_000, pause=20):
         after, ended = uchron("status"), time.time()
         busy = [t for t in ledger.took[n:] if t[1] < ended]
         left = twins()
+        # One visit in eight ends with an order, and in a short round of sixty shoppers none may have come to that yet.
+        until = time.time() + 180
+        while not ledger.promised and time.time() < until:
+            time.sleep(1)
         go_home(), leave.set(), gun.join(30)
         orders = kept(ledger.promised, shop)
     finally:
