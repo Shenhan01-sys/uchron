@@ -1,0 +1,1133 @@
+//! What one night of `uchron audit --nightly` knows of the nights before it.
+//!
+//! An audit starts a day back. So a break-in that one night told of is behind the point where the next one starts: both
+//! twins are born with what it did, no answer comes out otherwise, and the updates could go in on top of it. A request that
+//! an audit began with therefore stays open until the machine that answers never got it, or until somebody says that they
+//! have looked. Updates that went in close the hole, and undo nothing.
+//!
+//! Nothing is kept for that but what every audit leaves behind anyway, the gate's reports of its swaps, and what somebody
+//! has looked at. All of it is read anew each night, and whatever cannot be read makes one question more and never one less.
+
+use crate::{
+    Res, audit,
+    points::{day, shown},
+    serving::Serving,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+
+const AUDITS: &str = "audits";
+const REPORT: &str = "audit.json";
+const SEEN: &str = "seen";
+const TOLD: &str = "told.json";
+/// How long whoever passes a report on may take for it.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// After how many days it is told that there is nothing new. Whoever hears nothing for longer knows that no audit runs.
+const SILENT: f64 = 6.5;
+
+/// A machine that took another one's place, as the gate wrote it down.
+#[derive(Debug, Clone, PartialEq)]
+struct Swap {
+    from: String,
+    to: String,
+    /// The requests it was given are those from here on,
+    first: u64,
+    /// up to here, where visitors came to it,
+    until: u64,
+    /// but for these.
+    without: BTreeSet<u64>,
+    point_at: f64,
+    /// Its point was not one of the machine whose place it took.
+    anew: bool,
+}
+
+/// A request that an audit began with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Root {
+    pub no: u64,
+    /// When it came. Numbers begin again when a journal was damaged, and times do not.
+    at: f64,
+    asked: String,
+    how: String,
+    updates: Vec<String>,
+    night: f64,
+}
+
+/// An update that broke something in an earlier night, on pages that nobody asked for since.
+#[derive(Debug, Clone, PartialEq)]
+struct Broke {
+    update: String,
+    what: String,
+    night: f64,
+}
+
+/// The command that puts the updates in from before everything that is open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    /// It was rehearsed just so.
+    Ready(String),
+    /// It was not, for the requests were found in different nights.
+    Untried(String),
+    /// Once somebody has looked at what those requests would be answered now.
+    IfNo {
+        run: u64,
+        line: String,
+    },
+    None(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Open {
+    pub roots: Vec<Root>,
+    broke: Vec<Broke>,
+    /// Nights whose reports cannot be read.
+    unread: Vec<String>,
+}
+
+impl Open {
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty() && self.broke.is_empty() && self.unread.is_empty()
+    }
+}
+
+/// All that is known, in the order in which it happened.
+#[derive(Debug, Default)]
+pub struct Nights {
+    all: Vec<Value>,
+    unread: Vec<String>,
+    swaps: Vec<Swap>,
+    /// Which machine answers.
+    machine: String,
+    seen: Vec<(u64, f64)>,
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    list(v).filter_map(Value::as_str).map(String::from).collect()
+}
+
+fn number(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+/// What came of all, and of each when that was looked at.
+fn parts(night: &Value) -> impl Iterator<Item = &Value> {
+    [night].into_iter().chain(list(&night["parts"]))
+}
+
+/// Whether a night could tell of everything it tried.
+fn told(night: &Value) -> bool {
+    night["first"].is_u64() && parts(night).all(|p| p["verdict"] != "not known")
+}
+
+fn breaks(part: &Value) -> bool {
+    matches!(part["verdict"].as_str(), Some("breaks" | "changes"))
+}
+
+/// The smallest parts, each with its updates: all of them together when nobody looked at each.
+fn each(night: &Value) -> impl Iterator<Item = &Value> {
+    let whole = list(&night["parts"]).next().is_none().then_some(night);
+    whole.into_iter().chain(list(&night["parts"]))
+}
+
+/// Writes it whole or not at all.
+fn write(file: &Path, v: &Value) -> Res<()> {
+    let half = file.with_extension("half");
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&half)?;
+    f.write_all(&serde_json::to_vec_pretty(v)?)?;
+    f.sync_all()?;
+    Ok(fs::rename(&half, file)?)
+}
+
+/// The right to be the audit of this night. It ends with the process that has it.
+pub fn alone(dir: &Path) -> Res<fs::File> {
+    let file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("nightly.lock"))?;
+    file.try_lock().map_err(|_| "another nightly audit of this machine still runs")?;
+    Ok(file)
+}
+
+/// Keeps what came of a night, also when that is only why nothing did.
+pub fn keep(folder: &Path, night: &Value) -> Res<()> {
+    write(&folder.join(REPORT), night)
+}
+
+/// A swap, when this report is of one.
+fn swap(report: &[u8]) -> Option<Swap> {
+    // Most reports are of rehearsals, and long.
+    memchr::memmem::find(report, b"\"swapped\": true")?;
+    let r: Value = serde_json::from_slice(report).ok()?;
+    let gap = |s: &Value| s[1].as_str().is_some_and(|said| said.contains(crate::flow::FROM_BEFORE));
+    Some(Swap {
+        from: r["machine"].as_str().filter(|_| r["swapped"] == true)?.into(),
+        to: r["candidate"]["machine"].as_str()?.into(),
+        first: r["replayed_from"].as_u64()?,
+        until: r["replayed_until"].as_u64()?,
+        without: list(&r["attack"]["requests"]).filter_map(Value::as_u64).collect(),
+        point_at: r["point_at"].as_f64()?,
+        anew: list(&r["steps"]).any(gap),
+    })
+}
+
+impl Nights {
+    /// Reads all that is left of the nights before. `name` is the machine's when no swap ever happened.
+    pub fn read(dir: &Path, name: &str) -> Res<Self> {
+        let mut nights = Nights::default();
+        let folders = |of: &str| -> Res<Vec<fs::DirEntry>> {
+            match fs::read_dir(dir.join(of)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                all => Ok(all?.collect::<Result<_, _>>()?),
+            }
+        };
+        for folder in folders(AUDITS)? {
+            let text = match fs::read(folder.path().join(REPORT)) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                    continue;
+                }
+                text => text.map_err(drop),
+            };
+            match text.and_then(|text| serde_json::from_slice::<Value>(&text).map_err(drop)) {
+                Ok(r) if r["night"].is_f64() => nights.all.push(r),
+                Ok(_) => {} // one that somebody asked for, and read
+                Err(()) => nights.unread.push(folder.path().display().to_string()),
+            }
+        }
+        nights.unread.sort();
+        nights.all.sort_by(|a, b| a["night"].as_f64().unwrap_or(0.0).total_cmp(&b["night"].as_f64().unwrap_or(0.0)));
+        // Without anything open nobody has to know which machine got what.
+        if nights.all.iter().any(|n| parts(n).any(|p| list(&p["roots"]).next().is_some())) {
+            let mut swaps = Vec::new();
+            for report in folders("reports")? {
+                let name = report.file_name().into_string().unwrap_or_default();
+                let run = name.strip_prefix("run-").and_then(|n| n.strip_suffix(".json")?.parse::<u64>().ok());
+                if let (Some(run), Some(swap)) = (run, fs::read(report.path()).ok().and_then(|text| swap(&text))) {
+                    swaps.push((run, swap));
+                }
+            }
+            swaps.sort_by_key(|(run, _)| *run);
+            nights.swaps = swaps.into_iter().map(|(_, swap)| swap).collect();
+        }
+        // One that is damaged names no machine, and that one is taken to have got everything.
+        nights.machine = match Serving::at(dir).last() {
+            Ok(last) => last.map_or(name.to_string(), |last| last.answers.name),
+            Err(_) => String::new(),
+        };
+        let seen = fs::read_to_string(dir.join(SEEN)).unwrap_or_default();
+        let line = |line: &str| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            Some((v["no"].as_u64()?, v["at"].as_f64()?))
+        };
+        nights.seen = seen.lines().filter_map(line).collect();
+        Ok(nights)
+    }
+
+    /// Adds this night to those before it.
+    pub fn and(mut self, night: Value) -> Self {
+        self.all.push(night);
+        self
+    }
+
+    /// Whether the machine that answers never got this request: a swap left it out, and nothing has undone that.
+    fn never_got(&self, no: u64, at: f64) -> bool {
+        let mut machine = &self.machine;
+        for _ in 0..=self.swaps.len() {
+            let Some(s) = self.swaps.iter().rfind(|s| s.to == *machine) else { return false };
+            if s.first <= no {
+                return s.without.contains(&no) && s.point_at <= at;
+            }
+            // Its point holds what became of the request. That is for the machine to say whose point it was.
+            let before = self.swaps.iter().rfind(|b| b.to == s.from);
+            if s.anew || before.is_none_or(|b| s.first < b.until) {
+                return false;
+            }
+            machine = &s.from;
+        }
+        false
+    }
+
+    /// Every request that any night began with, but for those that somebody has looked at and those that the machine
+    /// never got. The last night's word on the updates tells what else is open.
+    pub fn open(&self) -> Open {
+        let mut roots: Vec<Root> = Vec::new();
+        for n in &self.all {
+            let night = n["night"].as_f64().unwrap_or(0.0);
+            for p in parts(n) {
+                for no in list(&p["roots"]).filter_map(Value::as_u64) {
+                    let of = |all: &Value| list(all).find(|q| q["no"] == no).cloned().unwrap_or_default();
+                    let (q, b) = (of(&n["asked"]), of(&p["became"]));
+                    let at = q["at"].as_f64().or(p["since"].as_f64()).unwrap_or(night);
+                    let updates = texts(&p["updates"]);
+                    if let Some(had) = roots.iter_mut().find(|r| r.no == no && same(r.at, at)) {
+                        // The part that began with it knows better than the whole which update it is about.
+                        if updates.len() < had.updates.len() {
+                            had.updates = updates;
+                        }
+                        continue;
+                    }
+                    let asked = |k: &str| q[k].as_str().unwrap_or("?").chars().take(72).collect::<String>();
+                    roots.push(Root {
+                        no,
+                        at,
+                        asked: format!("{} {}", asked("method"), asked("target")),
+                        how: audit::became(&b),
+                        updates,
+                        night,
+                    });
+                }
+            }
+        }
+        roots.retain(|r| {
+            !self.seen.iter().any(|(no, at)| *no == r.no && same(*at, r.at)) && !self.never_got(r.no, r.at)
+        });
+        roots.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Open { roots, broke: self.broke(), unread: self.unread.clone() }
+    }
+
+    /// What broke something in an earlier night, is still offered, and was not held against those requests again since.
+    fn broke(&self) -> Vec<Broke> {
+        let Some((last, before)) = self.all.split_last() else { return Vec::new() };
+        // A night that never came to the updates does not say that they are in.
+        let offered = last["updates"].as_array().map(|_| texts(&last["updates"]));
+        let has = |p: &Value, name: &str| list(&p["updates"]).any(|u| u == name);
+        let mut found: BTreeMap<String, Broke> = BTreeMap::new();
+        for (i, n) in before.iter().enumerate() {
+            for p in each(n).filter(|p| breaks(p)) {
+                let first = list(&p["groups"]).flat_map(|g| list(&g["requests"])).filter_map(Value::as_u64).min();
+                for update in texts(&p["updates"]) {
+                    let since = &self.all[i + 1..];
+                    let fine = |later: &Value| {
+                        told(later)
+                            && first.is_some_and(|first| later["first"].as_u64().is_some_and(|from| from <= first))
+                            && has(later, &update)
+                            && !each(later).any(|p| breaks(p) && has(p, &update))
+                    };
+                    let told_tonight = each(last).any(|p| breaks(p) && has(p, &update));
+                    let gone = offered.as_ref().is_some_and(|all| !all.contains(&update));
+                    if gone || told_tonight || since.iter().any(fine) {
+                        continue;
+                    }
+                    let groups: Vec<String> = list(&p["groups"]).take(3).map(page).collect();
+                    let night = n["night"].as_f64().unwrap_or(0.0);
+                    found.insert(update.clone(), Broke { update, what: groups.join("; "), night });
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// The command from before all that is open. `there` tells which points this machine can still be put back to.
+    pub fn line(&self, open: &Open, there: Option<&BTreeSet<String>>) -> Line {
+        let numbers: BTreeSet<u64> = open.roots.iter().map(|r| r.no).collect();
+        let Some(first) = open.roots.iter().map(|r| r.no).min() else { return Line::None(String::new()) };
+        let Some(there) = there else { return Line::None("the gate does not tell which points there are".into()) };
+        let of = |n: &Value| list(&n["roots"]).filter_map(Value::as_u64).collect::<BTreeSet<u64>>();
+        let mut why = "no audit found a way to put the updates in without them".to_string();
+        let mut usable = Vec::new();
+        // A journal from before this one may have had a request of the same number.
+        let its = |n: &Value| {
+            let at = list(&n["asked"]).find(|q| q["no"] == first).and_then(|q| q["at"].as_f64());
+            open.roots.iter().any(|r| r.no == first && at.is_some_and(|at| same(at, r.at)))
+        };
+        for n in self.all.iter().rev().filter(|n| of(n).contains(&first) && its(n)) {
+            if n["put_in"].as_str().or(n["if_no"].as_str()).is_none() {
+                continue;
+            }
+            if !n["point"].as_str().is_some_and(|point| there.contains(point)) {
+                why = "the point from before them is gone, or it is one of a machine from before a swap".into();
+            } else if texts(&n["files"]).iter().any(|file| !Path::new(file).exists()) {
+                why = "the files of that audit are gone. They are kept for two weeks".into();
+            } else {
+                usable.push(n);
+            }
+        }
+        if let Some(n) = usable.iter().find(|n| of(n) == numbers) {
+            return match (n["put_in"].as_str(), n["if_no"].as_str()) {
+                (Some(line), _) => Line::Ready(line.into()),
+                (_, line) => Line::IfNo { run: number(&n["look_at"]["run"]), line: line.unwrap_or_default().into() },
+            };
+        }
+        // Found in different nights, they were never left out together.
+        for n in usable {
+            let listed = |all: &BTreeSet<u64>| all.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let (was, all) = (format!(" --attack {} ", listed(&of(n))), format!(" --attack {} ", listed(&numbers)));
+            let line = n["put_in"].as_str().unwrap_or_default();
+            if line.matches(&was).count() == 1 && line.matches(" --swap -- ").count() == 1 {
+                return Line::Untried(line.replacen(&was, &all, 1).replacen(" --swap -- ", " -- ", 1));
+            }
+        }
+        Line::None(why)
+    }
+
+    /// Requests that no night could try: this one starts behind where the last that could tell ended.
+    fn gap(&self) -> Option<(u64, u64)> {
+        let (last, before) = self.all.split_last()?;
+        let from = last["first"].as_u64().filter(|_| told(last))?;
+        let until = before.iter().rev().find(|n| told(n))?["until"].as_u64()?;
+        (until < from).then(|| (until, from - 1))
+    }
+
+    /// What this night has to say, in short pieces: how things stand, and what came up.
+    fn says(&self, open: &Open) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut stands, mut came) = (BTreeSet::new(), BTreeSet::new());
+        let Some(night) = self.all.last() else { return (stands, came) };
+        for p in parts(night) {
+            for update in list(&p["updates"]).filter_map(Value::as_str) {
+                // Of the whole it is only told what is not told of each.
+                if std::ptr::eq(p, night) && night["parts"].is_array() {
+                    continue;
+                }
+                stands.insert(format!("{update}: {}", p["verdict"].as_str().unwrap_or("?")));
+            }
+            if p["verdict"] == "not known" {
+                // The same reason counts other requests each night.
+                let why: String = p["why"].as_str().unwrap_or("?").chars().filter(|c| !c.is_ascii_digit()).collect();
+                stands.insert(format!("not known: {why}"));
+            }
+            let looks = list(&p["look_at"]["requests"]);
+            came.extend(list(&p["roots"]).chain(looks).map(|no| format!("request {no}")));
+            came.extend(list(&p["groups"]).map(page));
+            came.extend(list(&p["unanswered"]).map(|no| format!("unanswered {no}")));
+        }
+        for (k, how) in [("open", "open"), ("left_out", "left out")] {
+            stands.extend(texts(&night[k]).into_iter().map(|what| format!("{how}: {what}")));
+        }
+        stands.insert(format!("verdict: {}", night["verdict"].as_str().unwrap_or("?")));
+        stands.extend(open.roots.iter().map(|r| format!("still open: {} of {}", r.no, r.at)));
+        stands.extend(open.broke.iter().map(|b| format!("still broken: {}", b.update)));
+        stands.extend(open.unread.iter().map(|f| format!("unread: {f}")));
+        came.extend(list(&night["not_replayed"]).map(|no| format!("unanswered {no}")));
+        came.extend(self.gap().map(|(a, b)| format!("in no audit: {a} to {b}")));
+        (stands, came)
+    }
+
+    /// Whether anybody has to hear of this night, and what is to be kept once they have.
+    pub fn news(&self, dir: &Path, open: &Open, now: f64) -> Option<Value> {
+        let (stands, mut came) = self.says(open);
+        let was = fs::read(dir.join(TOLD)).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok());
+        let set = |v: &Value| -> Option<BTreeSet<String>> {
+            v.as_array()?.iter().map(|s| s.as_str().map(String::from)).collect()
+        };
+        let was = was.and_then(|was| Some((set(&was["stands"])?, set(&was["came"])?, was["at"].as_f64()?)));
+        if let Some((stood, had, at)) = was {
+            let quiet = stands == stood && came.is_subset(&had) && (0.0..SILENT * day()).contains(&(now - at));
+            if quiet {
+                return None;
+            }
+            came.extend(had);
+        }
+        Some(json!({"at": now, "stands": stands, "came": came}))
+    }
+
+    /// What a script needs to know: 1 when this night could not tell, whatever is open besides, and 3 when there is
+    /// something to look at.
+    pub fn exit(&self, open: &Open) -> i32 {
+        match self.all.last().map_or(1, audit::exit) {
+            1 => 1,
+            0 if open.is_empty() => 0,
+            _ => 3,
+        }
+    }
+
+    /// The night as somebody reads it in the morning: first what is open, and then what this night was about.
+    pub fn text(&self, machine: &str, open: &Open, line: &Line) -> String {
+        let mut out = Vec::new();
+        let named = crate::named(machine);
+        if !open.roots.is_empty() {
+            out.push(standing(&named, open, line));
+        }
+        if !open.broke.is_empty() {
+            out.push("BROKE SOMETHING BEFORE, and nobody asked for those pages since:".into());
+            let line = |b: &Broke| format!("  {}, in the night of {}: {}", b.update, shown(b.night), b.what);
+            out.extend(open.broke.iter().map(line));
+        }
+        if !open.unread.is_empty() {
+            out.push(
+                "NOT TO BE READ, so it is not known what was found there. Take the folder away when you want to hear no \
+                 more of it:"
+                    .into(),
+            );
+            out.extend(open.unread.iter().map(|f| format!("  {f}")));
+        }
+        let Some(night) = self.all.last() else { return crate::mend::plainly(&out.join("\n")) };
+        if !out.is_empty() {
+            out.push("\nTHIS NIGHT\n".into());
+        }
+        match night["updates"].is_array() {
+            true => {
+                let mut r = night.clone();
+                if !open.is_empty() {
+                    // To put them in now would be on top of what is open.
+                    (r["held"], r["put_in"], r["if_no"]) = (json!(true), Value::Null, Value::Null);
+                }
+                out.push(audit::text(machine, &r, &json!({"requests": night["asked"]})));
+                if night["since"].is_f64() {
+                    out.push("  note  what came before that was not looked at this night".into());
+                }
+            }
+            false => out.push(format!("NOT KNOWN: {}", night["why"].as_str().unwrap_or("?"))),
+        }
+        if let Some((from, until)) = self.gap() {
+            out.push(format!("  note  requests {from} to {until} were in no audit that could tell anything"));
+        }
+        crate::mend::plainly(&out.join("\n"))
+    }
+}
+
+fn page(group: &Value) -> String {
+    format!("{}: {} became {}", group["what"].as_str().unwrap_or("?"), group["status"][0], group["status"][1])
+}
+
+/// The requests that are open, and what can be done about them.
+pub fn standing(machine: &str, open: &Open, line: &Line) -> String {
+    let one = open.roots.len() == 1;
+    let (these, them) = if one { ("This request", "it") } else { ("These requests", "them") };
+    let mut out = vec![format!(
+        "STILL OPEN. {these} would have been answered otherwise with the updates, and the machine that answers now got {them}:\n"
+    )];
+    for r in &open.roots {
+        out.push(format!("  {:>6}  {}  {}: {}", r.no, shown(r.at), r.asked, r.how));
+        out.push(format!("          found in the night of {}, with {}", shown(r.night), r.updates.join("; ")));
+    }
+    out.push(String::new());
+    let lost =
+        "What was done to the machine since, and not by a visitor, is not in there: updates that went in, for one.";
+    match line {
+        Line::Ready(line) => out.push(format!("To put the updates in from before {them}:\n\n  {line}\n\n{lost}")),
+        Line::IfNo { run, line } => out.push(format!(
+            "Look at what would be answered now: uchron report {machine} --run {run}. If that is a no, the updates go in from \
+             before {them} with:\n\n  {line}\n\n{lost}"
+        )),
+        Line::Untried(line) => out.push(format!(
+            "They were found in different nights, and nobody has rehearsed yet how it is without all of them. This does, and \
+             swaps nothing. When nothing speaks against it, put --swap in front of the last --:\n\n  {line}\n\n{lost}"
+        )),
+        Line::None(why) => out.push(format!("There is no command that undoes {them}: {why}.")),
+    }
+    let numbers: Vec<String> = open.roots.iter().map(|r| r.no.to_string()).collect();
+    out.push(format!(
+        "Was that somebody who may? Uchron cannot tell. Then say so, and it is not asked again:\n\n  uchron seen {machine} {}\n",
+        numbers.join(",")
+    ));
+    out.join("\n")
+}
+
+/// Writes down that somebody has looked at these. All of them have to be open.
+pub fn seen(dir: &Path, open: &Open, numbers: &[u64], now: f64) -> Res<()> {
+    let mut lines = String::new();
+    for no in numbers {
+        let these: Vec<&Root> = open.roots.iter().filter(|r| r.no == *no).collect();
+        if these.is_empty() {
+            return Err(format!("request {no} is not open here").into());
+        }
+        lines.extend(these.iter().map(|r| format!("{}\n", json!({"no": no, "at": r.at, "said": now}))));
+    }
+    let mut file = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join(SEEN))?;
+    // A line that broke off halfway must not take the next one along.
+    file.write_all(format!("\n{lines}").as_bytes())?;
+    Ok(file.sync_all()?)
+}
+
+/// Gives a report to whoever passes it on. It is told when that ends with 0, and in time.
+pub async fn tell(command: &str, report: &str) -> Res<()> {
+    tell_within(PATIENCE, command, report).await
+}
+
+async fn tell_within(patience: Duration, command: &str, report: &str) -> Res<()> {
+    let mut run = tokio::process::Command::new("sh");
+    run.arg("-c").arg(command).process_group(0).kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("VIRTAX") {
+            run.env_remove(name);
+        }
+    }
+    let mut child = run.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+    let group = child.id();
+    let (mut stdin, text) = (child.stdin.take().ok_or("it takes no text")?, format!("{report}\n"));
+    let telling = tokio::spawn(async move {
+        let _ = stdin.write_all(text.as_bytes()).await; // it may know enough after the first lines
+    });
+    let done = tokio::time::timeout(patience, child.wait()).await;
+    telling.abort();
+    if let Some(group) = group.and_then(|id| rustix::process::Pid::from_raw(id as i32)) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    match done {
+        Ok(status) if status.as_ref().is_ok_and(|s| s.success()) => Ok(()),
+        Ok(status) => Err(format!("it ended with {}", status?).into()),
+        Err(_) => Err(format!("it took longer than {} seconds", patience.as_secs()).into()),
+    }
+}
+
+/// Keeps what was told, once it was.
+pub fn told_of(dir: &Path, news: &Value) -> Res<()> {
+    write(&dir.join(TOLD), news)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audit::tests::{against, group, of, report},
+        points::{self, Plan},
+        record::Point,
+    };
+    use std::path::PathBuf;
+
+    const HOUR: f64 = 3600.0;
+    const NGINX: &str = "nginx 7.18";
+    const PHP: &str = "php 8.4";
+
+    /// A folder like the one beside a journal.
+    struct Kept(PathBuf);
+
+    impl Kept {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("uchron-nights-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join(AUDITS)).unwrap();
+            fs::create_dir_all(dir.join("reports")).unwrap();
+            Kept(dir)
+        }
+
+        fn night(&self, night: &Value) -> PathBuf {
+            let folder = self.0.join(AUDITS).join(format!("{:.0}", night["night"].as_f64().unwrap()));
+            fs::create_dir_all(&folder).unwrap();
+            keep(&folder, night).unwrap();
+            folder.join(REPORT)
+        }
+
+        /// The gate puts `to` in the place of `from`, with what came since `first` but for `without`.
+        fn swap(&self, run: u64, (from, to): (&str, &str), (first, until): (u64, u64), without: &[u64], said: &str) {
+            let r = json!({"machine": from, "candidate": {"machine": to}, "replayed_from": first, "replayed_until": until,
+                "point_at": first as f64, "attack": {"requests": without}, "swapped": true, "steps": [[0.1, said]]});
+            fs::write(self.0.join(format!("reports/run-{run}.json")), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+            self.answers(to);
+        }
+
+        fn answers(&self, machine: &str) {
+            let v = json!({"answers": {"name": machine, "id": "m", "tokens": []}, "replaced": null, "from": null});
+            fs::write(self.0.join("serving.json"), v.to_string()).unwrap();
+        }
+
+        fn read(&self) -> Nights {
+            Nights::read(&self.0, "shop").unwrap()
+        }
+
+        fn open(&self) -> Vec<u64> {
+            self.read().open().roots.iter().map(|r| r.no).collect()
+        }
+    }
+
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A night about the requests from `first` to `until`. Request number n comes at n seconds.
+    fn night(at: f64, (first, until): (u64, u64), updates: &[&str], verdict: &str) -> Value {
+        json!({"night": at, "first": first, "until": until, "since": first as f64, "point": format!("pnt_{first}"),
+               "updates": updates, "verdict": verdict, "requests": until - first, "roots": [], "put_in": null, "runs": [1],
+               "open": [], "left_out": [], "files": []})
+    }
+
+    /// One in which all began with these.
+    fn look(at: f64, since: (u64, u64), updates: &[&str], roots: &[u64]) -> Value {
+        let mut n = night(at, since, updates, "look");
+        let listed = roots.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        n["roots"] = json!(roots);
+        n["changed"] = json!(roots.len());
+        n["asked"] = roots
+            .iter()
+            .map(|no| json!({"no": no, "at": *no as f64, "method": "POST", "target": "/old.php"}))
+            .collect();
+        n["became"] = roots.iter().map(|no| json!({"no": no, "status": [200, 403]})).collect();
+        n["put_in"] = json!(format!(
+            "uchron patch shop --from pnt_{} --attack {listed} --with 'u.sh' --swap -- 'sh u.sh'",
+            since.0
+        ));
+        n
+    }
+
+    fn there(points: &[u64]) -> BTreeSet<String> {
+        points.iter().map(|p| format!("pnt_{p}")).collect()
+    }
+
+    /// The report as it is read, with these points left.
+    fn text(nights: &Nights, points: &[u64]) -> String {
+        let open = nights.open();
+        nights.text("shop", &open, &nights.line(&open, Some(&there(points))))
+    }
+
+    #[test]
+    fn a_quiet_night_puts_nothing_in_on_top_of_what_is_open() {
+        let mut clean = night(300.0, (150, 300), &[NGINX], "put in");
+        clean["put_in"] = json!("uchron patch shop --from now --with 'u.sh' --swap -- 'sh u.sh'");
+        let first = look(200.0, (50, 200), &[NGINX], &[70]);
+        let line = first["put_in"].as_str().unwrap();
+        let nights = Nights { machine: "shop".into(), ..Default::default() }.and(first.clone()).and(clean.clone());
+        let told = text(&nights, &[50, 150]);
+        assert_eq!(nights.exit(&nights.open()), 3);
+        assert!(told.starts_with("STILL OPEN.") && told.contains("POST /old.php: 200 became 403"), "{told}");
+        assert!(told.contains(line) && told.matches(" --swap ").count() == 1, "{told}");
+        assert!(!told.contains("PUT THEM IN") && !told.contains("--from now"), "{told}");
+        assert!(told.contains("uchron seen shop 70"), "{told}");
+        // Without anything open it is as it was.
+        let alone = Nights::default().and(clean);
+        assert_eq!(alone.exit(&alone.open()), 0);
+        assert!(text(&alone, &[]).contains("PUT THEM IN") && text(&alone, &[]).contains("--from now"));
+        // When there is nothing left to go back to, there is no command, and it says why.
+        for (points, files, why) in
+            [(vec![150], json!([]), "the point from"), (vec![50], json!(["/nowhere.deb"]), "files")]
+        {
+            let mut first = first.clone();
+            first["files"] = files;
+            let told = text(&Nights::default().and(first), &points);
+            assert!(
+                told.contains(&format!("no command that undoes it: the {}", why.trim_start_matches("the "))),
+                "{told}"
+            );
+            assert!(!told.contains("--swap"), "{told}");
+        }
+    }
+
+    #[test]
+    fn what_closes_the_hole_does_not_close_what_somebody_did_through_it() {
+        let kept = Kept::new("closes");
+        kept.night(&look(200.0, (50, 200), &[NGINX], &[70]));
+        assert_eq!(kept.open(), [70]);
+        // Ubuntu puts the update in by itself, and nothing is missing any more.
+        kept.night(&night(300.0, (150, 300), &[], "nothing"));
+        assert_eq!(kept.open(), [70]);
+        assert_eq!(kept.read().exit(&kept.read().open()), 3);
+        // Somebody holds it back.
+        let mut held = night(400.0, (250, 400), &[], "left out");
+        held["open"] = json!(["nginx: somebody holds it back on the machine"]);
+        kept.night(&held);
+        assert_eq!(kept.open(), [70]);
+        // Another swap, from a point that has what the thief did already.
+        kept.swap(5, ("shop", "shop-candidate-5"), (250, 420), &[300], "");
+        assert_eq!(kept.open(), [70]);
+        // One from before it that passes it on like any other request.
+        kept.swap(
+            6,
+            ("shop-candidate-5", "shop-candidate-6"),
+            (50, 430),
+            &[71],
+            "pnt_50 is from before another machine took the place of the one it holds",
+        );
+        assert_eq!(kept.open(), [70]);
+        // And the one that leaves it out.
+        kept.swap(7, ("shop-candidate-6", "shop-candidate-7"), (50, 440), &[70, 71], "");
+        assert!(kept.open().is_empty());
+        // A machine that comes from that one never got it either,
+        kept.swap(8, ("shop-candidate-7", "shop-candidate-8"), (440, 500), &[], "");
+        assert!(kept.open().is_empty());
+        // and to undo both brings it back.
+        kept.answers("shop-candidate-7");
+        assert!(kept.open().is_empty());
+        kept.answers("shop-candidate-6");
+        assert_eq!(kept.open(), [70]);
+        // From an older machine's point nobody can tell, nor when the reports or the file that names the machine are damaged.
+        kept.swap(
+            9,
+            ("shop-candidate-7", "shop-candidate-9"),
+            (440, 510),
+            &[],
+            "pnt_440 is from before another machine took the place of the one it holds",
+        );
+        assert_eq!(kept.open(), [70]);
+        kept.answers("shop-candidate-7");
+        fs::write(kept.0.join("serving.json"), "{").unwrap();
+        assert_eq!(kept.open(), [70]);
+        kept.answers("shop-candidate-7");
+        let report = fs::read(kept.0.join("reports/run-7.json")).unwrap();
+        fs::write(kept.0.join("reports/run-7.json"), &report[..report.len() - 2]).unwrap();
+        assert_eq!(kept.open(), [70]);
+    }
+
+    #[test]
+    fn a_number_from_an_older_journal_is_another_request() {
+        let kept = Kept::new("older");
+        let mut old = look(9000.0, (50, 200), &[NGINX], &[70]);
+        old["asked"][0]["at"] = json!(8000.0);
+        kept.night(&old);
+        // The journal began anew, and its request 70 is left out. The point is from after the old one.
+        let r = json!({"machine": "shop", "candidate": {"machine": "shop-candidate-5"}, "replayed_from": 50, "replayed_until": 90,
+            "point_at": 8500.0, "attack": {"requests": [70]}, "swapped": true, "steps": []});
+        fs::write(kept.0.join("reports/run-5.json"), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+        kept.answers("shop-candidate-5");
+        assert_eq!(kept.open(), [70]);
+        // Both numbers are open by themselves, and to have seen one is not to have seen the other.
+        seen(&kept.0, &kept.read().open(), &[70], 9100.0).unwrap();
+        assert!(kept.open().is_empty());
+        let mut new = look(9200.0, (50, 200), &[NGINX], &[70]);
+        new["asked"][0]["at"] = json!(8600.0);
+        kept.night(&new);
+        assert!(kept.open().is_empty(), "this is the one that the swap left out");
+        kept.answers("shop");
+        assert_eq!(kept.open(), [70]);
+        assert!(text(&kept.read(), &[50]).contains("--attack 70 "));
+    }
+
+    #[test]
+    fn somebody_who_has_looked_closes_that_request_and_nothing_else() {
+        let kept = Kept::new("seen");
+        kept.night(&look(200.0, (50, 200), &[NGINX], &[70, 90]));
+        let e = seen(&kept.0, &kept.read().open(), &[70, 71], 1.0).unwrap_err().to_string();
+        assert!(e.contains("71") && kept.open() == [70, 90], "{e}");
+        seen(&kept.0, &kept.read().open(), &[70], 1.0).unwrap();
+        assert_eq!(kept.open(), [90]);
+        // The update is as missing as before.
+        let mut clean = night(300.0, (150, 300), &[NGINX], "put in");
+        clean["put_in"] = json!("uchron patch shop --from now --swap -- 'x'");
+        kept.night(&clean);
+        assert!(text(&kept.read(), &[50]).contains(NGINX));
+        seen(&kept.0, &kept.read().open(), &[90], 1.0).unwrap();
+        assert!(text(&kept.read(), &[50]).contains("PUT THEM IN"));
+    }
+
+    #[test]
+    fn two_who_came_in_different_nights_are_left_out_together_or_there_is_no_command_that_swaps() {
+        let nights = Nights { machine: "shop".into(), ..Default::default() }
+            .and(look(200.0, (50, 200), &[NGINX], &[70]))
+            .and(look(400.0, (250, 400), &[NGINX], &[300]));
+        let told = text(&nights, &[50, 250]);
+        assert!(told.contains("--from pnt_50 --attack 70,300 --with 'u.sh' -- 'sh u.sh'"), "{told}");
+        assert!(told.contains("nobody has rehearsed") && !told.contains("--swap -- '"), "{told}");
+        // The first one's point is gone: what is left leaves out the second alone.
+        let told = text(&nights, &[250]);
+        assert!(told.contains("There is no command") && !told.contains("uchron patch"), "{told}");
+        // A night that saw both has the line.
+        let nights = nights.and(look(500.0, (50, 500), &[NGINX], &[70, 300]));
+        assert!(
+            matches!(nights.line(&nights.open(), Some(&there(&[50]))), Line::Ready(line) if line.contains("70,300"))
+        );
+        assert!(matches!(nights.line(&nights.open(), None), Line::None(why) if why.contains("the gate")));
+    }
+
+    #[test]
+    fn what_broke_something_stays_until_those_pages_were_asked_for_again() {
+        let mut broke = night(200.0, (50, 200), &[NGINX, PHP], "breaks");
+        broke["parts"] = json!([
+            {"updates": [NGINX], "verdict": "breaks", "groups": [{"what": "GET /map", "status": [200, 404], "requests": [120, 130]}]},
+            {"updates": [PHP], "verdict": "put in"}]);
+        let nights = |then: Vec<Value>| then.into_iter().fold(Nights::default().and(broke.clone()), Nights::and);
+        let open = |then: Vec<Value>| nights(then).open().broke.iter().map(|b| b.update.clone()).collect::<Vec<_>>();
+        let clean = |first, updates: &[&str]| night(300.0, (first, 300), updates, "put in");
+        assert!(open(vec![]).is_empty(), "it is told as this night's own");
+        assert_eq!(open(vec![clean(150, &[NGINX, PHP])]), [NGINX], "nobody asked for the map since 150");
+        assert!(open(vec![clean(120, &[NGINX, PHP])]).is_empty(), "and now it was fine");
+        assert!(open(vec![clean(150, &[PHP])]).is_empty(), "it is in, or there is a newer one");
+        assert_eq!(open(vec![json!({"night": 300.0, "verdict": "not known", "why": "no gate"})]), [NGINX]);
+        let mut unsure = clean(120, &[NGINX, PHP]);
+        unsure["verdict"] = json!("not known");
+        assert_eq!(open(vec![unsure]), [NGINX]);
+        let nights = nights(vec![clean(150, &[NGINX, PHP])]);
+        assert_eq!(nights.exit(&nights.open()), 3);
+        assert!(text(&nights, &[]).contains("GET /map: 200 became 404"), "{}", text(&nights, &[]));
+    }
+
+    #[test]
+    fn a_night_that_could_not_tell_ends_with_1_whatever_is_open() {
+        let blind = json!({"night": 300.0, "verdict": "not known", "why": "no gate answers"});
+        let nights = Nights { machine: "shop".into(), ..Default::default() }
+            .and(look(200.0, (50, 200), &[NGINX], &[70]))
+            .and(blind);
+        assert_eq!(nights.exit(&nights.open()), 1);
+        let told = text(&nights, &[50]);
+        assert!(told.starts_with("STILL OPEN.") && told.contains("NOT KNOWN: no gate answers"), "{told}");
+    }
+
+    /// Whether each of these nights in a row is told, when every telling arrives.
+    fn told_of_each(name: &str, all: Vec<Value>) -> Vec<bool> {
+        let kept = Kept::new(name);
+        let mut heard = Vec::new();
+        for n in all {
+            let now = n["night"].as_f64().unwrap();
+            kept.night(&n);
+            let nights = kept.read();
+            let news = nights.news(&kept.0, &nights.open(), now);
+            heard.push(news.is_some());
+            if let Some(news) = news {
+                told_of(&kept.0, &news).unwrap();
+            }
+        }
+        heard
+    }
+
+    #[test]
+    fn somebody_hears_of_what_is_new_and_of_nothing_else() {
+        let day = 86400.0;
+        let n =
+            |d: u64, updates: &[&str], verdict: &str| night(d as f64 * day, (d * 100, d * 100 + 100), updates, verdict);
+        let with = |mut n: Value, k: &str, v: Value| {
+            n[k] = v;
+            n
+        };
+        let blind = |d: u64, why: &str| json!({"night": d as f64 * day, "verdict": "not known", "why": why});
+        let two = |d: u64, more: Value| {
+            let nginx = json!({"updates": [NGINX], "verdict": "breaks", "groups": [{"what": "GET /map", "status": [200, 404], "requests": [d * 100 + 1]}]});
+            with(n(d, &[NGINX, PHP], "breaks"), "parts", json!([nginx, more]))
+        };
+        let fine = json!({"updates": [PHP], "verdict": "put in"});
+        let accused =
+            json!({"updates": [PHP], "verdict": "look", "roots": [250], "look_at": {"requests": [250], "run": 3}});
+        let stories = [
+            ("quiet", vec![n(1, &[], "nothing"), n(2, &[], "nothing"), n(3, &[], "nothing")], vec![true, false, false]),
+            (
+                "put-in",
+                vec![
+                    n(1, &[], "nothing"),
+                    n(2, &[NGINX], "put in"),
+                    n(3, &[NGINX], "put in"),
+                    n(4, &[NGINX, PHP], "put in"),
+                ],
+                vec![true, true, false, true],
+            ),
+            ("went-in", vec![n(1, &[NGINX], "put in"), n(2, &[], "nothing")], vec![true, true]),
+            ("verdict", vec![n(1, &[NGINX], "put in"), n(2, &[NGINX], "changes")], vec![true, true]),
+            (
+                "behind",
+                vec![two(1, fine.clone()), two(2, accused.clone()), two(3, fine.clone())],
+                vec![true, true, true],
+            ),
+            ("same-breaks", vec![two(1, fine.clone()), two(2, fine.clone())], vec![true, false]),
+            (
+                "page",
+                vec![
+                    two(1, fine.clone()),
+                    with(two(2, fine), "groups", json!([{"what": "GET /cart", "status": [200, 500]}])),
+                ],
+                vec![true, true],
+            ),
+            (
+                "blind",
+                vec![
+                    blind(1, "the pool is full: 12 GiB"),
+                    blind(2, "the pool is full: 13 GiB"),
+                    blind(3, "the archives changed. Whoever broke in could have done that"),
+                    n(4, &[NGINX], "put in"),
+                    blind(5, "the pool is full: 9 GiB"),
+                ],
+                vec![true, false, true, true, true],
+            ),
+            (
+                "held",
+                vec![
+                    n(1, &[], "nothing"),
+                    with(n(2, &[], "left out"), "open", json!(["nginx: held"])),
+                    with(n(3, &[], "left out"), "open", json!(["nginx: held"])),
+                ],
+                vec![true, true, false],
+            ),
+            (
+                "silence",
+                vec![
+                    n(1, &[NGINX], "put in"),
+                    with(n(2, &[NGINX], "put in"), "unanswered", json!([212])),
+                    with(n(3, &[NGINX], "put in"), "unanswered", json!([212])),
+                    with(n(4, &[NGINX], "put in"), "not_replayed", json!([377])),
+                ],
+                vec![true, true, false, true],
+            ),
+            ("gap", vec![n(1, &[NGINX], "put in"), n(4, &[NGINX], "put in")], vec![true, true]),
+            ("weekly", (1..=16).map(|d| n(d, &[], "nothing")).collect(), (1..=16).map(|d| d % 7 == 1).collect()),
+        ];
+        for (name, nights, told) in stories {
+            assert_eq!(told_of_each(name, nights), told, "{name}");
+        }
+        // One thief, then a second through the same page, then nothing.
+        let thieves = vec![
+            look(day, (100, 200), &[NGINX], &[150]),
+            look(2.0 * day, (100, 300), &[NGINX], &[150]),
+            look(3.0 * day, (200, 400), &[NGINX], &[350]),
+            n(4, &[NGINX], "put in"),
+        ];
+        assert_eq!(told_of_each("thieves", thieves), [true, false, true, true]);
+    }
+
+    #[test]
+    fn an_undo_is_news_and_so_is_what_was_not_heard() {
+        let kept = Kept::new("undone");
+        let hear = |at: f64, arrives: bool| {
+            kept.night(&night(at, (150, 300), &[], "nothing"));
+            let nights = kept.read();
+            let news = nights.news(&kept.0, &nights.open(), at);
+            if let (Some(news), true) = (&news, arrives) {
+                told_of(&kept.0, news).unwrap();
+            }
+            news.is_some()
+        };
+        kept.night(&look(200.0, (50, 200), &[NGINX], &[70]));
+        kept.swap(7, ("shop", "shop-candidate-7"), (50, 210), &[70], "");
+        assert_eq!([hear(300.0, false), hear(301.0, true), hear(302.0, true)], [true, true, false]);
+        kept.answers("shop");
+        assert_eq!([hear(303.0, true), hear(304.0, true)], [true, false]);
+        // What was told last is not to be read, at whatever letter it breaks off, or is from a time to come.
+        let whole = fs::read(kept.0.join(TOLD)).unwrap();
+        for end in 0..whole.len() {
+            fs::write(kept.0.join(TOLD), &whole[..end]).unwrap();
+            let nights = kept.read();
+            assert!(nights.news(&kept.0, &nights.open(), 305.0).is_some(), "at letter {end}");
+        }
+        fs::write(kept.0.join(TOLD), &whole).unwrap();
+        let nights = kept.read();
+        assert!(nights.news(&kept.0, &nights.open(), 305.0).is_none());
+        assert!(nights.news(&kept.0, &nights.open(), 200.0).is_some());
+    }
+
+    #[test]
+    fn no_damaged_file_takes_what_is_open_away_without_a_word() {
+        let kept = Kept::new("damaged");
+        let file = kept.night(&look(200.0, (50, 200), &[NGINX], &[70, 90]));
+        kept.night(&night(300.0, (150, 300), &[NGINX], "put in"));
+        let whole = fs::read(&file).unwrap();
+        for end in 0..whole.len() {
+            fs::write(&file, &whole[..end]).unwrap();
+            let nights = kept.read();
+            let (open, told) = (nights.open(), text(&nights, &[50]));
+            assert!(told.starts_with("NOT TO BE READ") && told.contains("audits/200"), "at letter {end}: {told}");
+            assert!(!told.contains("PUT THEM IN") && nights.exit(&open) == 3, "at letter {end}: {told}");
+        }
+        fs::write(&file, &whole).unwrap();
+        seen(&kept.0, &kept.read().open(), &[70], 1.0).unwrap();
+        let line = fs::read(kept.0.join(SEEN)).unwrap();
+        for end in 0..line.len() {
+            fs::write(kept.0.join(SEEN), &line[..end]).unwrap();
+            let open = kept.open();
+            // The last letter only ends the line.
+            assert!(open == [70, 90] || end + 1 == line.len() && open == [90], "at letter {end}: {open:?}");
+            seen(&kept.0, &kept.read().open(), &[90], 1.0).unwrap();
+            assert!(!kept.open().contains(&90), "a line that broke off at {end} took the next one along");
+        }
+    }
+
+    #[test]
+    fn a_second_audit_of_the_same_night_does_not_begin() {
+        let kept = Kept::new("alone");
+        let one = alone(&kept.0).unwrap();
+        assert!(alone(&kept.0).unwrap_err().to_string().contains("still runs"));
+        drop(one);
+        alone(&kept.0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn it_is_told_when_the_command_took_it() {
+        let kept = Kept::new("tell");
+        let file = kept.0.join("mail").display().to_string();
+        tell(&format!("cat >'{file}'"), "two\nlines").await.unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\nlines\n");
+        tell("true", &"long ".repeat(100_000)).await.unwrap();
+        assert!(tell("cat >/dev/null; exit 4", "x").await.unwrap_err().to_string().contains('4'));
+        assert!(tell("no-such-command-here", "x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn who_does_not_take_it_in_time_was_not_told() {
+        let began = std::time::Instant::now();
+        assert!(
+            tell_within(Duration::from_secs(1), "sleep 300 & wait", "x")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("longer")
+        );
+        assert!(began.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Nights at three, one after the other, of a shop that ten people an hour come to. `thieves` came through a hole that
+    /// the update closes, and what somebody did at `by_hand` did not come through the gate.
+    async fn lived(kept: &Kept, nights: u32, thieves: &[u64], by_hand: Option<u64>) -> Vec<Nights> {
+        let plan = Plan {
+            every: points::span("1h").ok(),
+            all: points::span("1d").unwrap(),
+            daily: points::span("14d").unwrap(),
+        };
+        let (mut there, mut all) = (Vec::<Point>::new(), Vec::new());
+        for hour in 0..24 * nights + 4 {
+            let (now, next) = (f64::from(hour) * HOUR, u64::from(hour) * 10);
+            there.push(Point { id: format!("pnt_{next}"), next, at: now, own: true, ..Default::default() });
+            let gone: Vec<String> = points::outlived(&there, now, &plan).iter().map(|p| p.id.clone()).collect();
+            there.retain(|p| !gone.contains(&p.id));
+            if hour % 24 != 3 || hour < 24 {
+                continue;
+            }
+            let list = there.iter().map(|p| json!({"point": p.id, "at": p.at, "next": p.next, "here": true}));
+            let from = audit::start(&json!({"points": list.collect::<Vec<_>>()}), now).unwrap();
+            let first = there.iter().find(|p| p.id == from).unwrap().next;
+            let mut plan = of(None, &["nginx"]);
+            plan.ask["from"] = json!(from);
+            let (mut n, _) = against(&plan, |ask| {
+                let without = ask["attack"].as_str().unwrap().to_string();
+                let without: Vec<u64> = without.split(',').filter_map(|no| no.parse().ok()).collect();
+                let changed: Vec<Value> = thieves
+                    .iter()
+                    .filter(|no| (first..next).contains(no) && !without.contains(no))
+                    .map(|no| group(&[*no], (200, 403)))
+                    .collect();
+                let mut r = report(changed);
+                (r["point"], r["replayed_from"], r["replayed_until"]) = (json!(from), json!(first), json!(next));
+                r["attack"] = json!({"became": [], "unsure": []});
+                r["control"]["changed"] = json!(u8::from(by_hand.is_some_and(|no| (first..next).contains(&no))));
+                r
+            })
+            .await;
+            let at = |no: &Value| json!({"no": no, "at": no.as_f64().unwrap() * 360.0, "method": "POST", "target": "/old.php"});
+            n["asked"] = list_of(&n["roots"]).iter().map(at).collect();
+            (n["night"], n["files"]) = (json!(now), json!([]));
+            kept.night(&n);
+            all.push(kept.read());
+        }
+        all
+    }
+
+    fn list_of(v: &Value) -> Vec<Value> {
+        list(v).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_break_in_that_one_night_told_of_is_not_forgotten_by_the_next() {
+        let kept = Kept::new("forgotten");
+        let nights = lived(&kept, 5, &[145], None).await; // at half past two in the afternoon of the first day
+        let last = nights.last().unwrap();
+        assert!(last.all.last().unwrap()["first"].as_u64() > Some(145), "the last night starts behind it");
+        assert_eq!(last.all.last().unwrap()["verdict"], "put in", "and by itself has nothing to say of it");
+        for n in &nights {
+            assert_eq!(n.exit(&n.open()), 3);
+            assert!(text(n, &[]).starts_with("STILL OPEN."));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_somebody_did_by_hand_blinds_no_more_nights_than_it_must() {
+        let kept = Kept::new("by-hand");
+        let nights = lived(&kept, 6, &[], Some(145)).await;
+        let could: Vec<bool> = nights.iter().map(|n| told(n.all.last().unwrap())).collect();
+        assert_eq!(could.iter().position(|c| *c), Some(1), "{could:?}");
+        assert!(could[1..].iter().all(|c| *c), "{could:?}");
+        // On the second day it is another matter: a night before could tell, and one now starts behind what was in none.
+        let kept = Kept::new("by-hand-later");
+        let nights = lived(&kept, 6, &[], Some(385)).await;
+        let could: Vec<bool> = nights.iter().map(|n| told(n.all.last().unwrap())).collect();
+        assert_eq!(could, [true, false, true, true, true, true]);
+        assert!(nights[1].exit(&nights[1].open()) == 1 && text(&nights[1], &[]).contains("NOT KNOWN"));
+        let told = text(&nights[2], &[]);
+        assert!(told.contains("requests 270 to 479 were in no audit"), "{told}");
+    }
+}

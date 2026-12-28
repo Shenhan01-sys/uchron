@@ -154,6 +154,9 @@ fn unseen(twin: &Twin, rules: &[Rule]) -> bool {
     twin.replayed == twin.unknown && !rules.iter().any(|r| matches!(r, Rule::All))
 }
 
+/// What is said of a point that is not one of the machine that answers.
+pub const FROM_BEFORE: &str = "is from before another machine took the place";
+
 /// Which point the twins are born from.
 pub enum Start {
     /// One taken for this patch.
@@ -1439,10 +1442,8 @@ impl Flow {
         // Visitors may still carry tokens from the machine before the one the point holds.
         let Point { id: point, next, at, of, tokens, .. } = self.find_point(&ask.from, to).await?;
         if of.as_ref() != Some(&up.is()) {
-            let gap = format!(
-                "{point} is from before another machine took the place of the one it holds, so the twins have no patch \
-                 that went in since"
-            );
+            let gap =
+                format!("{point} {FROM_BEFORE} of the one it holds, so the twins have no patch that went in since");
             if ask.swap && !ask.anew {
                 return Err(format!(
                     "{gap}. Swapped in, the patched one would open those holes again. Give a point from after that, or \

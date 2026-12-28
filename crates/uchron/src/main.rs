@@ -21,6 +21,7 @@ mod judge;
 mod lease;
 mod mend;
 mod names;
+mod nights;
 mod pairs;
 mod points;
 mod record;
@@ -63,6 +64,9 @@ usage:
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json] [ROOM]
   uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
                          [--agent COMMAND|--hired] [--looks 10] [--in MACHINE] [--at-once 4] [--json] [ROOM]
+  uchron audit <machine> --nightly [--tell COMMAND] [--updates FOLDER] [--restart COMMAND] [--accept RULES] [--in MACHINE]
+                         [--at-once 4] [--json]
+  uchron seen <machine> [REQUEST,REQUEST...]
   uchron hire <machine> --agent-image NAME@sha256:SUM --agent COMMAND --until TIME [--agent-with FILE]...
                         [--model-at URL --model NAME [--model-key-file FILE] [--answer-tokens 16000] [--asks 200]]
                         [--looks 20] [--tries 5]
@@ -159,6 +163,13 @@ verdict. audit exits with 0 when no answer would have been otherwise, with 3 whe
 with 1 when it could not tell. --agent asks an agent, as mend does, what it makes of the requests that all of it began
 with: its opinion stands below the verdict and changes nothing.
 
+--nightly is for an audit that a timer starts. It starts a day back like any other, and by itself it would tell of a break-in
+once and then no more, for the night after starts behind it. So what a night found stays open and comes first, until the
+machine that answers is one that never got those requests, or until uchron seen names them. Updates that went in do not close
+it. --tell gives the report to COMMAND, when there is something in it that COMMAND was not told, and once a week when there
+is not. It counts as told when COMMAND ends with 0 within a minute. It exits as audit does, but with 3 for as long as
+something is open.
+
 updates fills FOLDER with the security updates that the machine lacks, each file checked against the archive's signed list,
 and an updates.json that tells what they are. It is for Ubuntu and Debian. A twin of the newest point is asked, not the
 machine, and this computer fetches the files with curl, from the addresses the machine uses. When a list cannot be
@@ -188,7 +199,7 @@ const STARTS: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Flags that take no value.
-const SWITCHES: [&str; 7] = ["swap", "json", "anew", "anyway", "beside", "hired", "check"];
+const SWITCHES: [&str; 8] = ["swap", "json", "anew", "anyway", "beside", "hired", "check", "nightly"];
 
 const WATCHING: [&str; 13] = [
     "with",
@@ -354,6 +365,7 @@ async fn run() {
         Some("patch") => patch(rest).await,
         Some("mend") => mend(rest).await,
         Some("audit") => audit(rest).await,
+        Some("seen") => seen(rest).await,
         Some("hire") => hire(rest).await,
         Some("hired") => hired(rest),
         Some("dismiss") => dismiss(rest).await,
@@ -1038,6 +1050,133 @@ async fn newest_updates(data: &Path, inside: Option<&str>, audits: &Path, dir: &
     Ok(folder)
 }
 
+/// Rehearses one audit: what it was about, a line to the gate that is still open, what it came to, and the requests that
+/// it began with.
+async fn audited(a: &Args, data: &Path, dir: &Path) -> Res<(audit::Plan, control::Line, Value, Value)> {
+    let (machine, audits) = (a.word(0, "machine")?, data.join("audits"));
+    let mut ask = asking(a)?;
+    let updates = match a.flag("updates") {
+        Some(folder) => audit::updates(Path::new(folder), gate::now())?,
+        None => audit::updates(&newest_updates(data, a.flag("in"), &audits, dir).await?, gate::now())?,
+    };
+    let mut line = control::Line::open(&data.join("control.sock")).await?;
+    if a.flag("from").is_none() {
+        let points = line.ask("points", |_| ()).await?;
+        ask["from"] = json!(audit::start(&points, gate::now())?);
+    }
+    let script = std::fs::canonicalize(dir)?.join(audit::SCRIPT_NAME);
+    std::fs::write(&script, audit::SCRIPT)?;
+    let mut patch = format!("uchron patch {}", named(machine));
+    for flag in ["data", "in", "at-once"] {
+        if let Some(v) = a.flag(flag) {
+            patch.push_str(&format!(" --{flag} {}", quoted(v)));
+        }
+    }
+    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
+    let rehearse =
+        async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
+    let r = audit::audit(&plan, rehearse).await?;
+    let roots: Vec<String> = audit::roots(&r).iter().map(u64::to_string).collect();
+    let began = match roots.is_empty() {
+        true => Value::Null,
+        false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
+    };
+    Ok((plan, line, r, began))
+}
+
+/// Flags of an audit that a nightly one does without.
+const BY_DAY: [&str; 4] = ["from", "agent", "hired", "looks"];
+
+/// One audit of many. What earlier ones found stays with it, and only what is new is told.
+async fn nightly(a: &Args) -> Res<()> {
+    if let Some(flag) = BY_DAY.iter().chain(&ROOM).find(|f| a.flag(f).is_some()) {
+        return Err(format!("--{flag} does not go with --nightly: ask for that audit by day").into());
+    }
+    let machine = a.word(0, "machine")?;
+    let data = a.data(machine);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data.join("audits"))?;
+    let _alone = nights::alone(&data)?;
+    let now = gate::now();
+    let dir = data.join("audits").join(format!("{now:.0}"));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut night = tokio::select! {
+        done = audited(a, &data, &dir) => match done {
+            Ok((plan, line, mut r, began)) => {
+                line.leave().await;
+                (r["asked"], r["files"]) = (began["requests"].clone(), json!(plan.files(&plan.updates.all)));
+                r
+            }
+            // Why nobody could tell may be what somebody has to hear of.
+            Err(e) => json!({"verdict": "not known", "why": e.to_string()}),
+        },
+        () = stop_signal() => return Err("it was stopped, and this night tells nothing".into()),
+    };
+    night["night"] = json!(now);
+    let before = nights::Nights::read(&data, machine)?;
+    nights::keep(&dir, &night)?;
+    let nights = before.and(night.clone());
+    let open = nights.open();
+    let points = control::ask(&data.join("control.sock"), "points", |_| ()).await.ok();
+    let there = points.as_ref().and_then(here);
+    let line = nights.line(&open, there.as_ref());
+    let text = nights.text(machine, &open, &line);
+    let mut told = None;
+    if let (Some(command), Some(news)) = (a.flag("tell"), nights.news(&data, &open, now)) {
+        told = Some(match nights::tell(command, &text).await {
+            Ok(()) => nights::told_of(&data, &news).map(|()| true)?,
+            Err(e) => {
+                eprintln!("uchron: this night was not told, and the next one tells it again: {e}");
+                false
+            }
+        });
+    }
+    let exit = nights.exit(&open);
+    match a.flag("json").is_some() {
+        true => {
+            let roots: Vec<u64> = open.roots.iter().map(|r| r.no).collect();
+            println!("{}", json!({"night": night, "still_open": roots, "text": text, "told": told, "exit": exit}));
+        }
+        false => println!("{text}"),
+    }
+    std::process::exit(exit);
+}
+
+/// The points that the machine which answers can be put back to.
+fn here(points: &Value) -> Option<std::collections::BTreeSet<String>> {
+    let here = |p: &&Value| p["here"] == true;
+    Some(
+        points["points"]
+            .as_array()?
+            .iter()
+            .filter(here)
+            .filter_map(|p| p["point"].as_str())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// Tells what earlier nights found and is still open, or writes down that somebody has looked at some of it.
+async fn seen(raw: &[String]) -> Res<()> {
+    let a = Args::parse(raw, &[], 2, false)?;
+    let machine = a.word(0, "machine")?;
+    let data = a.data(machine);
+    if let Some(numbers) = a.words.get(1) {
+        let numbers = numbers.split(',').map(|n| n.trim().parse::<u64>().map_err(|_| format!("{n:?} is no request")));
+        let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
+        nights::seen(&data, &nights::Nights::read(&data, machine)?.open(), &numbers, gate::now())?;
+    }
+    let nights = nights::Nights::read(&data, machine)?;
+    let open = nights.open();
+    if open.roots.is_empty() {
+        println!("no request is open here");
+        return Ok(());
+    }
+    let points = control::ask(&data.join("control.sock"), "points", |_| ()).await.ok();
+    let line = nights.line(&open, points.as_ref().and_then(here).as_ref());
+    println!("{}", mend::plainly(&nights::standing(&named(machine), &open, &line)));
+    std::process::exit(REFUSED);
+}
+
 /// What would have been otherwise, had these updates been in. It asks the gate for one rehearsal after the other.
 async fn audit(raw: &[String]) -> Res<()> {
     let known = [
@@ -1058,41 +1197,23 @@ async fn audit(raw: &[String]) -> Res<()> {
         "in",
         "at-once",
         "json",
+        "nightly",
+        "tell",
     ];
     let a = Args::parse(raw, &known, 1, false)?;
+    if a.flag("nightly").is_some() {
+        return nightly(&a).await;
+    }
+    if a.flag("tell").is_some() {
+        return Err("--tell is for an audit that a timer starts: give --nightly as well".into());
+    }
     let machine = a.word(0, "machine")?;
     let data = a.data(machine);
-    let mut ask = asking(&a)?;
-    let audits = data.join("audits");
-    let dir = audits.join(format!("{:.0}", gate::now()));
+    let dir = data.join("audits").join(format!("{:.0}", gate::now()));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let updates = match a.flag("updates") {
-        Some(folder) => audit::updates(Path::new(folder), gate::now())?,
-        None => audit::updates(&newest_updates(&data, a.flag("in"), &audits, &dir).await?, gate::now())?,
-    };
-    let mut line = control::Line::open(&data.join("control.sock")).await?;
-    if a.flag("from").is_none() {
-        let points = line.ask("points", |_| ()).await?;
-        ask["from"] = json!(audit::start(&points, gate::now())?);
-    }
-    let script = std::fs::canonicalize(&dir)?.join(audit::SCRIPT_NAME);
-    std::fs::write(&script, audit::SCRIPT)?;
-    let mut patch = format!("uchron patch {}", named(machine));
-    for flag in ["data", "in", "at-once"] {
-        if let Some(v) = a.flag(flag) {
-            patch.push_str(&format!(" --{flag} {}", quoted(v)));
-        }
-    }
     let looks = a.flag("looks").unwrap_or("10").parse::<usize>()?;
-    let plan = audit::Plan { ask, restart: a.flag("restart").map(str::to_string), updates, script, patch };
-    let rehearse =
-        async |ask: Value| Ok(line.ask(&format!("rehearse {ask}"), |said| eprintln!("uchron: {said}")).await?);
-    let mut r = audit::audit(&plan, rehearse).await?;
+    let (plan, mut line, mut r, began) = audited(&a, &data, &dir).await?;
     let roots: Vec<String> = r["roots"].as_array().into_iter().flatten().map(Value::to_string).collect();
-    let began = match roots.is_empty() {
-        true => Value::Null,
-        false => line.ask(&format!("requests {}", json!({"only": roots.join(",")})), |_| ()).await?,
-    };
     let (paper, file) = (lease::read(&data)?, dir.join("audit.json"));
     // The verdict is there before anybody is asked for an opinion, and stays as it is.
     // Whether the agent is still hired is found out only now: when it is not, there is a verdict all the same.
@@ -1150,6 +1271,20 @@ mod tests {
 
     fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
         Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)
+    }
+
+    #[tokio::test]
+    async fn a_nightly_audit_takes_no_agent_and_no_point_and_only_that_one_is_told() {
+        let run = |more: &'static str| async move {
+            let line: Vec<String> =
+                format!("shop --data /nowhere/at/all {more}").split(' ').map(String::from).collect();
+            audit(&line).await.unwrap_err().to_string()
+        };
+        for more in ["--from now", "--hired", "--agent x", "--looks 3", "--agent-image x", "--model-at x"] {
+            let e = run(Box::leak(format!("--nightly {more}").into_boxed_str())).await;
+            assert!(e.contains(more.split(' ').next().unwrap()) && e.contains("does not go with --nightly"), "{e}");
+        }
+        assert!(run("--tell mail").await.contains("give --nightly as well"));
     }
 
     /// The command that an audit ends with is for somebody to copy: a shell and `uchron patch` have to take it as meant.

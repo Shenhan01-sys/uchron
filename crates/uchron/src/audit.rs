@@ -8,7 +8,11 @@
 //! It is about answers. Uchron cannot tell a thief from the only one who uses a page, and what shows in no answer is not
 //! seen here, so it never says that a hole was used, or that it was not.
 
-use crate::{Res, judge::numbers, points::shown};
+use crate::{
+    Res,
+    judge::numbers,
+    points::{day, shown},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,8 +35,10 @@ const NAMED: usize = 5;
 const UNANSWERED: usize = 20;
 /// After how many rehearsals no further one begins to tell apart which update it is.
 const ENOUGH: usize = 24;
-/// How far back an audit looks when nobody says.
-const BACK: f64 = 86_400.0;
+
+/// One that is only just a day old goes within a second, unless it is the first of its day, and a command that begins with it
+/// would be of no use.
+const GOES: f64 = 5.0;
 
 /// The files that go in together: every package made of the same source.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,7 +159,7 @@ fn named(stem: &str) -> (String, String) {
 /// The point to start from when nobody names one: the newest that is a day old, or else the oldest there is.
 pub fn start(points: &Value, now: f64) -> Res<String> {
     let all: Vec<&Value> = points["points"].as_array().into_iter().flatten().filter(|p| p["here"] == true).collect();
-    let old = all.iter().rev().find(|p| p["at"].as_f64().is_some_and(|at| at <= now - BACK));
+    let old = all.iter().rev().find(|p| p["at"].as_f64().is_some_and(|at| at <= now - day() - GOES));
     let point = old.or(all.first()).and_then(|p| p["point"].as_str());
     Ok(point.ok_or("there is no point to start from: uchron watch takes one every hour in which somebody came")?.into())
 }
@@ -170,7 +176,7 @@ impl Plan {
     }
 
     /// Each once: what is new on the machine may be needed by two of them.
-    fn files(&self, updates: &[Update]) -> Vec<PathBuf> {
+    pub fn files(&self, updates: &[Update]) -> Vec<PathBuf> {
         let files: BTreeSet<&PathBuf> = updates.iter().flat_map(|u| &u.files).collect();
         files.into_iter().chain([&self.script]).cloned().collect()
     }
@@ -277,6 +283,8 @@ struct Audit<'a, F> {
     /// And ends where the first that told something did. People go on, and what they did since would stand out as the
     /// doing of whichever updates are tried last, and make each rehearsal longer than the one before.
     until: Option<u64>,
+    /// The request that one began with.
+    first: Option<u64>,
     /// Writes that got no answer and that a rehearsal went without.
     dropped: BTreeSet<u64>,
 }
@@ -326,7 +334,7 @@ impl<F: AsyncFnMut(Value) -> Res<Value>> Audit<'_, F> {
             self.point.get_or_insert_with(|| point.to_string());
         }
         if self.until.is_none() && mute(&r).is_none() {
-            self.until = r["replayed_until"].as_u64();
+            (self.first, self.until) = (r["replayed_from"].as_u64(), r["replayed_until"].as_u64());
         }
         Ok(r)
     }
@@ -621,6 +629,12 @@ fn roots_of(part: &Value) -> impl Iterator<Item = u64> {
     part["roots"].as_array().into_iter().flatten().filter_map(Value::as_u64)
 }
 
+/// Every request that something began with, in all of it or in a part.
+pub fn roots(r: &Value) -> BTreeSet<u64> {
+    let parts = r["parts"].as_array().into_iter().flatten();
+    [r].into_iter().chain(parts).flat_map(roots_of).collect()
+}
+
 /// All updates but those of these parts.
 fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
     let of = |p: &Value, name: &str| p["updates"].as_array().is_some_and(|names| names.iter().any(|n| n == name));
@@ -631,7 +645,8 @@ fn but(all: &[Update], parts: &[Value]) -> Vec<Update> {
 /// each. `rehearse` puts one `uchron patch` to the gate.
 pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) -> Res<Value> {
     let updates = &plan.updates.all;
-    let mut a = Audit { plan, rehearse, runs: Vec::new(), point: None, until: None, dropped: BTreeSet::new() };
+    let mut a =
+        Audit { plan, rehearse, runs: Vec::new(), point: None, until: None, first: None, dropped: BTreeSet::new() };
     let mut out = match updates.len() {
         0 => json!({"updates": [], "verdict": "nothing", "roots": [], "put_in": null}),
         1 => a.of(updates, &[], BEGINNINGS).await?.out,
@@ -644,7 +659,7 @@ pub async fn audit(plan: &Plan, rehearse: impl AsyncFnMut(Value) -> Res<Value>) 
             }
         }
     };
-    out["runs"] = json!(a.runs);
+    (out["runs"], out["first"], out["until"]) = (json!(a.runs), json!(a.first), json!(a.until));
     out["not_replayed"] = json!(a.dropped);
     out["from"] = json!(plan.updates.from);
     let left_out = |are: bool| -> Vec<&String> {
@@ -706,6 +721,11 @@ pub fn text(machine: &str, r: &Value, asked: &Value) -> String {
             out.push(format!("NOTHING TO DO. The machine has all of them already{by}."));
         }
         "left out" => out.push("LOOK AT WHAT IS LEFT OUT. There is nothing else to put in.".into()),
+        // What an earlier night found is still open, and nothing goes in on top of that.
+        "put in" if r["held"] == true => out.push(format!(
+            "No answer in the journal would have been otherwise{}. But first there is what is open.",
+            if number("accepted") > 0 { ", but for those that you accept" } else { "" }
+        )),
         "put in" => {
             out.push(match number("accepted") {
                 0 => "PUT THEM IN. No answer in the journal would have been otherwise.".into(),
@@ -891,15 +911,21 @@ fn part(p: &Value, asked: &Value) -> Vec<String> {
     [line].into_iter().chain(began(p, asked).into_iter().chain(but).map(|l| format!("           {l}"))).collect()
 }
 
+/// What a request got then, and would get now.
+pub fn became(b: &Value) -> String {
+    match b["status"][0] == b["status"][1] {
+        _ if b.is_null() => "answered otherwise".into(),
+        true => format!("{} became {}", b["example"][0], b["example"][1]),
+        false => format!("{} became {}", b["status"][0], b["status"][1]),
+    }
+}
+
 /// The requests it began with, each on a line: when it came, what it asked for, and what it would have been told.
 fn began(r: &Value, asked: &Value) -> Vec<String> {
     let of = |all: &Value, no: &Value| all.as_array().into_iter().flatten().find(|q| q["no"] == *no).cloned();
     let line = |no: &Value| {
         let (q, b) = (of(&asked["requests"], no).unwrap_or_default(), of(&r["became"], no).unwrap_or_default());
-        let how = match b["status"][0] == b["status"][1] {
-            true => format!("{} became {}", b["example"][0], b["example"][1]),
-            false => format!("{} became {}", b["status"][0], b["status"][1]),
-        };
+        let how = became(&b);
         let when = q["at"].as_f64().map(shown).unwrap_or_default();
         let target: String = q["target"].as_str().unwrap_or("?").chars().take(72).collect();
         format!("  {no:>6}  {when}  {} {target}: {how}", q["method"].as_str().unwrap_or("?"))
@@ -908,7 +934,7 @@ fn began(r: &Value, asked: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::collections::VecDeque;
 
@@ -917,7 +943,7 @@ mod tests {
     }
 
     /// An audit of updates of these names, each with one file.
-    fn of(restart: Option<&str>, names: &[&str]) -> Plan {
+    pub fn of(restart: Option<&str>, names: &[&str]) -> Plan {
         let update =
             |n: &&str| Update { name: format!("{n} 7.18"), files: vec![format!("/u/{n}.deb").into()], note: None };
         Plan {
@@ -929,13 +955,13 @@ mod tests {
         }
     }
 
-    fn group(requests: &[u64], status: (u16, u16)) -> Value {
+    pub fn group(requests: &[u64], status: (u16, u16)) -> Value {
         json!({"what": "GET /x", "count": requests.len(), "status": [status.0, status.1], "expected": false,
                "requests": requests, "example": ["a", "b"]})
     }
 
     /// What the gate says of a rehearsal in which these answers changed.
-    fn report(groups: Vec<Value>) -> Value {
+    pub fn report(groups: Vec<Value>) -> Value {
         json!({"run": 7, "fine": groups.is_empty(), "point": "pnt_1", "point_at": 1.0, "why": "changed",
                "patch": {"exit": 0, "said": "uchron-update: put in: nginx"}, "control": {"changed": 0},
                "candidate": {"replayed": 90, "unknown": 1, "unanswered": [12], "groups": groups}})
@@ -950,7 +976,7 @@ mod tests {
     }
 
     /// Runs an audit against a gate that answers each rehearsal by what is asked.
-    async fn against(plan: &Plan, mut gate: impl FnMut(&Value) -> Value) -> (Value, Vec<Value>) {
+    pub async fn against(plan: &Plan, mut gate: impl FnMut(&Value) -> Value) -> (Value, Vec<Value>) {
         let mut asked = Vec::new();
         let r = audit(plan, async |ask| {
             let answer = gate(&ask);
@@ -1583,7 +1609,9 @@ mod tests {
             point("night", 8.9 * day, true),
             point("hour", 9.9 * day, true),
         );
-        assert_eq!(of(vec![old.clone(), week, night, hour.clone()]).unwrap(), "night");
+        assert_eq!(of(vec![old.clone(), week.clone(), night, hour.clone()]).unwrap(), "night");
+        let goes = point("goes", 9.0 * day - 0.5, true);
+        assert_eq!(of(vec![week, goes, hour.clone()]).unwrap(), "week", "that one is gone before anybody reads of it");
         assert_eq!(of(vec![old.clone(), hour]).unwrap(), "hour", "a machine that was swapped in an hour ago");
         assert!(of(vec![old]).unwrap_err().contains("no point"));
     }
@@ -1635,57 +1663,5 @@ mod tests {
                 .contains("names gone.deb of nginx, and it is not there")
         );
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// What `uchron audit` from cron comes to at three in the morning, `nights` in a row, of a hole that somebody used once.
-    async fn nights_after_a_break_in(nights: u32) -> Vec<(Value, i32)> {
-        use crate::{points, record::Point};
-        const HOUR: f64 = 3600.0;
-        let keep = points::Plan {
-            every: points::span("1h").ok(),
-            all: points::span("1d").unwrap(),
-            daily: points::span("14d").unwrap(),
-        };
-        let (mut there, mut told, stolen) = (Vec::<Point>::new(), Vec::new(), 14 * 10 + 5); // in the hour after 14:00
-        for hour in 0..24 * nights + 4 {
-            let now = f64::from(hour) * HOUR;
-            there.push(Point {
-                id: format!("pnt_{hour}"),
-                next: u64::from(hour) * 10,
-                at: now,
-                own: true,
-                ..Default::default()
-            });
-            let gone: Vec<String> = points::outlived(&there, now, &keep).iter().map(|p| p.id.clone()).collect();
-            there.retain(|p| !gone.contains(&p.id));
-            if hour % 24 != 3 || hour < 24 {
-                continue;
-            }
-            let list = there.iter().map(|p| json!({"point": p.id, "at": p.at, "next": p.next, "here": true}));
-            let from = start(&json!({"points": list.collect::<Vec<_>>()}), now).unwrap();
-            let next = there.iter().find(|p| p.id == from).unwrap().next;
-            let mut plan = of(None, &["nginx"]);
-            plan.ask["from"] = json!(from);
-            let (r, _) = against(&plan, |ask| {
-                let left_out = ask["attack"] == json!(stolen.to_string());
-                let mut r =
-                    report(if next <= stolen && !left_out { vec![group(&[stolen], (200, 403))] } else { vec![] });
-                if left_out {
-                    r["attack"] = json!({"became": [], "unsure": []});
-                }
-                r
-            })
-            .await;
-            told.push((r["verdict"].clone(), exit(&r)));
-        }
-        told
-    }
-
-    #[tokio::test]
-    async fn a_break_in_that_one_night_told_of_is_not_forgotten_by_the_next() {
-        let told = nights_after_a_break_in(4).await;
-        println!("{told:?}");
-        assert_eq!(told[0].0, "look");
-        assert!(told.iter().all(|(_, exit)| *exit == 3), "nothing was put in, and yet: {told:?}");
     }
 }
