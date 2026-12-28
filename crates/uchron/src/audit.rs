@@ -1703,6 +1703,21 @@ pub mod tests {
         assert_eq!(from_where(2).await, (lost, vec![json!("pnt_3"), json!("pnt_2")]), "once, and not for ever");
     }
 
+    /// Another rehearsal would only take as long to say the same.
+    #[tokio::test]
+    async fn an_audit_that_could_not_tell_for_another_reason_is_not_done_once_more() {
+        let (mut plan, mut asked) = (of(None, &["nginx"]), 0);
+        let gate = async |ask: Option<Value>| {
+            asked += usize::from(ask.is_some());
+            Ok(match ask {
+                Some(_) => json!({"error": "the pool is full"}),
+                None => json!({"points": [{"point": "pnt_1", "at": 1.0, "here": true}]}),
+            })
+        };
+        let (r, _) = from_start(&mut plan, gate).await.unwrap();
+        assert_eq!((&r["why"], asked), (&json!("the pool is full"), 1));
+    }
+
     #[test]
     fn files_go_in_together_when_they_are_of_one_source() {
         let dir = std::env::temp_dir().join(format!("uchron-updates-{}", std::process::id()));
