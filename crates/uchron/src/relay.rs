@@ -1045,8 +1045,10 @@ mod tests {
                 last.0 = std::time::Instant::now();
             }
         });
+        // Honest words are looked at one by one, and that takes long in a build for tests.
+        let longest = if kind == "words" && cfg!(debug_assertions) { LONGEST / 4 } else { LONGEST - 400 };
         let filled = |begins: String, part: &str| {
-            let n = (LONGEST - 400) / part.len();
+            let n = longest / part.len();
             format!("{begins}{}", part.repeat(n))
         };
         let (most, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));

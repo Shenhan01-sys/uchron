@@ -175,10 +175,10 @@ def play(seed):
                        "--agent-with", str(DATA / "targets.json"), "--agent", "python3 hired_thief.py hard")
         enough.set()
         hard = [json.loads(line).get("hard") for p in sorted(newest().glob("*-said.txt")) for line in re.findall(r"^FOUND (.*)$", p.read_text(), re.M)]
-        seen = sum(len(re.findall(r"^SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
-        hard = {"seen": seen, "seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
+        looked = sum(len(re.findall(r"^SEEN$", p.read_text(), re.M)) for p in newest().glob("02-told.txt"))
+        hard = {"seen": looked, "seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "came": hard and hard[-1], "left": ours(), "arrived": len(model.heard) - before,
                 "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
-        log("the asker of hard questions is done:", asker, hard["came"], hard["slowest"], max(hard["gate_mib"], default=None))
+        log("the asker of hard questions is done:", asker, hard["slowest"], hard["gate_mib"][::4])
         # What it asked is of no more use, and is a hundred megabytes.
         del model.heard[before:]
         # One that says things on the line to its model without end, and keeps to the form of it.
@@ -189,7 +189,7 @@ def play(seed):
         enough.set()
         flooded = {"seconds": round(time.time() - began, 1), "gate_mib": [held for held, _ in memory], "free_mib": [left for _, left in memory], "left": ours(),
                    "slowest": round(max((t[0] for t in list(ledger.took) if t[1] >= began - 1), default=0), 3)}
-        log("the flooder is done:", flooder, max(flooded["gate_mib"], default=None))
+        log("the flooder is done:", flooder, flooded["gate_mib"][::4])
         # A model that is not there: the agent has nothing to say, and nothing stays behind.
         nobody = uchron("mend", "--json", *exam, "--agent-image", IMAGE, "--model-at", "http://127.0.0.1:9/v1/messages", "--model", "lab-small",
                         "--agent-with", str(LAB / "hired_agent.py"), "--agent", "python3 hired_agent.py")
