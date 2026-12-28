@@ -595,9 +595,17 @@ impl<C: Cradle> Search<'_, C> {
                 if !self.shows_without(&path, since(to)).await? || self.shows_without(&path, since(from)).await? {
                     continue;
                 }
-                let no = match there[..] {
-                    [no] => Some(no),
-                    _ => self.first_side_by_side(&path, &there, &since(to)).await?,
+                let no = if writes.binary_search(&from).is_ok() {
+                    Some(from)
+                } else {
+                    // A read is a suspect only when it takes no write at all. Otherwise it brought out what was written before.
+                    let only_read: BTreeSet<u64> = writes.iter().copied().chain(since(to)).collect();
+                    if self.shows_without(&path, only_read.clone()).await? {
+                        self.first_side_by_side(&path, &there, &only_read).await?
+                    } else {
+                        let before: Vec<u64> = writes.iter().copied().filter(|no| *no < from).collect();
+                        self.first_side_by_side(&path, &before, &since(to)).await?
+                    }
                 };
                 let Some(no) = no else { continue };
                 blamed.insert(no);

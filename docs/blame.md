@@ -56,6 +56,8 @@ What it can still get wrong, or miss:
 - When a page was put away and what it told would have ended within a day all the same, such as an offer until tonight,
   nobody can tell the day from the one who ended it before. Then the request that had the page made anew is named, and the
   report says that a twin without it came to the same a day later.
+- When something covered the page for a while, such as a shop that was closed, whoever opened it again can be named, and not
+  the one who changed what was under it before that.
 - When only somebody who logged in sees the page, the login can be what stands between a twin with the text and one without
   any page. Then it says so, and names nobody.
 

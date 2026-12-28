@@ -488,6 +488,7 @@ pub fn blamed(r: &Value) -> String {
     let (who, them) = match all.len() {
         1 if anyway => ("This request brought it to light".to_string(), "it"),
         1 => ("This request did it".to_string(), "it"),
+        n if anyway => (format!("These {n} brought it to light"), "them"),
         n => (format!("Each of these {n} did it by itself"), "them"),
     };
     let reads = all.iter().any(|b| b["method"] == "GET");
@@ -1065,6 +1066,9 @@ mod tests {
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");
         }
+        (r["anyway"], r["more"]) = (json!(true), json!(false));
+        let light = blamed(&r);
+        assert!(light.contains("These 2 brought it to light") && !light.contains("by itself"), "{light}");
         r["blamed"][1]["method"] = json!("GET");
         r["suspects"] = json!(9);
         assert!(blamed(&r).contains("among all 9 in between"), "a read may have done it, too");

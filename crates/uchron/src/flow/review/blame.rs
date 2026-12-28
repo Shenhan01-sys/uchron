@@ -640,6 +640,41 @@ async fn nobody_is_blamed_for_opening_what_was_broken_into_before_the_last_clean
     }
 }
 
+/// What was written comes to the page only when somebody opens the address of a job that is done now and then. Whoever opens
+/// that has written nothing, and is not to blame, whatever the owner closes and opens after that.
+#[tokio::test]
+async fn nobody_is_blamed_for_opening_an_address_that_brings_out_what_was_written_before() {
+    let cron: Rules = |shop, req| match req.target.as_str() {
+        "/steal" => {
+            shop.cancelled = String::from_utf8_lossy(&req.body).into_owned();
+            Response::own(200, "OK", "saved")
+        }
+        "/cron" => {
+            if !shop.cancelled.is_empty() {
+                shop.account = std::mem::take(&mut shop.cancelled);
+            }
+            Response::own(200, "OK", "<p>done</p>")
+        }
+        "/x" => Response::own(200, "OK", "<p>something else</p>"),
+        _ => with_links(shop, req),
+    };
+    let (look, note, x, order) = (("/", ""), ("/note", "x"), ("/x", ""), ("/order", "x"));
+    let (steal, job, close, open) = (("/steal", EVE), ("/cron", ""), ("/hide", "x"), ("/unhide", "x"));
+    let stories = [
+        ("cron", vec![look, look, steal, x, job, x, note, order, look], 2),
+        ("cron-busy", vec![look, look, note, steal, note, x, job, x, note, order, look], 3),
+        ("cron-closed", vec![look, look, steal, x, job, x, close, note, open, order, look], 2),
+        ("cron-and-link", vec![look, look, note, (LINK, ""), x, job, note, order, look], 3),
+    ];
+    for (name, story, thief) in stories {
+        let day = day_of(name, cron, &story).await;
+        for then in [nothing, put_away_already] {
+            let (found, twins) = blamed(&day, cron, then, &Sign::new(true, EVE), &[("early", 0)]).await;
+            assert_eq!(numbers(&found), [thief], "{name}, {twins} twins");
+        }
+    }
+}
+
 /// One twin is asked around sixty writes and no more. Among more of them those behind the last clean page come first, and
 /// whoever came before that is found all the same, with every read, however many writes came after.
 #[tokio::test]
