@@ -121,7 +121,7 @@ jobs:
       - name: Install virtax, fetch the shop's parts
         if: matrix.kind != 'demo'
         run: |
-          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || matrix.kind == 'store' && 'store' || 'shop' }} &
+          lab/fetch.sh ${{ startsWith(matrix.kind, 'forge') && 'forge' || contains(fromJSON('["store", "model"]'), matrix.kind) && matrix.kind || 'shop' }} &
           # Eighty points take more room than the rest of the lab together.
           POOL_SIZE=${{ contains(fromJSON('["many", "warm"]'), matrix.kind) && '40GiB' || '16GiB' }} lab/install-virtax.sh
           wait $!
