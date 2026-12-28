@@ -434,6 +434,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_number_of_a_row_that_is_known_by_another_number_is_not_other_every_time() {
+        type Row = fn(u32, u32) -> String;
+        let rows: [Row; 5] = [
+            |id, n| format!("<li>#{id}: {n} new</li>"),
+            |id, n| format!("<tr><td>{n}</td><td>of {id}</td></tr>"),
+            |id, n| format!("<li><b>{n}</b><br>{id}</li>"),
+            |id, n| format!("<li><b>{n}</b> new for <a>#{id}</a></li>"),
+            |id, n| format!("<li data-n={n} data-id={id}>row</li>"),
+        ];
+        for row in rows {
+            let page = |flipped: bool, first: u32, below: u32| {
+                let (a, b) = (row(1042, first), row(1049, 3));
+                let both = if flipped { format!("{b}{a}") } else { format!("{a}{b}") };
+                format!("<h1>shop</h1><p>who has what</p><ul>{both}</ul><p>in the cart now: {below} new</p>")
+            };
+            let mut sways = Sways::default();
+            for (a, b) in
+                [((false, 2), (true, 3)), ((true, 3), (true, 1)), ((true, 1), (false, 4)), ((false, 4), (false, 2))]
+            {
+                sways.learn("/", &between(&page(a.0, 2, a.1), &page(b.0, 2, b.1)));
+            }
+            let left = |first| sways.left("/", between(&page(false, 2, 4), &page(false, first, 1)).diffs).len();
+            assert_eq!(left(2), 0, "{}: what is below is other every time", row(1042, 2));
+            assert!(left(0) > 0 && left(9) > 0, "{}: and that of a row is not", row(1042, 2));
+        }
+    }
+
     /// What is learned of the numbers in these answers to one question: what each goes by.
     fn learned(pages: &[String]) -> Vec<String> {
         let all = 0..pages.len();
@@ -462,6 +490,22 @@ mod tests {
             ("<li>* 2 new</li><li># 4 new</li>", "<li># 4 new</li><li>* 2 new</li>"),
             ("2 4", "4 2"),
             ("4 2", "2 4"),
+            // Known by a number of their own, or by what stands behind.
+            ("<li>#1042: 2 new</li><li>#1049: 4 new</li>", "<li>#1049: 4 new</li><li>#1042: 2 new</li>"),
+            (
+                "<li>2026-12-11 2 new</li><li>2026-12-12 4 new</li>",
+                "<li>2026-12-12 4 new</li><li>2026-12-11 2 new</li>",
+            ),
+            ("<td>2</td><td>ana</td><td>4</td><td>bob</td>", "<td>4</td><td>bob</td><td>2</td><td>ana</td>"),
+            ("<li>2 for #1042</li><li>4 for #1049</li>", "<li>4 for #1049</li><li>2 for #1042</li>"),
+            (
+                "<li><b>2</b> for <a>1042</a></li><li><b>4</b> for <a>1049</a></li>",
+                "<li><b>4</b> for <a>1049</a></li><li><b>2</b> for <a>1042</a></li>",
+            ),
+            (
+                "<li data-n=2 data-id=1042>it</li><li data-n=4 data-id=1049>it</li>",
+                "<li data-n=4 data-id=1049>it</li><li data-n=2 data-id=1042>it</li>",
+            ),
         ] {
             let told = learned(&[page(one, 2), page(other, 3)]);
             assert!(told.iter().all(|name| below.contains(&name.as_str())), "{one}: {told:?}");

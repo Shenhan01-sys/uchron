@@ -4004,7 +4004,7 @@ mod tests {
         }
     }
 
-    /// Pages of small numbers behind signs or words that change places, and numbers that come late: one, two together, or one
+    /// Pages of small numbers behind signs, words or numbers that change places, and numbers that come late: one, two together, or one
     /// of those that change places. Only these may pass for late. They are known on most pages.
     #[test]
     fn no_other_number_passes_for_a_late_one_where_words_changed_places() {
@@ -4015,8 +4015,15 @@ mod tests {
             dice ^= dice << 17;
             (dice >> 20) % sides
         };
-        for (kind, least) in [("one", 65), ("beside words", 65), ("two", 65), ("two that follow", 65), ("a sign's", 40)]
-        {
+        for (kind, least) in [
+            ("one", 65),
+            ("beside words", 65),
+            ("two", 65),
+            ("two that follow", 65),
+            ("a sign's", 40),
+            ("numbered", 65),
+            ("in front of words", 65),
+        ] {
             let (mut pages, mut known) = (0, 0);
             for _ in 0..600 {
                 let most = [5, 12][roll(2) as usize];
@@ -4036,10 +4043,16 @@ mod tests {
                         } else {
                             ["*", "#", "+", "@", "!"]
                         };
-                        format!("<i>{} {}</i>", signs[*i], values.get(*i).unwrap_or(&news))
+                        let n = values.get(*i).unwrap_or(&news);
+                        match kind {
+                            "numbered" => format!("<i>{}: {n} new</i>", 1042 + 7 * i),
+                            "in front of words" => format!("<i><b>{n}</b> new for {}</i>", 1042 + 7 * i),
+                            _ => format!("<i>{} {n}</i>", signs[*i]),
+                        }
                     };
                     let below = match kind {
                         "one" | "beside words" => format!("<li>{news} new</li>"),
+                        "numbered" | "in front of words" => format!("<li>now {news} new</li>"),
                         "a sign's" => String::new(),
                         _ => format!("<li>{news} new</li><li>{all} in all</li>"),
                     };

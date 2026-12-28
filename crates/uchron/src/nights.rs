@@ -126,6 +126,8 @@ pub struct Nights {
     all: Vec<Value>,
     unread: Vec<String>,
     swaps: Vec<Swap>,
+    /// The run of the last one.
+    swapped: u64,
     /// Which machine answers.
     machine: String,
     seen: Vec<(u64, f64)>,
@@ -246,8 +248,9 @@ impl Nights {
         }
         nights.unread.sort();
         nights.all.sort_by(|a, b| a["night"].as_f64().unwrap_or(0.0).total_cmp(&b["night"].as_f64().unwrap_or(0.0)));
-        // Without anything open nobody has to know which machine got what.
-        if nights.all.iter().any(|n| parts(n).any(|p| list(&p["roots"]).next().is_some())) {
+        // Without anything open nobody has to know which machine got what, nor without a command whether it was run.
+        let ready = nights.all.last().is_some_and(|n| n["put_in"].is_string());
+        if ready || nights.all.iter().any(|n| parts(n).any(|p| list(&p["roots"]).next().is_some())) {
             let mut swaps = Vec::new();
             for report in folders("reports")? {
                 let name = report.file_name().into_string().unwrap_or_default();
@@ -257,6 +260,7 @@ impl Nights {
                 }
             }
             swaps.sort_by_key(|(run, _)| *run);
+            nights.swapped = swaps.last().map_or(0, |(run, _)| *run);
             nights.swaps = swaps.into_iter().map(|(_, swap)| swap).collect();
         }
         // One that is damaged names no machine, and that one is taken to have got everything.
@@ -439,10 +443,12 @@ impl Nights {
     }
 
     /// What the last night has to put in, as somebody hears it who has looked at all that was open. A command that leaves
-    /// requests out is none for them any more: those were somebody who may.
+    /// requests out is none for them any more: those were somebody who may. After a swap the machine is another one, most
+    /// likely by that very command.
     pub fn ready(&self, open: &Open) -> Option<String> {
         let night = self.all.last().filter(|_| open.is_empty())?;
         let line = night["put_in"].as_str().filter(|line| line.contains(" --from now "))?;
+        list(&night["runs"]).filter_map(Value::as_u64).max().is_none_or(|run| run > self.swapped).then_some(())?;
         texts(&night["files"]).iter().all(|file| Path::new(file).exists()).then_some(())?;
         let without = texts(&night["without"]).join("; ");
         let but = if without.is_empty() { String::new() } else { format!("\n\nThat leaves out {without}.") };
@@ -1235,6 +1241,12 @@ mod tests {
         assert_eq!(with("files", json!(["/nowhere.deb"])), None);
         assert_eq!(with("put_in", json!("uchron patch shop --from pnt_50 --attack 70 --swap -- 'x'")), None);
         assert!(with("files", json!([])).is_some());
+        // Somebody has put it in since, or something else was swapped in: then the line has done its work, or is out of date.
+        // A swap from before the night is in what it tells.
+        kept.swap(7, ("shop", "shop-candidate-7"), (50, 90), &[], "");
+        assert!(with("runs", json!([8, 9])).is_some(), "that was before the night");
+        kept.swap(10, ("shop-candidate-7", "shop-candidate-10"), (50, 130), &[], "");
+        assert_eq!(with("runs", json!([8, 9])), None, "it is in there already");
     }
 
     #[test]

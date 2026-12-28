@@ -183,7 +183,7 @@ pub struct Diff {
     pub stays: Stays,
 }
 
-/// Whether a value stands between the same words in both answers. Where an icon with its number changed places with
+/// Whether a value stands between the same words and numbers in both answers. Where an icon with its number changed places with
 /// another one it does not, for the label is that of the first answer. Two differences are not other ones for that.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stays(pub bool);
@@ -454,10 +454,69 @@ pub fn around(page: &[u8], d: &Diff) -> Option<String> {
     (all.len() > 1).then(|| all.join(" "))
 }
 
+/// Tags within a line of text.
+const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
+/// And those between the cells of a row.
+const CELLS: [&[u8]; 2] = [b"td", b"th"];
+
+/// All that stands beside a value in its row, as it is there: before it up to the word that a person would read as its name,
+/// and behind it to the end of the row. Unlike in a label a number is told in full, for rows may be known by one, such as
+/// `#1042: 2 items`, and unlike in a unit so is what follows it, as in `2 items for ana`.
+fn beside<'a>(words: &[&'a [u8]], at: usize) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
+    const NEAR: usize = 200;
+    let first = at.saturating_sub(NEAR);
+    let sign = words[first..at].iter().rposition(|w| matches!(*w, b"<" | b">")).map(|i| first + i);
+    let inside = sign.filter(|i| words[*i] == b"<");
+    let (mut before, mut in_tag) = (Vec::new(), false);
+    match inside {
+        Some(tag) => before.extend(&words[tag..at]),
+        None => {
+            for w in words[first..at].iter().rev() {
+                match *w {
+                    b">" => in_tag = true,
+                    b"<" => in_tag = false,
+                    _ if in_tag || w.iter().all(u8::is_ascii_whitespace) => {}
+                    w => {
+                        before.push(w);
+                        if w.len() >= 2 && w[0].is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (mut after, mut rest) = (Vec::new(), &words[at + 1..words.len().min(at + 1 + NEAR)]);
+    if inside.is_some() {
+        let end = rest.iter().position(|w| *w == b">").unwrap_or(rest.len());
+        after.extend(&rest[..end]);
+        rest = &rest[end..];
+    }
+    // Behind a value that stands alone in its row the next one begins, and that tells where it stands as well.
+    let (mut text, mut marked) = (false, inside.is_some());
+    while let [w, more @ ..] = rest {
+        rest = more;
+        match *w {
+            b"<" => {
+                marked = true;
+                let name = more.iter().find(|w| **w != b"/");
+                if text && !name.is_some_and(|name| INLINE.contains(name) || CELLS.contains(name)) {
+                    break;
+                }
+                rest = more.iter().position(|w| *w == b">").map_or(&[], |end| &more[end + 1..]);
+            }
+            b"\n" | b"}" if text && !marked => break,
+            b">" => {}
+            w if w.iter().all(u8::is_ascii_whitespace) => {}
+            w => (text, _) = (true, after.push(w)),
+        }
+    }
+    (before, after)
+}
+
 /// What a number at `at` counts: what is written on to it, or the word after it. A number in bold ends before its unit
 /// does, as in `<b>30</b> KiB`.
 fn unit(words: &[&[u8]], at: usize) -> Option<String> {
-    const INLINE: [&[u8]; 8] = [b"b", b"strong", b"em", b"i", b"span", b"a", b"code", b"small"];
     let own = shape(words[at]).filter(|s| s[0] == b'#')?;
     let after = || {
         let mut rest = &words[at + 1..];
@@ -702,8 +761,7 @@ pub fn bytes(orig: &[u8], twin: &[u8], window: &Window) -> Outcome {
                 let counts = unit.as_ref().filter(|_| s == b"#").map(|u| format!("# {u}").into_bytes());
                 Some((label(&a, at)?, counts.unwrap_or(s)))
             });
-            let here = |words: &[&[u8]], at| (label(words, at), self::unit(words, at));
-            let stays = Stays(habit.is_some() && here(&a, at) == here(&b, there));
+            let stays = Stays(habit.is_some() && beside(&a, at) == beside(&b, there));
             out.diffs.push(Diff { was: shown(&x), now: shown(&y), habit, unit, code: None, at: place, stays });
         }
     }
@@ -1019,6 +1077,39 @@ mod tests {
         assert_eq!(unit("3 4 5", "3 5 5"), None);
         assert_eq!(unit("18 KiB", "18 MiB"), None, "that is another unit, not another number");
         assert_eq!(unit("last 3", "last 4"), None);
+    }
+
+    #[test]
+    fn what_stands_beside_a_number_is_all_of_its_row_that_tells_which_one_it_is() {
+        // Each asks for the 7.
+        for (page, before, after) in [
+            ("<p>all</p><li>#1042: 7 items</li><li>#1049: 3 items</li>", "all # 1042 :", "items"),
+            ("<p>all</p><li>2026-12-11 7 items</li><li>2026-12-12 3 items</li>", "all 2026-12-11", "items"),
+            ("<li>ana has 7</li><li>bob has 3</li>", "has", "bob has 3"),
+            ("<li><b>7</b> for <a href=x>#1042</a>, late</li><li>3</li>", "", "for # 1042 , late"),
+            ("<li>7<br>ana</li><li>3</li>", "", "ana"),
+            ("<tr>\n<td>7</td>\n<td>items</td>\n<td>1042</td>\n</tr><tr><td>3</td></tr>", "", "items 1042"),
+            (
+                "<li data-n=7 data-id=1042>it</li><li data-n=3 data-id=1049>it</li>",
+                "< li data-n =",
+                "data-id = 1042 it",
+            ),
+            ("[{\"n\":7,\"id\":1042},{\"n\":3,\"id\":1049}]", "[ { \" n \" :", ", \" id \" : 1042"),
+            ("ana 7 of 9\nbob 3 of 9\n", "ana", "of 9"),
+        ] {
+            let words = words(page.as_bytes());
+            let at = words.iter().position(|w| *w == b"7").unwrap();
+            let (mut left, right) = beside(&words, at);
+            // Inside a tag it is told from the front.
+            if !before.starts_with('<') {
+                left.reverse();
+            }
+            let told = |mut all: Vec<&[u8]>| {
+                all.retain(|w| *w != b" ");
+                String::from_utf8(all.join(&b' ')).unwrap()
+            };
+            assert_eq!((told(left).as_str(), told(right).as_str()), (before, after), "{page}");
+        }
     }
 
     #[test]

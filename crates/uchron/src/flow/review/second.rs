@@ -576,3 +576,113 @@ async fn a_patch_that_forgets_the_cart_for_a_moment_is_not_excused_by_news_that_
         assert!(!excused::<true>(&format!("forgets-two-{i}"), bad).await, "{i}, two numbers: it may go in");
     }
 }
+
+// Rows that are known by a number, a date, or by what stands behind theirs.
+
+/// The number of each row, as people write lists: behind the row's own number or date, or in front of its name.
+const ROWS: [fn(usize, u64) -> String; 6] = [
+    |i, n| format!("<li>#{}: {n} items</li>", [1042, 1049][i]),
+    |i, n| format!("<tr><td>{n}</td><td>{}</td></tr>", ["ana", "bob"][i]),
+    |i, n| format!("<li>2026-12-{} {n} items</li>", [11, 12][i]),
+    |i, n| format!("<li><b>{n}</b><br>{}</li>", ["ana", "bob"][i]),
+    |i, n| format!("<li><b>{n}</b> items for <a>#{}</a></li>", [1042, 1049][i]),
+    |i, n| format!("<tr><td>{n}</td><td>items</td><td>{}</td></tr>", [1042, 1049][i]),
+];
+
+/// Two rows, and a number below them.
+fn listed<const KIND: usize>(flipped: bool, first: u64, below: u64) -> Response {
+    let (a, b) = (ROWS[KIND](0, first), ROWS[KIND](1, 3));
+    let rows = if flipped { format!("{b}{a}") } else { format!("{a}{b}") };
+    text(&format!("<h1>shop 1.0</h1><p>who has what</p><ul>{rows}</ul><p>in the cart now: {below} items</p>"))
+}
+
+/// A patch after which the first row has nothing in the first `N` answers after a write.
+fn forgets_the_row<const KIND: usize, const N: u64>(shop: &mut Shop, req: &Request) -> Response {
+    time(shop, req).map_or(text("saved"), |n| listed::<KIND>(false, if n <= N { 0 } else { 2 }, 3))
+}
+
+/// The number below comes late, and then the rows stand the other way round for a while.
+fn late_below<const KIND: usize>(shop: &mut Shop, req: &Request) -> Response {
+    time(shop, req).map_or(text("saved"), |n| listed::<KIND>(n == 3, 2, if n == 1 { 2 } else { 3 }))
+}
+
+/// The number below is another one every time, from `FROM` on, and now and then the rows stand the other way round. A patch
+/// after which the first one always has nothing leaves them as they are.
+fn drawn_below<const KIND: usize, const FIRST: u64, const FROM: u64>(shop: &mut Shop, req: &Request) -> Response {
+    let Some(n) = time(shop, req) else { return text("saved") };
+    let (flipped, below) = [(false, 2), (true, 3), (true, 1), (false, 4)][(n % 4) as usize];
+    listed::<KIND>(flipped && FIRST > 0, FIRST, FROM + below)
+}
+
+/// What speaks against a patch of a shop, when nothing else was asked for than its front page.
+async fn against(name: &str, told: Response, [right, bad, other]: [Rules; 3]) -> Vec<String> {
+    let day = Day::new(name);
+    day.asks(0, "/note", "x", false);
+    day.saved(0, None);
+    day.asks(1, "/", "", false);
+    day.told(1, &told, None);
+    let (until, ask) = (day.whole().await, ask("none"));
+    let [mine, patched, other] = [open(right).await, open(bad).await, open(other).await];
+    let window = day.tail.lock().await.window.clone();
+    let mut unpatched = Unpatched::new(day.twin("control", &mine), None, window);
+    let mut candidate = day.twin("candidate", &patched).expecting(&ask.accept);
+    tokio::try_join!(unpatched.catch_up(&day.tail, until), candidate.catch_up(&day.tail, until)).unwrap();
+    unpatched.teach(&mut candidate);
+    unpatched.know_itself(false).await;
+    unpatched.know(&ask, &mut candidate).await;
+    if let Some(doubt) = unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap() {
+        let mut second = unpatched.listening(&ask, &candidate, &doubt, day.twin("second", &other));
+        second.catch_up(&day.tail, doubt.until).await.unwrap();
+        let heard = second.heard();
+        unpatched.agree(&ask, &mut candidate, &doubt.told, &heard);
+        unpatched.doubt(&ask, &mut candidate, &AT_LAST).await.unwrap();
+    }
+    verdict(&ask, &unpatched, &candidate).against
+}
+
+/// The rules of each of these shops for every kind of row.
+macro_rules! each {
+    ($rules:ident $(, $n:literal)*) => {
+        [
+            $rules::<0 $(, $n)*> as Rules,
+            $rules::<1 $(, $n)*>,
+            $rules::<2 $(, $n)*>,
+            $rules::<3 $(, $n)*>,
+            $rules::<4 $(, $n)*>,
+            $rules::<5 $(, $n)*>,
+        ]
+    };
+}
+const LISTED: [fn(bool, u64, u64) -> Response; 6] =
+    [listed::<0>, listed::<1>, listed::<2>, listed::<3>, listed::<4>, listed::<5>];
+
+/// Which kinds of rows such a patch gets through with.
+async fn gets_through(name: &str, right: [Rules; 6], bad: [Rules; 6], other: [Rules; 6], below: u64) -> Vec<String> {
+    let one = async |kind: usize| {
+        let all = [right[kind], bad[kind], other[kind]];
+        let said = against(&format!("rows-{name}-{kind}"), LISTED[kind](false, 2, below), all).await;
+        said.is_empty().then(|| ROWS[kind](0, 2))
+    };
+    join_all((0..ROWS.len()).map(one)).await.into_iter().flatten().collect()
+}
+
+/// Where two rows change places, no number of theirs is late for that.
+#[tokio::test]
+async fn a_patch_that_gets_a_numbered_row_wrong_for_a_moment_is_not_excused() {
+    let (right, late) = (each!(forgets_the_row, 0), each!(late_below));
+    for (n, bad) in [(1, each!(forgets_the_row, 1)), (4, each!(forgets_the_row, 4)), (8, each!(forgets_the_row, 8))] {
+        let let_in = gets_through(&format!("moment-{n}"), right, bad, late, 3).await;
+        assert!(let_in.is_empty(), "wrong in the first {n}: {let_in:#?}");
+    }
+}
+
+/// And none is another one every time.
+#[tokio::test]
+async fn a_patch_that_gets_a_numbered_row_wrong_for_good_is_not_excused() {
+    let right = each!(drawn_below, 2, 0);
+    let let_in = gets_through("ever", right, each!(drawn_below, 0, 0), right, 4).await;
+    assert!(let_in.is_empty(), "{let_in:#?}");
+    let right = each!(drawn_below, 2, 10);
+    let good = gets_through("good", right, right, right, 14).await;
+    assert_eq!(good.len(), ROWS.len(), "only these go in with a good patch: {good:#?}");
+}
