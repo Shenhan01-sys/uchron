@@ -1636,4 +1636,56 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// What `uchron audit` from cron comes to at three in the morning, `nights` in a row, of a hole that somebody used once.
+    async fn nights_after_a_break_in(nights: u32) -> Vec<(Value, i32)> {
+        use crate::{points, record::Point};
+        const HOUR: f64 = 3600.0;
+        let keep = points::Plan {
+            every: points::span("1h").ok(),
+            all: points::span("1d").unwrap(),
+            daily: points::span("14d").unwrap(),
+        };
+        let (mut there, mut told, stolen) = (Vec::<Point>::new(), Vec::new(), 14 * 10 + 5); // in the hour after 14:00
+        for hour in 0..24 * nights + 4 {
+            let now = f64::from(hour) * HOUR;
+            there.push(Point {
+                id: format!("pnt_{hour}"),
+                next: u64::from(hour) * 10,
+                at: now,
+                own: true,
+                ..Default::default()
+            });
+            let gone: Vec<String> = points::outlived(&there, now, &keep).iter().map(|p| p.id.clone()).collect();
+            there.retain(|p| !gone.contains(&p.id));
+            if hour % 24 != 3 || hour < 24 {
+                continue;
+            }
+            let list = there.iter().map(|p| json!({"point": p.id, "at": p.at, "next": p.next, "here": true}));
+            let from = start(&json!({"points": list.collect::<Vec<_>>()}), now).unwrap();
+            let next = there.iter().find(|p| p.id == from).unwrap().next;
+            let mut plan = of(None, &["nginx"]);
+            plan.ask["from"] = json!(from);
+            let (r, _) = against(&plan, |ask| {
+                let left_out = ask["attack"] == json!(stolen.to_string());
+                let mut r =
+                    report(if next <= stolen && !left_out { vec![group(&[stolen], (200, 403))] } else { vec![] });
+                if left_out {
+                    r["attack"] = json!({"became": [], "unsure": []});
+                }
+                r
+            })
+            .await;
+            told.push((r["verdict"].clone(), exit(&r)));
+        }
+        told
+    }
+
+    #[tokio::test]
+    async fn a_break_in_that_one_night_told_of_is_not_forgotten_by_the_next() {
+        let told = nights_after_a_break_in(4).await;
+        println!("{told:?}");
+        assert_eq!(told[0].0, "look");
+        assert!(told.iter().all(|(_, exit)| *exit == 3), "nothing was put in, and yet: {told:?}");
+    }
 }
