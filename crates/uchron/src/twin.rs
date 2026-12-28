@@ -679,9 +679,9 @@ pub struct Twin {
     /// Words that changed places between two of its answers to one question, by the kind of page.
     moves: HashMap<String, HashSet<Vec<u8>>>,
     /// What stayed different although it was given time.
-    stubborn: HashSet<(String, String)>,
+    stubborn: HashSet<Part>,
     /// The same, with the kind of page it was found on.
-    stubborn_on: HashSet<(String, Pair)>,
+    stubborn_on: HashSet<(String, Part)>,
     /// On how many pages of a kind such a sort of difference stayed.
     stubborn_sorts: HashMap<(String, Pair), usize>,
     /// Answers in which this twin was found to tell what the one spared the attack told, or nothing else than somebody
@@ -805,6 +805,14 @@ fn gives_as_cookie(res: &Response, code: &[u8]) -> bool {
 pub fn visitor(req: &Request) -> Vec<&[u8]> {
     let named = |k: &str| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization");
     req.headers.iter().filter(|(k, _)| named(k)).map(|(_, v)| v.as_slice()).collect()
+}
+
+/// One part of a page and what it became, and what it goes by when it is a number: 12 that became 3 behind one word says
+/// nothing of the 12 that became 3 behind another.
+type Part = (Pair, Option<Habit>);
+
+fn part(d: &Diff) -> Part {
+    (pair(d), d.habit.clone())
 }
 
 /// Whether two requests may be of one visitor: they share a cookie, or credentials. Of the cookies that a browser sends
@@ -1824,7 +1832,7 @@ impl Twin {
         // The witness has to be sure of every single one.
         let stays = |d: &Diff| self.stubborn_sorts.get(&(kind.clone(), sort(d))).is_some_and(|n| *n >= SAME_SORT);
         let known = |d: &Diff| {
-            self.stubborn_on.contains(&(kind.clone(), pair(d)))
+            self.stubborn_on.contains(&(kind.clone(), part(d)))
                 || !self.leads() && stays(d)
                 || self.as_expected(rec, std::slice::from_ref(d))
         };
@@ -2629,8 +2637,8 @@ impl Twin {
         }
         if !best.told.out.diffs.is_empty() {
             self.in_vain += 1;
-            let stubborn: Vec<Pair> =
-                best.told.out.diffs.iter().map(pair).filter(|p| best.always.contains(p)).collect();
+            let stubborn: Vec<Part> =
+                best.told.out.diffs.iter().map(part).filter(|(p, _)| best.always.contains(p)).collect();
             self.stubborn_on.extend(stubborn.iter().map(|p| (page.clone(), p.clone())));
             let sorts: HashSet<Pair> =
                 best.told.out.diffs.iter().filter(|d| best.always.contains(&pair(d))).map(sort).collect();
@@ -2654,7 +2662,7 @@ impl Twin {
     fn settled(&self, rec: &Record, best: &Best) -> bool {
         let marks = if self.expected.is_empty() { Vec::new() } else { marks(&rec.request) };
         let expected = |d: &Diff| self.expected.iter().any(|r| r.covers(rec.no, &rec.request.target, &marks, d));
-        best.told.out.diffs.iter().all(|d| self.stubborn.contains(&pair(d)) || expected(d))
+        best.told.out.diffs.iter().all(|d| self.stubborn.contains(&part(d)) || expected(d))
     }
 
     /// Asks once more, and keeps the answer if none before came closer. Gives how it differs from the one before.

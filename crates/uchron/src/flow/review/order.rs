@@ -169,3 +169,36 @@ async fn a_page_that_does_not_tell_it_any_more_is_not_asked_again_and_again() {
     unpatched.know_itself(false).await;
     assert_eq!((unpatched.control.changed.len(), asked_since(&shop)), (1, 1), "one look is enough");
 }
+
+/// The icons stand the other way round on a page, however often it is asked for: 12 where 3 stood. Then the news come a
+/// moment late, and there are 3 at first and not 12. That is another 3, and the application is given its time.
+#[tokio::test]
+async fn numbers_that_stay_other_in_one_place_say_nothing_of_the_same_two_in_another() {
+    fn late(shop: &mut Shop, req: &Request) -> Response {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/") => icons(false),
+            ("GET", _) => {
+                shop.asked += 1;
+                news(if shop.asked <= 6 { 3 } else { 12 })
+            }
+            _ => {
+                shop.asked = 0;
+                Response::own(200, "OK", "saved")
+            }
+        }
+    }
+    fn news(n: u64) -> Response {
+        Response::own(200, "OK", &format!("<p>there are <b>{n}</b> new</p>"))
+    }
+    let day = Day::new("order-numbers");
+    day.asks(0, "/", "", false);
+    day.told(0, &icons(true), None);
+    day.asks(1, "/note", "x", false);
+    day.saved(1, None);
+    day.asks(2, "/news", "", false);
+    day.told(2, &news(12), None);
+    let (until, shop) = (day.whole().await, open(late).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert_eq!(witness.changed.keys().collect::<Vec<_>>(), [&0], "the news are the same as soon as they are there");
+}
