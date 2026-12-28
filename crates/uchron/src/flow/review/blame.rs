@@ -502,19 +502,30 @@ async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
     .await;
     for (thief, (found, twins)) in found.into_iter().enumerate() {
         assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
-        assert!(twins <= 6, "{twins} twins for {thief}");
+        assert!(twins <= 8, "{twins} twins for {thief}");
     }
 }
 
-/// In a busy shop people read fifty pages between two writes, and every twin that gets them all costs time. So few do.
+/// In a busy shop people read fifty pages between two writes, and every twin that gets them all costs time. So only those
+/// do that the finding is held against.
 #[tokio::test]
-async fn whoever_came_before_a_page_that_was_put_away_is_found_by_four_twins() {
+async fn few_twins_read_everything_again_to_find_who_came_before_a_page_that_was_put_away() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    let counted: Rules = |shop, req| {
+        READ.fetch_add(usize::from(req.target == "/note" && req.method == "GET"), SeqCst);
+        shelved(shop, req)
+    };
     let mut story = vec![("/note", "x"), ("/", "")];
     story.extend([[("/note", ""); 20].as_slice(), &[("/", ""), ("/steal", EVE)]].concat());
     story.extend([[("/note", ""); 20].as_slice(), &[("/note", "x"), ("/order", "x"), ("/", "")]].concat());
-    let day = day_of("busy", shelved, &story).await;
-    let (found, twins) = blamed(&day, shelved, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
-    assert_eq!((numbers(&found), twins), (vec![23], 4));
+    let day = day_of("busy", counted, &story).await;
+    READ.store(0, SeqCst);
+    let (found, twins) = blamed(&day, counted, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [23]);
+    // Twice, once with a point on the way: the two that find out that the page was put away, the one that gives the hint,
+    // and the three that it is held against.
+    assert_eq!((READ.load(SeqCst), twins), (2 * 6 * 20, 6));
 }
 
 /// A shop that puts its page away, and in which links do more than show: one takes back what was written, and one hides it.
@@ -597,6 +608,70 @@ async fn nobody_is_blamed_because_a_page_had_to_be_read_or_somebody_had_to_log_i
         let (found, _) = blamed(&day, inside, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
         let named = found.map(|f| f.blamed.into_iter().collect::<Vec<_>>());
         assert!(named.as_ref().is_ok_and(|n| *n == [3]) || named.is_err(), "{named:?}");
+    }
+}
+
+/// What is over on a certain day is not over yet in a twin that is asked what the page is like a day later, and somebody who
+/// closes the shop and opens it again did not do what the thief did before that. Whether the page is put away or not must
+/// not matter.
+#[tokio::test]
+async fn nobody_is_blamed_for_what_ends_by_itself_or_for_what_was_only_covered_for_a_while() {
+    fn kept(shop: &mut Shop, fresh: &str) -> Response {
+        if shop.kept.is_none() || shop.now >= shop.kept_at + 3600 {
+            (shop.kept, shop.kept_at) = (Some(fresh.to_string()), shop.now);
+        }
+        page("1.0", shop.kept.as_deref().unwrap_or_default(), 0)
+    }
+    let sale: Rules = |shop, req| match req.target.as_str() {
+        "/hide" => with_links(shop, req),
+        "/" => {
+            let on = shop.now < AT as i64 + 3 * 86_400 && shop.blocked.is_empty();
+            kept(shop, if on { "SALE" } else { "nothing" })
+        }
+        _ => shelved(shop, req),
+    };
+    // Somebody is logged in for half an hour, and only they can hide something.
+    let session: Rules = |shop, req| match req.target.as_str() {
+        "/login" => {
+            shop.cancelled = shop.now.to_string();
+            Response::own(200, "OK", "saved")
+        }
+        "/hide" | "/undo" if shop.cancelled.is_empty() => Response::own(403, "Forbidden", "log in first"),
+        "/" => {
+            if shop.cancelled.parse::<i64>().is_ok_and(|at| shop.now > at + 1800) {
+                shop.cancelled.clear();
+            }
+            with_links(shop, req)
+        }
+        _ => with_links(shop, req),
+    };
+    let closed_a_day: Rules = |shop, req| match req.target.as_str() {
+        "/" if (shop.now - AT as i64).div_euclid(86_400) == 4 => kept(shop, "closed today"),
+        _ => shelved(shop, req),
+    };
+    let uncached: Rules = |shop, req| {
+        shop.kept = None;
+        with_links(shop, req)
+    };
+    let (look, note, end) = (("/", ""), ("/note", "x"), [("/order", "x"), ("/", "")]);
+    let (eve, gone) = (|| Sign::new(true, EVE), Sign::new(false, "SALE"));
+    let story = |middle: &[(&'static str, &'static str)]| [&[look, look][..], middle, &end].concat();
+    let covered = story(&[("/steal", EVE), ("/hide", "x"), note, ("/unhide", "x")]);
+    let logged_in = |middle: &[(&'static str, &'static str)]| [&[("/login", "x")][..], &story(middle)].concat();
+    let stories = [
+        ("ends", sale, &gone, story(&[note, note, note, note, ("/hide", "x"), note]), 6),
+        ("ends-later", sale, &gone, story(&[note, note, note, note, note, note, note, ("/hide", "x"), note]), 9),
+        ("session", session, &eve(), logged_in(&[("/account", EVE), ("/hide", ""), ("/unhide", "x")]), 5),
+        ("session-undo", session, &eve(), logged_in(&[("/account", EVE), ("/undo", ""), ("/steal", EVE)]), 5),
+        ("day-off", closed_a_day, &eve(), story(&[("/steal", EVE), note, note, note, note]), 2),
+        ("covered", with_links as Rules, &eve(), covered.clone(), 2),
+        ("covered-uncached", uncached, &eve(), covered, 2),
+        ("link", with_links, &eve(), story(&[note, (LINK, ""), ("/x", ""), note]), 3),
+    ];
+    for (name, rules, sign, story, thief) in stories {
+        let day = day_of(name, rules, &story).await;
+        let (found, twins) = blamed(&day, rules, nothing, sign, &[("early", 0)]).await;
+        assert_eq!(numbers(&found), [thief], "{name}, {twins} twins");
     }
 }
 
