@@ -500,7 +500,11 @@ pub fn blamed(r: &Value) -> String {
     };
     out.extend([String::new(), format!("{who}{among}. {without}.")]);
     if let Some(n) = r["idle"].as_u64().filter(|n| *n > 0) {
-        out.push(format!("Before request {}, {n} reads were left out: nobody needed later what they told.", r["from"]));
+        out.push(format!(
+            "Before request {}, {n} reads were left out, for nobody needed later what they told. If one of them \
+             did more than tell, such as a link that deletes, this may be wrong.",
+            r["from"]
+        ));
     }
     if r["put_away"] == true {
         out.push("It came to light only later: until then others were still given a page from before that.".into());

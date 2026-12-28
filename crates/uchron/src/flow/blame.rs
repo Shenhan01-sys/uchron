@@ -35,6 +35,10 @@ pub(super) const MANY: usize = 5;
 const AGAIN: Duration = Duration::from_millis(100);
 /// How much later a twin is asked that does not have the sign: by then no page is left that was put away before.
 const LATER: f64 = 86_400.0;
+/// How often one twin is asked on its way for the page of a later day, and how often another one goes the same way to look
+/// closer.
+const LOOKS: usize = 60;
+const CLOSER: usize = 4;
 /// How many twins look side by side for who came before a page that was put away: each has the whole way to go.
 const SIDE_BY_SIDE: usize = 3;
 /// How long the first twin's way to the first write in question may be before it is worth a point.
@@ -391,6 +395,7 @@ impl<C: Cradle> Search<'_, C> {
     async fn look(&mut self, gap: &Gap, points: &[Point]) -> Res<Found> {
         let mut last = None;
         for way in gap.ways() {
+            self.later = false;
             let question = plainly(self.record(way.question).await?.request);
             let Some((path, walked)) = self.begin(&way, question, points).await? else {
                 return Err(self.older(points).into());
@@ -495,12 +500,7 @@ impl<C: Cradle> Search<'_, C> {
                 // It is there without that request, too, and only stands behind an older page.
                 Walked::Later => return Ok(self.put_away(path).await?.unwrap_or((without, false))),
                 Walked::Silent(status) => {
-                    return Err(format!(
-                        "the page {} after request {no}, but without that a twin gives no page, only a {status}. So \
-                         {no} is what lets that visitor see it, and what did it may have come before: nobody is blamed",
-                        self.sign
-                    )
-                    .into());
+                    return Err(self.silenced(no, status).into());
                 }
                 _ => {}
             }
@@ -518,67 +518,114 @@ impl<C: Cradle> Search<'_, C> {
     }
 
     /// Who did it, when others still got a page from before it, and it came to light only behind somebody who did nothing
-    /// but have that page made anew. So all since the point are suspects, and every twin is asked a day later, too. Nobody,
-    /// when the day alone would have brought it.
+    /// but have that page made anew. So a twin is asked on its way for the page of a day later, when no old one is left. It
+    /// is that far behind the last page without the sign already, and looks there first. Then all since the point are
+    /// suspects. Nobody, when the day alone would have brought it.
     async fn put_away(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
         say(
             self.to,
             format!("the page {} only later, for an older one was still told: who came before that?", self.sign),
         );
-        self.forget_halfway().await;
-        let half = path.from;
-        let path = Path { from: path.point.next, ..path.clone() };
         self.later = true;
-        let found = self.before_that(&path, half).await;
-        self.later = false;
+        if let Some(found) = self.turned(path).await? {
+            return Ok(Some(found));
+        }
         self.forget_halfway().await;
-        found
+        // Now with every read, for one of them may have done it, or taken back what somebody honest did.
+        let whole = Path { from: path.point.next, idle: Arc::default(), ..path.clone() };
+        let more = path.from > whole.from || !path.idle.is_empty();
+        if let Some(found) = if more { self.turned(&whole).await? } else { None } {
+            return Ok(Some(found));
+        }
+        // To be asked for other days may have led the twin astray. These are asked in the end only.
+        self.before_that(&whole).await
     }
 
-    /// Looks among the writes with twins that get only the reads somebody needed, for a busy shop has fifty between two
-    /// writes. `half` is where the page was last seen without the sign: most of the time whoever did it came after that.
-    ///
-    /// That is a guess, for a read may have a part in it: a link that takes away what somebody honest wrote, or one that
-    /// does it as well. So whoever is found like that is held against twins that get the reads, too. When those do not say
-    /// the same, it is looked for with all of them.
-    async fn before_that(&mut self, path: &Path, half: u64) -> Res<Option<(BTreeSet<u64>, bool)>> {
-        let (writes, all, idle) = {
-            let (tail, seen) = (self.tail.lock().await, self.seen.to);
-            let idle = match self.whole {
-                true => BTreeSet::new(),
-                false => needed::idle(&tail, path.from..seen, seen, &path.question)?,
-            };
-            (tail.writes(path.from, seen), tail.numbers(path.from, seen), idle)
-        };
-        let (mut path, mut blamed) = (path.clone(), BTreeSet::new());
-        if idle.len() > path.idle.len() {
-            let short = Path { idle: Arc::new(idle), ..path.clone() };
-            while let Some(no) = self.first_side_by_side(&short, &writes, &blamed, Some(half)).await? {
-                if no < half {
-                    // The reads up to there were left out all along, and one of them may have taken it back.
-                    path.idle = Arc::default();
-                }
-                let later = |from: u64| writes.iter().filter(move |w| **w >= from).chain(&blamed).copied().collect();
-                let but: BTreeSet<u64> = blamed.iter().copied().chain([no]).collect();
-                let walked = self.walk_side_by_side(&path, vec![later(no + 1), later(no), but.clone()]).await?;
-                let [with, before, without] = [0, 1, 2].map(|i| self.has(walked[i]));
-                if !with || before {
-                    say(
-                        self.to,
-                        format!("with every read it is not request {no} that the page begins with: once more so"),
-                    );
-                    break;
-                }
-                blamed = but;
-                if !without || blamed.len() == MANY {
-                    return Ok(Some((blamed, without)));
-                }
+    /// Those behind whom the page of a later day has the sign to stay, and whether there may be still others. A twin that
+    /// is spared them has to be without it in the end.
+    async fn turned(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
+        let mut blamed = BTreeSet::new();
+        while let Some(no) = self.turning(path, &blamed).await? {
+            blamed.insert(no);
+            say(self.to, format!("a day later the page {} since request {no}: now without it", self.sign));
+            match self.walk(path, &blamed, false).await? {
+                Walked::Never => return Ok(Some((blamed, false))),
+                Walked::Silent(status) => return Err(self.silenced(no, status).into()),
+                _ if blamed.len() == MANY => return Ok(Some((blamed, true))),
+                _ => {}
             }
         }
+        Ok(None)
+    }
+
+    /// The last request behind which the page of a later day came to have the sign, and kept it. Nobody, when it had it all
+    /// along or does not have it in the end.
+    async fn turning(&mut self, path: &Path, spared: &BTreeSet<u64>) -> Res<Option<u64>> {
+        let (writes, mut all) = {
+            let tail = self.tail.lock().await;
+            (tail.writes(path.from, self.seen.to), tail.numbers(path.from, self.seen.to))
+        };
+        all.retain(|no| !spared.contains(no));
+        // Right before each write and right behind it, for in between somebody may have read more than a page.
+        let mut suspects: Vec<u64> = writes.into_iter().filter(|no| !spared.contains(no)).collect();
+        for _ in 0..CLOSER {
+            let ends = all.first().copied().into_iter().chain([self.seen.to]);
+            let looks: BTreeSet<u64> = suspects.iter().flat_map(|no| [*no, no + 1]).chain(ends).collect();
+            let looks = thinned(looks.into_iter().collect(), LOOKS);
+            let told = self.walk_and_look(path, spared, &looks).await?;
+            let Some(at) = turns(&told) else { return Ok(None) };
+            let (without, with) = (looks[at], looks[at + 1]);
+            suspects = all.iter().copied().filter(|no| (without..with).contains(no)).collect();
+            if suspects.len() < 2 {
+                return Ok(suspects.pop());
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a twin tells of the page of a later day right before each of these requests. Each time it is another day, for
+    /// what it tells may be put away as well.
+    async fn walk_and_look(&mut self, path: &Path, spared: &BTreeSet<u64>, looks: &[u64]) -> Res<Vec<Option<bool>>> {
+        self.twins += 1;
+        let point = self.halfway.as_ref().unwrap_or(&path.point).clone();
+        let spare = spared.iter().map(|no| Rule::No(*no)).collect();
+        let mut twin = self.cradle.twin(&point).await?.sparing(spare).passing_on(true).without(&path.idle);
+        let told = async {
+            twin.ready().await?;
+            let last = self.record(self.seen.no).await?;
+            let mut told = Vec::new();
+            for (n, no) in (1..).zip(looks) {
+                twin.catch_up(self.tail, *no).await?;
+                let at = last.t0 + LATER * f64::from(n);
+                let later = Record { t0: at, t1: at, ..last.clone() };
+                told.push(self.sign.on(&twin.tells(&path.question, &later, false).await?));
+            }
+            Ok(told)
+        }
+        .await;
+        self.cradle.clear(&twin).await;
+        told
+    }
+
+    /// Why nobody is blamed when a twin gives no page without this request.
+    fn silenced(&self, no: u64, status: u16) -> String {
+        format!(
+            "the page {} after request {no}, but without that a twin gives no page, only a {status}. So {no} is what lets that \
+             visitor see it, and what did it may have come before: nobody is blamed",
+            self.sign
+        )
+    }
+
+    async fn before_that(&mut self, path: &Path) -> Res<Option<(BTreeSet<u64>, bool)>> {
+        let (writes, all) = {
+            let tail = self.tail.lock().await;
+            (tail.writes(path.from, self.seen.to), tail.numbers(path.from, self.seen.to))
+        };
         for suspects in [writes, all] {
-            while let Some(no) = self.first_side_by_side(&path, &suspects, &blamed, None).await? {
+            let mut blamed = BTreeSet::new();
+            while let Some(no) = self.first_side_by_side(path, &suspects, &blamed).await? {
                 blamed.insert(no);
-                let walked = self.walk(&path, &blamed, false).await?;
+                let walked = self.walk(path, &blamed, false).await?;
                 let more = self.has(walked);
                 if !more || blamed.len() == MANY {
                     return Ok(Some((blamed, more)));
@@ -642,15 +689,8 @@ impl<C: Cradle> Search<'_, C> {
         }
     }
 
-    /// The same with a few twins at once, and nothing as well when the page has the sign without any of them. With `half`
-    /// nobody knows yet that all of them are enough. One of the first twins gets them all then, and one those before `half`.
-    async fn first_side_by_side(
-        &mut self,
-        path: &Path,
-        all: &[u64],
-        spared: &BTreeSet<u64>,
-        mut half: Option<u64>,
-    ) -> Res<Option<u64>> {
+    /// The same with a few twins at once, and nothing as well when the page has the sign without any of them.
+    async fn first_side_by_side(&mut self, path: &Path, all: &[u64], spared: &BTreeSet<u64>) -> Res<Option<u64>> {
         let all: Vec<u64> = all.iter().copied().filter(|no| !spared.contains(no)).collect();
         // So many of them are not enough, and so many are.
         let (mut not, mut enough) = (None, all.len());
@@ -659,28 +699,26 @@ impl<C: Cradle> Search<'_, C> {
             if from >= enough {
                 return Ok(all.get(enough.wrapping_sub(1)).copied().filter(|_| not.is_some()));
             }
-            let (n, at_once, unsure) = (enough - from, SIDE_BY_SIDE.min(enough - from), half.take());
-            let many: BTreeSet<usize> = match (not, unsure) {
-                (_, Some(half)) => {
-                    let half = all.partition_point(|no| *no < half);
-                    [half / 2, half, enough].into()
-                }
-                // One of them gets none at all.
-                (None, None) => (0..at_once).map(|i| from + i * n / at_once).collect(),
-                _ => (0..at_once).map(|i| from + (2 * i + 1) * n / (2 * at_once)).collect(),
+            let (n, at_once) = (enough - from, SIDE_BY_SIDE.min(enough - from));
+            // The first time one of them gets none at all.
+            let many: BTreeSet<usize> = match not {
+                None => (0..at_once).map(|i| from + i * n / at_once).collect(),
+                Some(_) => (0..at_once).map(|i| from + (2 * i + 1) * n / (2 * at_once)).collect(),
             };
             let without = many.iter().map(|many| all[*many..].iter().chain(spared).copied().collect()).collect();
             let walked = self.walk_side_by_side(path, without).await?;
-            if many.contains(&0) && walked[0] != Walked::Never {
-                return Ok(None); // it takes none of them
+            if let (None, Walked::Silent(status)) = (not, walked[0]) {
+                let (none, sign) = ("without any of the requests that may have done it", self.sign);
+                return Err(format!(
+                    "{none} a twin gives no page that {sign} or not, only a {status}: nobody is blamed"
+                )
+                .into());
             }
-            if unsure.is_some() && !walked.last().is_some_and(|w| self.has(*w)) {
-                return Ok(None); // or more than these
+            if not.is_none() && walked[0] != Walked::Never {
+                return Ok(None); // it takes none of them
             }
             enough = many.iter().zip(&walked).find(|(_, w)| self.has(**w)).map_or(enough, |(many, _)| *many);
             not = many.into_iter().take_while(|many| *many < enough).last().or(not);
-            let left = enough - not.map_or(0, |not| not + 1) + 1;
-            say(self.to, format!("{} twins say that it is one of {left}", walked.len()));
         }
     }
 
@@ -778,6 +816,29 @@ impl<C: Cradle> Search<'_, C> {
             None => Walked::Silent(answer.status),
         })
     }
+}
+
+/// So many of them at most, spread evenly, with the first and the last.
+fn thinned(all: Vec<u64>, most: usize) -> Vec<u64> {
+    if all.len() <= most {
+        return all;
+    }
+    (0..most).map(|i| all[i * (all.len() - 1) / (most - 1)]).collect()
+}
+
+/// The last look at a page without the sign, when there is one behind it and the page kept it from there on.
+fn turns(told: &[Option<bool>]) -> Option<usize> {
+    let last = told.iter().rposition(|sign| *sign != Some(true))?;
+    (last + 1 < told.len()).then_some(last)
+}
+
+#[test]
+fn a_twin_is_looked_at_so_often_and_the_last_turn_counts() {
+    assert_eq!(thinned((0..5).collect(), 60), [0, 1, 2, 3, 4]);
+    assert_eq!(thinned((0..1000).collect(), 4), [0, 333, 666, 999]);
+    let (no, yes) = (Some(false), Some(true));
+    assert_eq!(turns(&[no, yes, no, None, yes, yes]), Some(3));
+    assert_eq!((turns(&[yes, yes]), turns(&[no, yes, no]), turns(&[no]), turns(&[])), (None, None, None, None));
 }
 
 /// The question without what a browser adds that has the page already: it wants to see it.

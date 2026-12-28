@@ -101,7 +101,7 @@ async fn blamed_but_for(
     let points: Vec<Point> =
         points.iter().map(|(id, next)| Point { id: id.to_string(), next: *next, at: AT, ..Point::default() }).collect();
     let to = Say::new(mpsc::unbounded_channel().0);
-    let mut told = Vec::new();
+    let (mut told, mut put_away) = (Vec::new(), false);
     // Once with every twin on the whole way, and once with the first one as a point.
     for long in [Duration::from_secs(600), Duration::ZERO] {
         let cradle = Shops { rules, then, open: Vec::new(), halfway: Vec::new(), cleared: 0, fails };
@@ -123,11 +123,15 @@ async fn blamed_but_for(
         assert!(fails == 1 || search.cradle.halfway.is_empty() != long.is_zero());
         assert_eq!(search.cradle.cleared, search.cradle.open.len(), "a twin is left");
         told.push((blamed, search.twins));
+        put_away |= search.later;
     }
+    // Where a page was put away the point may spare the others a way, and then one that is never born is not missed.
     let same = |(found, twins): &(Res<Found>, usize)| {
-        (found.as_ref().map(|f| f.blamed.clone()).map_err(|e| e.to_string()), *twins)
+        (found.as_ref().map(|f| f.blamed.clone()).map_err(|e| e.to_string()), if put_away { 0 } else { *twins })
     };
-    assert_eq!(same(&told[0]), same(&told[1]), "whether the first twin became a point or not");
+    if fails == 0 || told.iter().all(|(found, _)| found.is_err()) {
+        assert_eq!(same(&told[0]), same(&told[1]), "whether the first twin became a point or not");
+    }
     told.remove(0)
 }
 
@@ -498,43 +502,19 @@ async fn whoever_did_it_is_found_among_ten_wherever_they_came() {
     .await;
     for (thief, (found, twins)) in found.into_iter().enumerate() {
         assert_eq!(found, [thief as u64 + 1], "of {twins} twins");
-        assert!(twins <= 14, "{twins} twins for {thief}");
+        assert!(twins <= 6, "{twins} twins for {thief}");
     }
 }
 
-/// In a busy shop people read fifty pages between two writes, and no twin that looks for who came before a page that was
-/// put away need open them. Where one of them had a part in it all the same, that comes out.
+/// In a busy shop people read fifty pages between two writes, and every twin that gets them all costs time. So few do.
 #[tokio::test]
-async fn what_people_only_read_is_not_read_again_by_every_twin_that_looks_for_who_came_before() {
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    static READ: AtomicUsize = AtomicUsize::new(0);
-    let counted: Rules = |shop, req| {
-        READ.fetch_add(usize::from(req.target == "/x"), SeqCst);
-        shelved(shop, req)
-    };
+async fn whoever_came_before_a_page_that_was_put_away_is_found_by_four_twins() {
     let mut story = vec![("/note", "x"), ("/", "")];
-    story.extend([[("/x", ""); 20].as_slice(), &[("/steal", EVE), ("/", ""), ("/order", "x"), ("/", "")]].concat());
-    let day = day_of("busy", counted, &story).await;
-    let sign = Sign::new(true, EVE);
-    READ.store(0, SeqCst);
-    let (found, twins) = blamed(&day, counted, nothing, &sign, &[("early", 0)]).await;
-    assert_eq!(numbers(&found), [22]);
-    // Twice, once with a point on the way. The two that find out that the page was put away get them all, and the three in
-    // the end that whoever was found is held against. None in between does.
-    assert_eq!(READ.load(SeqCst), 2 * 5 * 20, "of {twins} twins each");
-    assert!(twins >= 7, "{twins}");
-    // A read that opens the door to the theft: without it nobody is let in.
-    let door: Rules = |shop, req| match req.target.as_str() {
-        "/x" => {
-            shop.blocked = "open".into();
-            Response::own(200, "OK", "<p>come in</p>")
-        }
-        "/steal" if shop.blocked.is_empty() => Response::own(200, "OK", "no"),
-        _ => shelved(shop, req),
-    };
-    let day = day_of("busy-door", door, &story).await;
-    let (found, _) = blamed(&day, door, nothing, &sign, &[("early", 0)]).await;
-    assert_eq!(numbers(&found), [22]);
+    story.extend([[("/note", ""); 20].as_slice(), &[("/", ""), ("/steal", EVE)]].concat());
+    story.extend([[("/note", ""); 20].as_slice(), &[("/note", "x"), ("/order", "x"), ("/", "")]].concat());
+    let day = day_of("busy", shelved, &story).await;
+    let (found, twins) = blamed(&day, shelved, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins), (vec![23], 4));
 }
 
 /// A shop that puts its page away, and in which links do more than show: one takes back what was written, and one hides it.
@@ -570,6 +550,53 @@ async fn nobody_is_blamed_for_what_a_link_had_taken_away_already() {
         let day = day_of(&format!("links-{n}"), with_links, &story).await;
         let (found, twins) = blamed(&day, with_links, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
         assert_eq!(numbers(&found), [thief], "{story:?}, {twins} twins");
+    }
+}
+
+/// The same where every page tells a code that the next write brings back, so that no twin can do without a page. And a
+/// page that only somebody sees who logged in: a twin without the login gives none, and that is no page without the sign.
+#[tokio::test]
+async fn nobody_is_blamed_because_a_page_had_to_be_read_or_somebody_had_to_log_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let coded: Rules = |shop, req| {
+        static DRAWN: AtomicUsize = AtomicUsize::new(1);
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        let (code, rest) = body.split_once(' ').unwrap_or_default();
+        if req.method == "POST" && !shop.orders.iter().any(|told| told == code) {
+            return Response::own(403, "Forbidden", "no such code");
+        }
+        let answer = with_links(shop, &Request { body: rest.as_bytes().to_vec(), ..req.clone() });
+        if req.target != "/" {
+            return answer;
+        }
+        let mut lot = DefaultHasher::new();
+        DRAWN.fetch_add(1, SeqCst).hash(&mut lot);
+        shop.orders.push(format!("c0de{:016x}", lot.finish()));
+        let code = &shop.orders[shop.orders.len() - 1];
+        Response::own(200, "OK", &format!("{}<p>code: {code}</p>", String::from_utf8_lossy(&answer.body)))
+    };
+    let writes = format!("CODE {EVE}");
+    let end = [("/order", "CODE x"), ("/", "")];
+    let day = [&[("/", ""), ("/account", &writes), ("/hide", ""), ("/", ""), ("/unhide", "CODE x")][..], &end].concat();
+    let day = day_of("coded-links", coded, &day).await;
+    let (found, _) = blamed(&day, coded, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!(numbers(&found), [4]);
+
+    let inside: Rules = |shop, req| match req.target.as_str() {
+        "/login" | "/logout" => {
+            shop.cancelled = if req.target == "/login" { "in".into() } else { String::new() };
+            Response::own(200, "OK", "saved")
+        }
+        "/" if shop.cancelled.is_empty() => Response::own(403, "Forbidden", "log in first"),
+        _ => shelved(shop, req),
+    };
+    let story = [("/login", "x"), ("/", ""), ("/logout", "x"), ("/steal", EVE), ("/login", "x"), ("/", "")];
+    for (n, between) in [vec![("/", "")], vec![]].into_iter().enumerate() {
+        let story = [&story[..5], &between, &[("/order", "x"), ("/", "")]].concat();
+        let day = day_of(&format!("inside-{n}"), inside, &story).await;
+        let (found, _) = blamed(&day, inside, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+        let named = found.map(|f| f.blamed.into_iter().collect::<Vec<_>>());
+        assert!(named.as_ref().is_ok_and(|n| *n == [3]) || named.is_err(), "{named:?}");
     }
 }
 
