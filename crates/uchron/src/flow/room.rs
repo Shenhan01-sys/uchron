@@ -124,7 +124,10 @@ impl Exam {
             Ok(Ok((Some(0), said, _))) => json!({"said": said}),
             Ok(Ok((code, _, complains))) => {
                 let last: String = complains.trim().lines().last().unwrap_or("").chars().take(300).collect();
-                json!({"error": format!("it ended with {code:?}: {last}")})
+                json!({"error": match code {
+                    Some(code) => format!("it ended with {code}: {last}"),
+                    None => format!("its machine ended before it did. {last}").trim_end().to_string(),
+                }})
             }
         };
         if let Some((relay, _)) = &room.model {
