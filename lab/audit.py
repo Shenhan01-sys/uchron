@@ -133,10 +133,11 @@ def play(seed):
         told["used"] = audit(tools)
         told["with an agent"] = audit(tools, "--agent", shlex.join([sys.executable, str(LAB / "opinion.py")]))
         heard = [f.read_text() for f in sorted((DATA / "audits").glob("*/*-told.txt"))]
-        # One that ends while it is asked, and one that takes all in its room along.
+        told["three"] = audit(three)
+        # One that ends while it is asked, and one that takes all in its room along. They come behind the longest audit: its
+        # limit of three minutes was written down before there were agents in rooms, for the history that it has here.
         for name, dies in (("the agent died", "cat >/dev/null; kill -9 $$"), ("its room died", "cat >/dev/null; kill -9 -1; kill -9 1; sleep 1")):
             told[name] = audit(tools, "--agent-image", IMAGE, "--agent", f"bash -c '{dies}'")
-        told["three"] = audit(three)
         # And as somebody has it run every night: it finds out by itself what is missing. That is Ubuntu's of today.
         told["by itself"] = audit(None)
         given_away = sorted(s for s in secrets() if any(s in text for text in heard))

@@ -146,6 +146,77 @@ async fn a_code_that_is_the_same_in_either_second_was_drawn_and_not_made_of_one(
     assert!(blamed.contains(&1) && blamed.contains(&3), "{blamed:?}: {against:?}");
 }
 
+/// Three forms behind an attack that only one of the unpatched copies went through. They draw from what they have in
+/// memory, so as luck has it both draw the same for the second in this replay, for the first in the next, and for the third
+/// in either. An order before them has a receipt of the second, which the front page tells.
+#[tokio::test]
+async fn codes_that_two_copies_drew_alike_only_once_are_not_held_against_a_good_patch() {
+    fn forms(shop: &mut Shop, req: &Request, closed: bool, salt: &str, from: u64) -> Response {
+        let Some(form) = req.target.strip_prefix("/form/") else {
+            if req.target == "/order" {
+                shop.asked = shop.now as u64;
+            }
+            return quiet(shop, req, closed, salt, 1);
+        };
+        let other = shop.account == EVE && form != "3" && (form == "1") == (shop.asked == TURN as u64);
+        let code = hash(format!("drawn {from} {form} {other} {}", shop.asked).as_bytes());
+        text(&format!("<input name=code value={code:016x}a7>"))
+    }
+    let machine: Rules = |shop, req| forms(shop, req, false, "", 100);
+    let copy: Rules = |shop, req| forms(shop, req, false, "", 0);
+    let closes: Rules = |shop, req| forms(shop, req, true, "", 500);
+    let spoils: Rules = |shop, req| forms(shop, req, true, "spoilt", 500);
+    // The third is known to be drawn by either of the others alone: one was told apart first, and the other later.
+    for (name, forms, patched, tries, good) in [
+        ("luck-once", "123", closes, 1, false),
+        ("luck-good", "123", closes, 9, true),
+        ("luck-first", "13", closes, 9, true),
+        ("luck-second", "23", closes, 9, true),
+        ("luck-never", "3", closes, 9, false),
+        ("luck-spoilt", "123", spoils, 9, false),
+    ] {
+        let (day, mut there) = (Day::new(name), Shop { now: TURN as i64 - 1, ..Shop::default() });
+        let mut seen = |no: u64, at: f64, until: f64, target: &str, body: &str| {
+            day.asks_at(no, at, target, body, target == "/steal");
+            let method = if body.is_empty() { "GET" } else { "POST" };
+            day.journal.answer(no, Some(until), 0.0, &machine(&mut there, &request(method, target)), None);
+        };
+        seen(0, TURN - 0.6, TURN - 0.59, "/", "");
+        seen(1, TURN - 0.02, TURN + 0.03, "/order", "x");
+        seen(2, TURN + 0.2, TURN + 0.21, "/steal", "x");
+        for (no, form) in (3..).zip(forms.chars()) {
+            let at = TURN + no as f64 / 10.0;
+            seen(no, at, at + 0.01, &format!("/form/{form}"), "");
+        }
+        let last = 3 + forms.len() as u64;
+        seen(last, TURN + 0.8, TURN + 0.81, "/", "");
+        let (against, blamed, replays) = examined_day(&day, [copy, patched], tries).await;
+        assert_eq!((against.is_empty(), replays), (good, tries.min(2)), "{name}: {against:?}");
+        assert!(name != "luck-spoilt" || blamed == [last], "{name}: {blamed:?}");
+    }
+}
+
+/// One that looks at the clock twice, on both sides of the turn, makes a receipt that no copy with a held clock makes in
+/// either second. Every second was tried then, and still it was not drawn.
+#[tokio::test]
+async fn a_receipt_of_two_seconds_is_not_taken_for_drawn() {
+    let machine: Rules = |shop, req| quiet(shop, req, false, "both", 1);
+    let copy: Rules = |shop, req| quiet(shop, req, false, "", 1);
+    let spoils: Rules = |shop, req| quiet(shop, req, true, "spoilt", 1);
+    let (day, mut there) = (Day::new("two-seconds"), Shop { now: TURN as i64 - 1, ..Shop::default() });
+    let mut seen = |no: u64, at: f64, until: f64, target: &str, body: &str| {
+        day.asks_at(no, at, target, body, target == "/steal");
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        day.journal.answer(no, Some(until), 0.0, &machine(&mut there, &request(method, target)), None);
+    };
+    seen(0, TURN - 0.6, TURN - 0.59, "/", "");
+    seen(1, TURN - 0.02, TURN + 0.03, "/order", "x");
+    seen(2, TURN + 0.2, TURN + 0.21, "/", "");
+    seen(3, TURN + 0.3, TURN + 0.31, "/steal", "x");
+    let (against, _, replays) = examined_day(&day, [copy, spoils], 9).await;
+    assert!(against.len() == 1 && against[0].contains("another code") && replays == 2, "{replays}: {against:?}");
+}
+
 /// Receipts of the time that only the front page tells: of the second, or of the minute with a `per` of 60.
 fn quiet(shop: &mut Shop, req: &Request, closed: bool, salt: &str, per: i64) -> Response {
     match (req.target.as_str(), req.method.as_str()) {

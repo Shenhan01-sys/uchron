@@ -280,6 +280,8 @@ pub struct Shown {
     paired: AtomicBool,
     /// The original's codes for which the witness told others, since a second turned in the middle of a write.
     made: Slot<HashMap<Vec<u8>, Made>>,
+    /// Those of them for which the other unpatched twin told a third one, as hashes.
+    apart: Slot<HashSet<u64>>,
     /// The labels of codes that are drawn anew, and the kinds of page: no second had turned yet, or no attack was spared,
     /// and still they were others. A program that draws from its memory goes on alike in two copies of it, now and then.
     drawn: Slot<HashMap<Vec<u8>, HashSet<String>>>,
@@ -298,12 +300,13 @@ struct Over {
     until: i64,
 }
 
-/// What both unpatched twins of a replay told alike in place of the original's codes, and in which second they did each
-/// write in the middle of which one had turned.
+/// What both unpatched twins of a replay told alike in place of the original's codes, for which of them each told another,
+/// as hashes, and in which second they did each write in the middle of which one had turned.
 #[derive(Clone, Default)]
 pub struct Heard {
     turned: BTreeMap<u64, Over>,
     codes: HashMap<Vec<u8>, Vec<u8>>,
+    apart: HashSet<u64>,
 }
 
 /// What the witness told in place of a code, and first at which request. When the other unpatched twin tells the same, the
@@ -417,7 +420,8 @@ impl Shown {
     /// What the next replay should know of this one.
     pub fn heard(&self) -> Heard {
         let by_both = |(was, m): (&Vec<u8>, &Made)| m.by_both.then(|| (was.clone(), m.now.clone()));
-        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect() }
+        let apart = self.apart.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Heard { turned: self.turned().clone(), codes: self.made().iter().filter_map(by_both).collect(), apart }
     }
 
     fn turned(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Over>> {
@@ -440,6 +444,28 @@ impl Shown {
                 && (over.from..=over.until).all(|second| second == over.at || tried(no, second))
         };
         same && writes.peek().is_some() && writes.all(everywhere)
+    }
+
+    /// Whether this code was drawn, for the two that nobody patched told the same in its place in one replay, and in another
+    /// each its own. Two copies of a program that draws from its memory go on alike now and then. That they were apart may
+    /// have been the attack's doing, which only one of them went through. So every way has to be tried as well in which the
+    /// seconds of the writes can fall that it may be made of. One of these is the machine's, and gave another code, too.
+    fn told_both_ways(&self, was: &[u8], m: &Made, apart: bool) -> bool {
+        let of = hash(was);
+        let (once_apart, once_alike) = (|h: &Heard| h.apart.contains(&of), |h: &Heard| h.codes.contains_key(was));
+        if !(if apart { self.before.iter().any(once_alike) } else { self.before.iter().any(once_apart) }) {
+            return false;
+        }
+        let turned = self.turned();
+        let ways = turned.range(..m.behind).try_fold(1_i64, |ways, (_, over)| {
+            let seconds = over.until.saturating_sub(over.from).saturating_add(1);
+            ways.checked_mul(seconds).filter(|ways| *ways <= SECONDS)
+        });
+        let way =
+            |all: &BTreeMap<u64, Over>| all.range(..m.behind).map(|(no, over)| (*no, over.at)).collect::<Vec<_>>();
+        let others = self.before.iter().filter(|h| once_apart(h) || once_alike(h));
+        let tried: HashSet<Vec<(u64, i64)>> = others.map(|h| way(&h.turned)).chain([way(&turned)]).collect();
+        ways.is_some_and(|ways| ways > 1 && tried.len() as i64 == ways)
     }
 
     /// How far the witness is, and how far the patched twin.
@@ -468,10 +494,16 @@ impl Shown {
 
     /// The codes that both unpatched twins made alike, and otherwise than the original, and that are not drawn.
     fn made_by_both<T>(&self, wanted: impl Fn(&Vec<u8>, &Made) -> Option<T>) -> Vec<T> {
-        let drawn =
-            |was: &[u8], m: &Made| self.is_drawn(&m.label, &report::kind(&m.target)) || self.of_no_second(was, m);
+        let made = self.made();
+        let place = |m: &Made| (m.label.clone(), report::kind(&m.target));
+        let by_luck = |(was, m): &(&Vec<u8>, &Made)| m.by_both && self.told_both_ways(was, m, false);
+        let lucky: HashSet<(Vec<u8>, String)> = made.iter().filter(by_luck).map(|(_, m)| place(m)).collect();
+        let drawn = |was: &[u8], m: &Made| {
+            let label = || lucky.contains(&place(m)) || self.is_drawn(&m.label, &report::kind(&m.target));
+            label() || self.of_no_second(was, m)
+        };
         let of_a_second = |(was, m): &(&Vec<u8>, &Made)| m.by_both && !drawn(was, m);
-        self.made().iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
+        made.iter().filter(of_a_second).filter_map(|(was, m)| wanted(was, m)).collect()
     }
 
     /// Whether the codes behind this label are drawn, and not made of a second: on this kind of page, or on so many that it
@@ -1255,8 +1287,9 @@ impl Twin {
             match made.get_mut(was) {
                 Some(m) if m.now == *now => m.by_both = true,
                 Some(_) => {
-                    made.remove(was);
-                    if self.spared.is_empty() {
+                    let gone = made.remove(was);
+                    shown.apart.lock().unwrap_or_else(|e| e.into_inner()).insert(hash(was));
+                    if self.spared.is_empty() || gone.is_some_and(|m| shown.told_both_ways(was, &m, true)) {
                         drawn(label);
                     }
                 }
@@ -3288,6 +3321,7 @@ mod tests {
         let heard = |turned: &[(u64, i64)], now: &str| Heard {
             turned: turned.iter().map(over).collect(),
             codes: HashMap::from([(b"was".to_vec(), now.into())]),
+            ..Heard::default()
         };
         let of_none = |before: &[Heard], turned: &[(u64, i64)]| {
             let (shown, target) = (Shown::after(0, before), "/".to_string());
@@ -3303,6 +3337,54 @@ mod tests {
         assert!(of_none(&[first.clone(), moved], &[(1, 11), (3, 20)]));
         assert!(!of_none(&[first, heard(&[(1, 10), (3, 21)], "other")], &[(1, 11), (3, 20)]), "it was another once");
         assert!(!of_none(&[heard(&[], "now")], &[]), "no write is the reason, so none can be ruled out");
+    }
+
+    #[test]
+    fn a_code_was_drawn_when_two_copies_told_it_apart_once_and_no_second_gives_the_machines() {
+        let over = |(no, at): &(u64, i64)| (*no, Over { at: *at, from: at / 10 * 10, until: at / 10 * 10 + 1 });
+        let heard = |turned: &[(u64, i64)], alike: bool| Heard {
+            turned: turned.iter().map(over).collect(),
+            codes: alike.then(|| (b"was".to_vec(), b"then".to_vec())).into_iter().collect(),
+            apart: (!alike).then(|| hash(b"was")).into_iter().collect(),
+        };
+        let told = |before: &[Heard], turned: &[(u64, i64)], apart: bool| {
+            let (shown, target) = (Shown::after(0, before), "/".to_string());
+            shown.turned().extend(turned.iter().map(over));
+            let made =
+                Made { now: b"now".to_vec(), label: vec![], no: 5, behind: 6, target, marks: vec![], by_both: true };
+            shown.told_both_ways(b"was", &made, apart)
+        };
+        let drawn = |before: &[Heard], turned: &[(u64, i64)]| told(before, turned, false);
+        assert!(drawn(&[heard(&[(3, 20)], false)], &[(3, 21)]));
+        assert!(drawn(&[heard(&[(3, 20), (9, 30)], false)], &[(3, 21), (9, 30)]), "what comes later does not count");
+        assert!(
+            !drawn(&[heard(&[(3, 20)], true)], &[(3, 21)]),
+            "they always told the same, so it may be of two seconds"
+        );
+        assert!(told(&[heard(&[(3, 20)], true)], &[(3, 21)], true), "the other way round it is the same");
+        assert!(!told(&[heard(&[(3, 20)], false)], &[(3, 21)], true), "always apart is what the attack may do");
+        assert!(!drawn(&[heard(&[(3, 20)], false)], &[(3, 20)]), "the other second was not tried");
+        assert!(!drawn(&[Heard::default()], &[(3, 21)]), "nobody asked for it then");
+        assert!(!drawn(&[heard(&[], false)], &[]), "no second turned");
+        // Two writes fall into their seconds in four ways, and the machine's may be the one that is left.
+        let (one, other, third) =
+            (heard(&[(1, 10), (3, 20)], false), heard(&[(1, 11), (3, 20)], true), [(1, 10), (3, 21)]);
+        assert!(!drawn(&[one.clone(), other.clone()], &third));
+        assert!(drawn(&[one, other, heard(&[(1, 11), (3, 21)], true)], &third));
+        let never =
+            Heard { turned: BTreeMap::from([(3, Over { at: 20, from: 20, until: i64::MAX })]), ..heard(&[], false) };
+        let shown = Shown::after(0, std::slice::from_ref(&never));
+        shown.turned().extend(never.turned);
+        let made = Made {
+            now: b"now".to_vec(),
+            label: vec![],
+            no: 5,
+            behind: 6,
+            target: "/".into(),
+            marks: vec![],
+            by_both: true,
+        };
+        assert!(!shown.told_both_ways(b"was", &made, false), "nobody knows when it ended");
     }
 
     #[tokio::test]
