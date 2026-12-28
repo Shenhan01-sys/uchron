@@ -78,6 +78,7 @@ pub(super) async fn but_for<T, F: Future<Output = String>>(
         }
     };
     tokio::select! {
+        biased; // the work first: it may be about to say that this is the last moment
         done = work => done,
         why = watch => Err(why.into()),
     }
