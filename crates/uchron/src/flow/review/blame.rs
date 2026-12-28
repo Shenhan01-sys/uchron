@@ -611,6 +611,75 @@ async fn nobody_is_blamed_because_a_page_had_to_be_read_or_somebody_had_to_log_i
     }
 }
 
+/// The page was put away before the first twin's way began, so it is an old one until somebody orders.
+fn put_away_already(shop: &mut Shop, _: &str) {
+    (shop.kept, shop.kept_at) = (Some(String::new()), AT as i64);
+}
+
+/// Somebody broke in before the last clean page, which was an old one, and the owner closed and opened the shop after that.
+/// Whether the first twin became a point there or not must not matter: what it had by then is not the owner's doing. The same
+/// for a link, which writes nothing that anybody could tell.
+#[tokio::test]
+async fn nobody_is_blamed_for_opening_what_was_broken_into_before_the_last_clean_page() {
+    let (look, note, order) = (("/", ""), ("/note", "x"), ("/order", "x"));
+    let (steal, close, open) = (("/steal", EVE), ("/hide", "x"), ("/unhide", "x"));
+    let stories = [
+        ("closed", vec![look, look, steal, look, close, open, order, look], 2),
+        ("closed-busy", vec![look, note, look, steal, note, look, note, close, note, open, order, look], 3),
+        ("not-closed", vec![look, look, steal, look, note, note, order, look], 2),
+        ("clean-before", vec![look, look, steal, close, note, open, order, look], 2),
+        ("link", vec![look, look, (LINK, ""), close, note, open, order, look], 2),
+        ("link-among-reads", vec![look, note, ("/x", ""), (LINK, ""), ("/x", ""), close, note, open, order, look], 3),
+    ];
+    for (name, story, thief) in stories {
+        let day = day_of(&format!("opened-{name}"), with_links, &story).await;
+        for then in [nothing, put_away_already] {
+            let (found, twins) = blamed(&day, with_links, then, &Sign::new(true, EVE), &[("early", 0)]).await;
+            assert_eq!(numbers(&found), [thief], "{name}, {twins} twins");
+        }
+    }
+}
+
+/// One twin is asked around sixty writes and no more. Among more of them those behind the last clean page come first, and
+/// whoever came before that is found all the same, with every read, however many writes came after.
+#[tokio::test]
+async fn whoever_did_it_is_found_among_more_writes_than_one_twin_can_be_asked_about() {
+    let (look, note, end) = (("/", ""), ("/note", "x"), [("/order", "x"), ("/", "")]);
+    let behind = [&[look][..], &[note; 90], &[look, note, ("/steal", EVE), note], &end].concat();
+    let day = day_of("hundred", shelved, &behind).await;
+    let (found, twins) = blamed(&day, shelved, nothing, &Sign::new(true, EVE), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), twins), (vec![93], 6), "and it takes no more twins");
+    let notes = 63;
+    for (name, taken, back) in [("taken", "/undo", ("/steal", EVE)), ("hidden", "/hide", ("/unhide", "x"))] {
+        let mut story = vec![look, ("/account", EVE), (taken, ""), look, back, look];
+        story.extend([note, ("/x", "")].repeat(notes));
+        story.extend(end);
+        let day = day_of(&format!("many-{name}"), with_links, &story).await;
+        let (found, twins) = blamed(&day, with_links, put_away_already, &Sign::new(true, EVE), &[("early", 0)]).await;
+        assert_eq!(numbers(&found), [4], "{name}, {twins} twins");
+    }
+}
+
+/// What ends within a day is over by itself in the twin that is asked a day later, so none can tell who ended it before. Then
+/// the one who had the page made anew is named, and it is said that it would have come to that anyway.
+#[tokio::test]
+async fn where_the_day_alone_would_have_brought_it_that_is_said() {
+    let sale: Rules = |shop, req| match req.target.as_str() {
+        "/" if shop.now >= AT as i64 + 40_000 => page("1.0", "nothing", 0),
+        "/hide" => with_links(shop, req),
+        "/" if shop.kept.is_none() => {
+            shop.kept = Some(if shop.blocked.is_empty() { "SALE" } else { "nothing" }.into());
+            page("1.0", shop.kept.as_deref().unwrap_or_default(), 0)
+        }
+        "/" => page("1.0", shop.kept.as_deref().unwrap_or_default(), 0),
+        _ => shelved(shop, req),
+    };
+    let story = [("/", ""), ("/", ""), ("/note", "x"), ("/hide", "x"), ("/note", "x"), ("/order", "x"), ("/", "")];
+    let day = day_of("tonight", sale, &story).await;
+    let (found, _) = blamed(&day, sale, nothing, &Sign::new(false, "SALE"), &[("early", 0)]).await;
+    assert_eq!((numbers(&found), found.unwrap().anyway), (vec![5], true));
+}
+
 /// What is over on a certain day is not over yet in a twin that is asked what the page is like a day later, and somebody who
 /// closes the shop and opens it again did not do what the thief did before that. Whether the page is put away or not must
 /// not matter.

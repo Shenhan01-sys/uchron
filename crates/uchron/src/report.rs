@@ -484,7 +484,9 @@ pub fn blamed(r: &Value) -> String {
         let (at, target) = (shown(b["at"].as_f64().unwrap_or(0.0)), short(&word(&b["target"]), WIDE));
         format!("{:>8}  {at}  {}  {} {target}", b["no"], b["status"], word(&b["method"]))
     }));
+    let anyway = r["anyway"] == true;
     let (who, them) = match all.len() {
+        1 if anyway => ("This request brought it to light".to_string(), "it"),
         1 => ("This request did it".to_string(), "it"),
         n => (format!("Each of these {n} did it by itself"), "them"),
     };
@@ -496,6 +498,9 @@ pub fn blamed(r: &Value) -> String {
     };
     let without = match r["more"] == true {
         true => format!("There may be more: a twin without {them} came to the same"),
+        false if anyway => format!(
+            "A twin without {them} came to the same a day later, so somebody before that may have done it, or time alone"
+        ),
         false => format!("A twin without {them} never came to that"),
     };
     out.extend([String::new(), format!("{who}{among}. {without}.")]);
@@ -1038,6 +1043,11 @@ mod tests {
         ] {
             assert!(said.contains(part), "{part} is missing:\n{said}");
         }
+        r["anyway"] = json!(true);
+        let light = blamed(&r);
+        assert!(light.contains("brought it to light, among 2") && light.contains("or time alone"), "{light}");
+        assert!(!light.contains("did it,") && !light.contains("never came"), "{light}");
+        r["anyway"] = json!(false);
         assert!(!said.contains("one visitor") && !said.contains("left out") && !said.contains("came to light"));
         r["put_away"] = json!(true);
         assert!(blamed(&r).contains("came to light only later"));
