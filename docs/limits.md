@@ -56,15 +56,15 @@
 - **Tell every number apart where rows change places.** What an application tells late, or other every time, is known by
   what stands beside it in its row: words, numbers such as `#1042`, and what its tags hold, such as a picture. Five things
   can still hide a number that a patch gets wrong, for a moment or for good. Numbers in a row with neither a word nor a
-  sign, `2 5 0`, are only known by their order. Where many rows give their number one name, as in `ana seen 7 times`, and
-  one of them is drawn anew each time, all of them may be taken for such. A name that comes more than one box behind its
-  number, as in a card with many lines, is not looked for so far away. Where rows come and go, one may stand just where
-  another stood, above all when they are known by a short number, `#12`, or by nothing that stands right beside. And where
-  rows change places on a page that also shows a small number drawn anew each time, a wrong number may be just the one that
-  the other had, so that the page has the same words as before. It errs the other way as well: where a list is in another
-  order every time, and a number in it or right below it is told before its name, `7 online`, a good patch may be refused,
-  and somebody has to read it. So may one of an application with a sentence drawn by lot on its page, such as a tip of the
-  day: words are not numbers, and nothing tells that the next one belongs there.
+  sign, `2 5 0`, are only known by their order. Where many rows give their number one name, as in `ana seen 7 times` or `7
+  visits by ana`, and one of them is drawn anew each time, all of them may be taken for such. A name that comes more than
+  one box behind its number, as in a card with many lines, is not looked for so far away. Where rows come and go, one may
+  stand just where another stood, above all when they are known by a short number, `#12`, or by nothing that stands right
+  beside. And where rows change places on a page that also shows a small number drawn anew each time, a wrong number may be
+  just the one that the other had, so that the page has the same words as before. It errs the other way as well: where a
+  list is in another order every time, and a number in it or right below it is told before its name, `7 online`, a good
+  patch may be refused, and somebody has to read it. So may one of an application with a sentence drawn by lot on its page,
+  such as a tip of the day: words are not numbers, and nothing tells that the next one belongs there.
 - **Rehearse without room.** All machines of a cluster write into one pool. When that is full, the writes of every machine
   wait, the one with your visitors too. So nothing is started without room, and a rehearsal, an audit, a patch or an agent
   whose twins are about to fill the pool is ended, and they are cleared away. It goes by how fast the pool fills, so with little

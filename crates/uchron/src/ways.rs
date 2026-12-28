@@ -93,41 +93,51 @@ fn named(d: &Diff) -> bool {
     d.habit.as_ref().is_some_and(|(_, shape)| shape.iter().any(u8::is_ascii_alphabetic))
 }
 
-/// Whether a number that changed is known by nothing but its place in a row of them, as in `Load: 2 5 0`: no word stands
-/// between it and the one before it, or after it. A row in which only one changed is none.
-fn in_a_row(diffs: &[Diff], d: &Diff) -> bool {
-    let label = |d: &Diff| d.habit.as_ref().map(|(label, _)| label.clone()).unwrap_or_default();
-    let follows = |a: &Diff, b: &Diff| {
-        let (a, b) = (label(a), label(b));
-        b.len() > a.len() && b.starts_with(&a) && b.ends_with(b"#")
-    };
-    let bare = |d: &Diff| d.habit.is_some() && !named(d);
-    bare(d) && diffs.iter().any(|o| bare(o) && (follows(d, o) || follows(o, d)))
+/// Whether nothing is written on to a number and no word follows it.
+fn bare(d: &Diff) -> bool {
+    d.habit.is_some() && !named(d)
+}
+
+fn label(d: &Diff) -> &[u8] {
+    d.habit.as_ref().map_or(&[], |(label, _)| label)
+}
+
+/// The labels of the numbers that are known by nothing but their place in a row of them, as in `Load: 2 5 0`: no word stands
+/// between such a one and the one before it, or after it. A row in which only one changed is none.
+fn in_rows(diffs: &[Diff]) -> HashSet<&[u8]> {
+    let labels: HashSet<&[u8]> = diffs.iter().filter(|d| bare(d)).map(label).collect();
+    let mut found = HashSet::new();
+    for after in labels.iter().filter(|label| label.ends_with(b"#")) {
+        for before in (1..after.len()).filter_map(|n| labels.get(&after[..n])) {
+            found.extend([*before, *after]);
+        }
+    }
+    found
 }
 
 /// Whether everything stands where it stood, so that a number that is another one now is the same one. When a word is gone
 /// in one place and there in another, or a number of a row, things may have changed places. So they have when a long number
 /// did that, for rows are known by such, as in `#1042: 2 items`, and small ones meet by chance.
-fn in_order(diffs: &[Diff], moved: &[Diff]) -> bool {
+fn in_order(diffs: &[Diff], moved: &[Diff], rows: &HashSet<&[u8]>) -> bool {
     const LONG: usize = 3;
     let of = |part: fn(&Diff) -> &String| -> HashSet<Vec<u8>> {
-        let loose = diffs.iter().filter(|d| d.habit.is_none() || part(d).len() >= LONG || in_a_row(diffs, d));
+        let loose =
+            diffs.iter().filter(|d| d.habit.is_none() || part(d).len() >= LONG || bare(d) && rows.contains(label(d)));
         loose.flat_map(|d| compare::words(part(d).as_bytes())).filter(|w| !blank(w)).map(<[u8]>::to_vec).collect()
     };
     moved.is_empty() && of(|d| &d.was).is_disjoint(&of(|d| &d.now))
 }
 
-/// Whether a number that changed between two pages is known by what it goes by, whatever else changed places there: it
-/// stands between the same words in both, and no other number that changed does.
-fn known_by_name(diffs: &[Diff], d: &Diff) -> bool {
-    d.stays.in_place && !in_a_row(diffs, d) && diffs.iter().filter(|o| o.habit == d.habit).count() == 1
-}
-
-/// The numbers that changed between two pages, those first of which it is certain what they go by.
+/// The numbers that changed between two pages, those first of which it is certain what they go by: when everything stands
+/// where it stood, or, whatever else changed places, when a number stands between the same words in both and no other one
+/// that changed does.
 fn certain(diffs: Vec<Diff>) -> (Vec<Diff>, Vec<Diff>) {
     let (changed, moved) = apart(diffs.clone());
-    let all = in_order(&diffs, &moved);
-    changed.into_iter().filter(|d| d.habit.is_some()).partition(|d| all || known_by_name(&diffs, d))
+    let (rows, mut named_so) = (in_rows(&diffs), HashMap::<_, usize>::new());
+    diffs.iter().for_each(|d| *named_so.entry(&d.habit).or_default() += 1);
+    let known = |d: &Diff| d.stays.in_place && !(bare(d) && rows.contains(label(d))) && named_so[&d.habit] == 1;
+    let all = in_order(&diffs, &moved, &rows);
+    changed.into_iter().filter(|d| d.habit.is_some()).partition(|d| all || known(d))
 }
 
 /// The numbers of which it is certain that they go by a name whose number is drawn anew, although many rows share that name
@@ -145,16 +155,23 @@ fn drawn_anew(diffs: &[Diff]) -> Vec<Diff> {
     if names.values().any(|n| *n != 0) {
         return Vec::new();
     }
-    let told = |d: &Diff, number: &str| compare::words(d.was.as_bytes()).contains(&number.as_bytes());
-    let less = |d: &Diff| balance.get(d.was.as_bytes()).is_some_and(|n| *n > 0);
-    let given_up =
-        |d: &&Diff| d.stays.named && diffs.iter().all(|o| if o.habit == d.habit { less(o) } else { !told(o, &d.was) });
+    // By what name each word was told, or none when by several, and the names whose numbers are all told less often.
+    let mut told: HashMap<&[u8], Option<&Habit>> = HashMap::new();
+    let mut drawn: HashMap<&Habit, bool> = HashMap::new();
+    for d in diffs {
+        for word in compare::words(d.was.as_bytes()) {
+            let by = told.entry(word).or_insert(d.habit.as_ref());
+            *by = by.filter(|name| Some(*name) == d.habit.as_ref());
+        }
+        if let Some(name) = &d.habit {
+            *drawn.entry(name).or_insert(true) &= balance.get(d.was.as_bytes()).is_some_and(|n| *n > 0);
+        }
+    }
+    let given_up = |d: &&Diff| {
+        let one_name = told.get(d.was.as_bytes()).is_some_and(|by| by.is_some());
+        d.stays.named && one_name && d.habit.as_ref().is_some_and(|name| drawn[name])
+    };
     diffs.iter().filter(given_up).cloned().collect()
-}
-
-/// In how many places a page changed just so.
-fn places(diffs: &[Diff], d: &Diff) -> usize {
-    diffs.iter().filter(|o| (&o.was, &o.now) == (&d.was, &d.now)).count()
 }
 
 /// The numbers that changed between the answers of one twin to one question, each by all that it goes by there. `between`
@@ -168,9 +185,11 @@ pub fn numbers(between: Vec<Vec<Diff>>) -> Vec<Diff> {
     let (mut known, mut open, mut sure) = (Vec::new(), Vec::new(), HashSet::new());
     let just_so = |d: &Diff| d.habit.as_ref().map(|(_, shape)| (pair(d), shape.clone()));
     for diffs in between {
-        let (these, others) = certain(diffs.clone());
+        let mut places: HashMap<Pair, usize> = HashMap::new();
+        diffs.iter().for_each(|d| *places.entry(pair(d)).or_default() += 1);
+        let (these, others) = certain(diffs);
         known.extend(these.into_iter().inspect(|d| sure.extend(just_so(d))));
-        open.extend(others.into_iter().filter(|d| places(&diffs, d) == 1));
+        open.extend(others.into_iter().filter(|d| places[&pair(d)] == 1));
     }
     known.extend(open.into_iter().filter(|d| named(d) && just_so(d).is_some_and(|it| sure.contains(&it))));
     known
@@ -554,6 +573,30 @@ mod tests {
             let bad = between(&page([("ana", 5), ("bob", 7)]), &page([("ana", 0), ("bob", 7)]));
             assert!(!sways.left("/", bad.diffs).is_empty(), "{}", row("ana", 5));
         }
+    }
+
+    #[test]
+    fn a_page_with_many_numbers_takes_no_longer_for_each_of_them() {
+        let page = |turn: usize| {
+            let row = |i: usize| {
+                let name = (i * 7 + turn * 3001) % 20_000;
+                format!(
+                    "<li>of {} seen {} times</li>\nLoad: {} {}\n",
+                    name % 97,
+                    name * turn % 9973,
+                    i * turn % 89,
+                    turn
+                )
+            };
+            format!("<ul>{}</ul>", (0..20_000).map(row).collect::<String>())
+        };
+        let own = between(&page(1), &page(2));
+        assert!(own.diffs.len() > 40_000, "{}", own.diffs.len());
+        let began = std::time::Instant::now();
+        Sways::default().learn("/", &own);
+        numbers(vec![own.diffs]);
+        let soon = if cfg!(debug_assertions) { 20 } else { 2 };
+        assert!(began.elapsed().as_secs() < soon, "{:?}", began.elapsed());
     }
 
     /// What is learned of the numbers in these answers to one question: what each goes by.
