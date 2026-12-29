@@ -1,0 +1,152 @@
+{
+ "kind": "broken",
+ "seed": 878,
+ "requests": 95,
+ "failed": [],
+ "promises": {
+  "promised": 21,
+  "missing": 0,
+  "doubled": 0
+ },
+ "replayed": 39,
+ "changed": [
+  0,
+  9
+ ],
+ "examples": [
+  {
+   "differences": 1,
+   "first": [
+    "status 304",
+    "status 404"
+   ],
+   "method": "GET",
+   "no": 63,
+   "status": [
+    304,
+    404
+   ],
+   "still": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ],
+   "target": "/css/v-a1b2c3/vendor.min.css",
+   "told": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ]
+  },
+  {
+   "differences": 1,
+   "first": [
+    "status 304",
+    "status 404"
+   ],
+   "method": "GET",
+   "no": 69,
+   "status": [
+    304,
+    404
+   ],
+   "still": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ],
+   "target": "/css/v-a1b2c3/print.min.css",
+   "told": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ]
+  },
+  {
+   "differences": 1,
+   "first": [
+    "status 304",
+    "status 404"
+   ],
+   "method": "GET",
+   "no": 71,
+   "status": [
+    304,
+    404
+   ],
+   "still": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ],
+   "target": "/css/v-a1b2c3/light.min.css",
+   "told": [
+    [
+     "status 304",
+     "status 404"
+    ]
+   ]
+  }
+ ],
+ "why": "the patch changed 9 answers that nobody expects: requests 63, 69, 71, 76, 80 and 4 more: nothing swapped",
+ "visitors_waited_ms": null,
+ "undo_waited_ms": null,
+ "slowest_request_s": 0.3086724281311035,
+ "replay_seconds": [
+  0.83082506,
+  2.12331342
+ ],
+ "original_seconds": 0.9110722541809082,
+ "steps": [
+  [
+   0.223,
+   "point pnt_1bfeef88673eeb192b2b holds every request below 60; visitors waited 222 ms for it"
+  ],
+  [
+   0.224,
+   "2 twins are born from pnt_1bfeef88673eeb192b2b, each shut in by itself"
+  ],
+  [
+   1.48,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   11.481,
+   "of 33 requests since the point, 33 are replayed, and 0 with the patch"
+  ],
+  [
+   12.276,
+   "lab-shop-candidate-1 is patched and replays from request 60"
+  ],
+  [
+   14.405,
+   "39 requests replayed: 9 answers of lab-shop-candidate-1 are other than the machine's"
+  ],
+  [
+   16.39,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   16.39,
+   "the patch changed 9 answers that nobody expects: requests 63, 69, 71, 76, 80 and 4 more: nothing swapped"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the patch really changed the file": true,
+  "the control twin answered exactly like the shop": true,
+  "neither twin had a way out": true,
+  "every promise is kept, once": true,
+  "no twin and no disk of one is left behind": true,
+  "the shop itself answers in the end, as free as before": true,
+  "uchron refused the update, exit code 3": true,
+  "the report fits on a screen": true,
+  "no visitor ever met the broken twin": true
+ },
+ "passed": true
+}

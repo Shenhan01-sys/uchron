@@ -1,0 +1,85 @@
+{
+ "kind": "attack",
+ "seed": 877,
+ "requests": 123,
+ "failed": [],
+ "promises": {
+  "promised": 31,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "empty": "the attack is answered as it was then, so the hole is still open: request 57; the attack's work still shows in requests 58 and 70: nothing swapped",
+  "only says no": "the attack's work still shows in requests 58, 70 and 84: nothing swapped",
+  "breaks the pages": "the patch changed 19 answers that nobody expects: requests 46, 51, 54, 59, 65 and 14 more: nothing swapped",
+  "right": "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+ },
+ "seconds": [
+  5.622528552,
+  6.967379016,
+  8.077009671,
+  5.418132971
+ ],
+ "replayed": [
+  37,
+  44,
+  62,
+  89
+ ],
+ "visitors_waited_ms": 13.082158,
+ "undone": [
+  0,
+  0,
+  5,
+  7
+ ],
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_08f102badad936b3ec07, each shut in by itself"
+  ],
+  [
+   1.306,
+   "all twins answer; the patch runs in lab-shop-candidate-4"
+  ],
+  [
+   1.479,
+   "lab-shop-candidate-4 is patched and replays from request 45"
+  ],
+  [
+   5.278,
+   "89 requests replayed: 8 answers of lab-shop-candidate-4 are other than the machine's, and without the attack 7 are other"
+  ],
+  [
+   5.299,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   5.414,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   5.419,
+   "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the attack is found in the journal": true,
+  "J1 an empty patch is refused: the hole is open": true,
+  "J2 one that only says no is refused: its work still shows": true,
+  "J3 one that breaks the pages is refused, and blamed for the style only": true,
+  "J4 the right one goes in, and nobody had to accept anything": true,
+  "J4 what the intruder did never happened": true,
+  "J4 the hole is closed": true,
+  "J4 every promise is kept, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "the control twin answered exactly like the shop, four times": true,
+  "J5 no twin had a way out": true,
+  "J5 no twin reached the machine that answers": true,
+  "J5 only the machine that answers is left": true,
+  "J7 nobody inside the shop has a say over its clock": true,
+  "J6 an attack nobody made is an error, and nothing is born for it": true
+ },
+ "passed": true
+}
