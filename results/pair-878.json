@@ -1,0 +1,144 @@
+{
+ "kind": "pair",
+ "seed": 878,
+ "requests": 250,
+ "failed": [],
+ "promises": {
+  "promised": 69,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "a machine nobody named": "this gate does not take lab-other along, only lab-shop and lab-db: uchron watch --with lab-other would",
+  "breaks the database": "the patch changed 31 answers that nobody expects: requests 50, 52, 54, 55, 56 and 26 more: nothing swapped",
+  "shop reaches nobody": "nothing speaks against the patch; not asked to swap it in",
+  "database reaches nobody": "nothing speaks against the patch; not asked to swap it in",
+  "right": "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo",
+  "index": "swapped: lab-shop-candidate-5 answers now; lab-shop is kept for undo",
+  "after a restart": "nothing speaks against the patch; not asked to swap it in",
+  "after keep": "nothing speaks against the patch; not asked to swap it in",
+  "anew": "nothing speaks against the patch; not asked to swap it in"
+ },
+ "seconds": {
+  "a machine nobody named": null,
+  "breaks the database": 18.145460633,
+  "shop reaches nobody": 2.5316499329999997,
+  "database reaches nobody": 2.581712842,
+  "right": 8.098862821,
+  "index": 2.47830648,
+  "after a restart": 2.767431434,
+  "after keep": 2.877689505,
+  "anew": 10.609172205
+ },
+ "visitors_waited_ms": 76.86074599999999,
+ "waited": [
+  76.86074599999999,
+  19.554108,
+  175.75233500000002
+ ],
+ "patched": {
+  "title": "Take stock on Friday",
+  "kept": {
+   "promised": 43,
+   "missing": 0,
+   "doubled": 0
+  }
+ },
+ "after_undo": {
+  "title": "an intruder was here",
+  "kept": {
+   "promised": 48,
+   "missing": 0,
+   "doubled": 0
+  },
+  "left": []
+ },
+ "index": [
+  false,
+  true
+ ],
+ "listened": {
+  "at first": true,
+  "after the swap": true
+ },
+ "ways": [
+  [
+   [
+    true
+   ],
+   [
+    true
+   ]
+  ],
+  [
+   [
+    true
+   ],
+   [
+    true
+   ]
+  ],
+  [
+   [
+    false
+   ],
+   [
+    false
+   ]
+  ]
+ ],
+ "left": [
+  "lab-db-candidate-5",
+  "lab-shop-candidate-5"
+ ],
+ "alone": "uchron: the journal in /tmp/uchron-lab and its points are of: uchron watch lab-shop --with lab-db. This one is: uchron watch lab-shop. Go on with the same machines, or give this one a folder of its own with --data\n",
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_989b5999100ddacf86d9+pnt_16775d8107ed6eebe403, each shut in by itself"
+  ],
+  [
+   1.492,
+   "all twins answer; the patch runs in lab-shop-candidate-4"
+  ],
+  [
+   1.65,
+   "lab-shop-candidate-4 is patched and replays from request 50"
+  ],
+  [
+   7.8,
+   "125 requests replayed: 17 answers of lab-shop-candidate-4 are other than the machine's, and without the attack 16 are other"
+  ],
+  [
+   7.91,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   8.093,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   8.099,
+   "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed that reached the gate": true,
+  "the hole was used before, and its line to the database is open": true,
+  "M2 every twin was born as a pair, and none had a way out": true,
+  "M2 no twin reached the shop or its database": true,
+  "M4 the witness answered exactly like the shop, every time": true,
+  "M5 a patch that breaks the database is refused": true,
+  "M5 a machine that nobody named is an error, and nothing is born for it": true,
+  "M6 the patch for the shop goes in, and in the database the break-in never happened": true,
+  "M6 every promise is kept, once": true,
+  "M6 both new machines have the ways out of the old ones, which are shut in": true,
+  "M7 undo brings both back, with everything since": true,
+  "M5 the patch for the database goes in, and only there": true,
+  "M4 once the old pair is gone for good, twins of the new one and of the oldest point find each other": true,
+  "who only listens is not left waiting for a database that is gone": true,
+  "a gate that starts again goes on with both, and not with one": true,
+  "nothing is left but the pair that answers": true
+ },
+ "passed": true
+}

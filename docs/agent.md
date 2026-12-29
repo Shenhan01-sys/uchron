@@ -25,8 +25,9 @@ not know the key of virtax: uchron takes `VIRTAX_API_KEY` out of its environment
 While it works nothing can be swapped, whoever asks. Only an undo does not wait: the agent's work is broken off for it. Passwords, keys, cookies and tokens that went through the gate
 become `«secret 2»` before it reads them, always the same number for the same value, so it can still see that the key a
 scanner sends is the one in the settings. (They are learned from the newest 50,000 requests; older ones are known only by
-how they look. The reports on the disk are for you, and in them stands what a patch printed as it was.) What strangers wrote is marked as theirs: an intruder can leave orders for an
-agent in a page's title, and our lab's intruder does. In the end there is a file, everything the agent was told and
+how they look. The reports on the disk are for you, and in them stands what a patch printed as it was.) What strangers wrote is marked as theirs, line by
+line: an intruder can leave orders for an agent in a page's title, or a report that looks like one of uchron's, and our lab's
+intruder does the first. In the end there is a file, everything the agent was told and
 said, and the command by which a person puts the patch in.
 
 ## One that you do not trust
