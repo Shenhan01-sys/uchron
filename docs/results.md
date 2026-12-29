@@ -18,8 +18,8 @@ One goal we had set beforehand was not reached, though no round fails by it. Rep
 came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.00 to 1.07 times as
 fast.
 
-Two points took too long and gave way to visitors, who had waited 4.0 seconds at most. The table below has only the
-points that were taken.
+Two points took too long and gave way to visitors after 4.0 seconds; the longest that anybody waited in those rounds was
+4.2 seconds. The table below has only the points that were taken.
 <!--/series-->
 
 <!--waits-->
