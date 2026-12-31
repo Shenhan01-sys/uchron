@@ -63,10 +63,12 @@ const LAG: Duration = Duration::from_millis(120);
 /// In 83068 the history without the attack told a page in a rare order, and the witness was not asked for that long enough.
 /// In 100595 both copies drew one form's code alike in one replay, and another's in the next. In 149242 only answers to
 /// writes told a rare order, and every page happened to be told as the machine told it.
-/// In 174278 there were 12 news, and 3 a moment before, and the icons tell a 3 and a 12, too.
-const ONCE_WRONG: [u64; 25] = [
+/// In 174278 there were 12 news, and 3 a moment before, and the icons tell a 3 and a 12, too. In 210550 a patch that
+/// tells the front page of the time before went in: one that was read in two halves reads as a whole one from behind the
+/// write, the twins ask for it there, and from there on every page of the time before is the right one.
+const ONCE_WRONG: [u64; 26] = [
     615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943, 47791,
-    55989, 56640, 83068, 100595, 121399, 149242, 174278,
+    55989, 56640, 83068, 100595, 121399, 149242, 174278, 210550,
 ];
 
 struct Dice(u64);
@@ -780,17 +782,18 @@ async fn history(seed: u64) -> Outcome {
     // somebody does the intruder's work once more, nobody can tell by the page which of the two it shows. One that was
     // read in two halves may have stood nowhere, and then the twins are asked for it in every place.
     let once = |i: &usize| acts[*i].1.reads() && company(*i);
-    let mut elsewhere_too = false;
+    let (mut elsewhere_too, mut right_there) = (false, false);
     for i in others().filter(once) {
         // The other reads stay where they were: whoever got an error there has no slip for what they send next.
         let rest: Vec<usize> = order.iter().copied().filter(|o| *o != i).collect();
         let (from, until) = crowd[i].map(|(from, until)| (from as usize, until as usize)).unwrap();
         let writes = |some: &[usize], all: &dyn Fn(usize) -> bool| some.iter().all(|o| acts[*o].1.reads() || all(*o));
         let may = |at: &usize| writes(&rest[..*at], &|w| w < until) && writes(&rest[*at..], &|w| w >= from);
-        let told = |at: usize, patch, attack| {
+        let all_told = |at: usize, patch, attack| {
             let there = [&rest[..at], &[i], &rest[at..]].concat();
-            played(&acts, &there, patch, attack, Some(&was)).0.swap_remove(i)
+            played(&acts, &there, patch, attack, Some(&was)).0
         };
+        let told = |at: usize, patch, attack| all_told(at, patch, attack).swap_remove(i);
         let places: Vec<usize> = (0..=rest.len()).filter(may).collect();
         let (here, elsewhere): (Vec<usize>, Vec<usize>) =
             places.into_iter().partition(|at| told(*at, Patch::Nothing, true)[0] == shown(&was[i]));
@@ -799,6 +802,13 @@ async fn history(seed: u64) -> Outcome {
         if here.iter().any(right) {
             wrong.remove(&(i as u64));
         }
+        // A patch that goes by the page before tells the next ones by where this one stood. When all that people were shown
+        // fits a place from which on it tells everybody the right thing, no answer shows that it is a bad one.
+        right_there |= patch == Patch::Stale
+            && here.iter().any(|at| {
+                let (now, without) = (all_told(*at, patch, true), all_told(*at, Patch::Nothing, false));
+                others().all(|i| now[i] == without[i])
+            });
         let places = if here.is_empty() { elsewhere } else { here };
         if places.into_iter().any(|at| told(at, patch, true) != told(at, Patch::Nothing, false)) {
             maybe.insert(i as u64);
@@ -819,7 +829,7 @@ async fn history(seed: u64) -> Outcome {
         Patch::Lags => pairs().any(|(two, _)| matches!(two, [(_, Act::Add(_)), (_, Act::Count)])),
         _ => renamed || others().any(|i| differ(&i) > 0),
     };
-    let unclear = spoilt && wrong.is_empty();
+    let unclear = spoilt && (wrong.is_empty() || right_there);
     let fine = !spoilt && attack.iter().all(|i| now[*i] != was[*i]);
 
     // And uchron.
