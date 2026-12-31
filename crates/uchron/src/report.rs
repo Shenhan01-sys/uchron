@@ -356,6 +356,11 @@ fn values(tag: &str, out: &mut String) {
     }
 }
 
+/// What an answer tells somebody who reads it.
+pub fn read_as(answer: &Response) -> String {
+    legible(&told(answer))
+}
+
 /// The beginning and the end of a text that is too long, with what is left out between them: what matters on a page often
 /// stands behind a menu.
 fn ends_of(text: &str, most: usize) -> String {
@@ -679,6 +684,10 @@ pub fn text(r: &Value) -> String {
             "  undone   {} the patched twin gave as in the history without the attack",
             count(attack["undone"].as_u64().unwrap_or(0), "answer")
         ));
+    }
+    if let Some(why) = r["restart"]["why"].as_str() {
+        let took = r["restart"]["seconds"].as_f64().map(|s| format!(" It took {s:.0} s")).unwrap_or_default();
+        out.push(format!("  restart  {why}.{took}"));
     }
     for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("  against  {against}"));

@@ -20,7 +20,8 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use virtax::{
-    Arrival, Client, Egress, Ended, Exec, Machine, Net, Point, PointState, RemoveDisks, Typed, UsesService, Written,
+    Arrival, Block, Client, DiskState, Egress, Ended, Exec, Kind, Machine, Net, Phase, Point, PointState, RemoveDisks,
+    Size, Typed, UsesService, Written,
 };
 
 /// How long virtax may take over a point that nobody waits for; over a twin; and over clearing a machine away.
@@ -231,6 +232,73 @@ impl Drop for LooseDisk {
     }
 }
 
+/// A machine that was started from nothing on copies of another one's disks, and where it is.
+pub struct Cold {
+    pub id: String,
+    pub ip: IpAddr,
+}
+
+/// What a cold machine is made of, for as long as somebody waits for it: itself, the copies of the disks and its network,
+/// each by its name. Whoever goes away meanwhile leaves none of them behind.
+pub struct Passes {
+    client: Client,
+    name: String,
+    net: String,
+    over: bool,
+}
+
+impl Passes {
+    /// Clears away what there is of it, and gives how many things that were. What is gone already is no failure.
+    async fn clear(&self) -> Res<usize> {
+        let gone = |done: Res<()>| match done {
+            Err(e) if matches!(e.downcast_ref(), Some(virtax::Error::Missing(_))) => Ok(()),
+            done => done,
+        };
+        let (what, mut were) = (format!("clearing {} away", self.name), 0);
+        for m in within(CLEAR, "the list of machines", self.client.machines().list()).await? {
+            if m.name == self.name {
+                let handle = self.client.machine(m.id);
+                let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
+                gone(within(CLEAR, &what, handle.remove().disks(RemoveDisks::All)).await.map(drop))?;
+                were += 1;
+            }
+        }
+        for disk in within(CLEAR, "the list of disks", self.client.disks().list()).await? {
+            if disk.name == self.name && !disk.frozen {
+                gone(within(CLEAR, &what, self.client.disk(disk.id).remove()).await.map(drop))?;
+                were += 1;
+            }
+        }
+        for n in within(CLEAR, "the list of networks", self.client.networks().list()).await? {
+            if n.name == self.net {
+                gone(within(CLEAR, &what, self.client.network(n.id).remove()).await.map(drop))?;
+                were += 1;
+            }
+        }
+        Ok(were)
+    }
+}
+
+impl Drop for Passes {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        let left = Passes { client: self.client.clone(), name: self.name.clone(), net: self.net.clone(), over: true };
+        tokio::spawn(async move {
+            // What was only being made may come a moment later, so it is looked for until nothing came for a while.
+            let mut calm = 0;
+            for _ in 0..UNHURRIED.as_secs() / 5 {
+                calm = if matches!(left.clear().await, Ok(0)) { calm + 1 } else { 0 };
+                if calm == 3 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+}
+
 impl Virt {
     pub async fn connect(nets: &str) -> Res<Self> {
         let (nets, client) = (format!("{nets}-"), Client::from_env().await?);
@@ -344,9 +412,16 @@ impl Virt {
         kept.map_err(|e| format!("{name} could not be kept: {e}").into())
     }
 
-    /// Clears away the networks of twins that were never born, or are gone.
+    /// Clears away the networks of twins that were never born, or are gone, and disks that were copied for them.
     pub async fn clear_networks(&self, twins: impl Iterator<Item = &String>) {
         let mut names: BTreeSet<String> = twins.cloned().collect();
+        // A copy of a disk that no machine took yet goes by the name of that machine. One of a point is frozen.
+        let Ok(disks) = within(CLEAR, "the list of disks", self.client.disks().list()).await else { return };
+        for disk in disks.into_iter().filter(|disk| !disk.frozen) {
+            if names.contains(&disk.name) && self.client.disk(disk.id).remove().await.is_err() {
+                names.remove(&disk.name); // next time
+            }
+        }
         let Ok(there) = within(CLEAR, "the list of networks", self.client.networks().list()).await else { return };
         for n in there {
             if let Some(name) = n.name.strip_prefix(&self.nets).filter(|name| names.contains(*name)).map(str::to_string)
@@ -679,6 +754,123 @@ impl Virt {
             let _ = self.client.disk(disk.id).remove().await;
         }
         made
+    }
+
+    /// Whether other machines belong to the one that visitors reach.
+    pub fn has_others(&self) -> bool {
+        !self.together.is_empty()
+    }
+
+    /// Holds whatever comes to be under this name, a machine that starts cold with its disks and network, until
+    /// [`Virt::clear_cold`] has cleared it away.
+    pub fn passing_by(&self, name: &str) -> io::Result<Passes> {
+        self.passes(name)?;
+        let net = format!("{}{name}", self.nets);
+        Ok(Passes { client: self.client.clone(), name: name.to_string(), net, over: false })
+    }
+
+    /// Clears such a machine away, also when it was never born. Gives why something of it is still there, when it is.
+    pub async fn clear_cold(&self, mut cold: Passes) -> Option<String> {
+        #[cfg(test)]
+        if let Some(all) = &self.pretended {
+            all.lock().unwrap().retain(|(_, name)| *name != cold.name);
+            cold.over = true;
+            return None;
+        }
+        match cold.clear().await {
+            Ok(_) => {
+                cold.over = true;
+                let _ = self.keep(&cold.name);
+                None
+            }
+            Err(e) => Some(format!("{} is not cleared away yet: {e}", cold.name)), // it is tried again behind us
+        }
+    }
+
+    /// Starts a machine from nothing on copies of this one's disks, as this one would be after its server was turned off
+    /// and on: the same size, command, environment and services, but nothing of what it had in memory. It has a network
+    /// to itself, and can send nothing out.
+    pub async fn cold(&self, like: &str, new: &Passes) -> Res<Cold> {
+        let m = self.runs(like).await?.into_iter().next().ok_or("there is no such machine")?;
+        let inside = m.inside.clone().filter(|_| m.shape.kind == Kind::Oci);
+        let inside = inside.ok_or_else(|| format!("{} is not a machine that runs a command", m.name))?;
+        // A copy of a disk is what a power cut would leave. A server that is started again writes out first what it still
+        // holds for the disk, and a patch that was written a moment ago must not pass for one that is only in memory.
+        match within(CLEAR, "writing out what the disk has not got yet", self.exec(like, "sync", None)).await? {
+            (Some(0), _) => {}
+            (code, said) => return Err(format!("sync ended with {code:?} in {}: {said}", m.name).into()),
+        }
+        let network = within(CLEAR, "a network", self.client.networks().create().name(&new.net)).await?.id;
+        let mut copies = Vec::new();
+        for block in m.shape.blocks() {
+            copies.push(self.copied(block, &new.name).await?);
+        }
+        let (boot, others): (Vec<Block>, Vec<Block>) = copies.into_iter().partition(Block::is_boot);
+        let boot = boot.into_iter().next().ok_or("it has no disk to start from")?.disk;
+        let mut size = Size::new(m.shape.cpus, m.shape.memory);
+        size.most = m.shape.most;
+        let mut made = self.client.machines().create_oci(boot, size).name(&new.name);
+        made = made.net(Net::new(TWIN_NET, network).egress(Egress::Nothing));
+        made = others.into_iter().fold(made, |made, block| made.block(block));
+        made = made.command(inside.run.command).args(inside.run.args);
+        if let Some(folder) = inside.run.workdir {
+            made = made.workdir(folder);
+        }
+        if let Some(user) = inside.run.user {
+            made = made.user(user);
+        }
+        if let Some(when) = inside.run.when_it_ends {
+            made = made.when_it_ends(when);
+        }
+        if let Some(signal) = inside.run.stop_signal {
+            made = made.stop_signal(signal);
+        }
+        // They hold secrets: they are passed on, and told to nobody.
+        made = inside.environment.env.into_iter().fold(made, |made, (name, value)| made.env(name, value));
+        made = inside.environment.env_from.into_iter().fold(made, |made, store| made.env_from(store));
+        made = inside.environment.files.into_iter().fold(made, |made, file| made.file(file));
+        made = inside.services.into_iter().fold(made, |made, service| made.service(service));
+        if let Some(controller) = m.needs.interrupt_controller {
+            made = made.interrupt_controller(controller);
+        }
+        let id = within(TWIN, &format!("the birth of {}", new.name), made).await?.id;
+        let born = within(TWIN, &format!("the start of {}", new.name), self.begins(id)).await?;
+        if let Some(off) = &born.called_off {
+            return Err(format!("{} was not started: {}", new.name, off.why).into());
+        }
+        match self.shut_in(born.id.as_ref()).await? {
+            true => Ok(Cold { ip: address(&born)?, id: born.id.to_string() }),
+            false => Err(format!("virtax reads back a way out for {}, so it is asked nothing", new.name).into()),
+        }
+    }
+
+    /// Waits until a new machine runs, or did. Its command may end as soon as it began, and that such a one answers nobody is
+    /// for whoever asks it to find out.
+    async fn begins(&self, id: virtax::MachineId) -> Res<Machine> {
+        loop {
+            let m = self.client.machine(id.clone()).get().await?;
+            if m.phase == Phase::Running || m.ended.is_some() || m.called_off.is_some() {
+                return Ok(m);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The same block, on a copy of its disk that goes by this name.
+    async fn copied(&self, block: &Block, name: &str) -> Res<Block> {
+        let copy = self.client.disk(block.disk.clone()).copy().name(name).wait();
+        let copy = within(TWIN, "a copy of a twin's disk", copy).await?;
+        if let DiskState::Failed { why } = copy.state {
+            return Err(format!("the disk of a twin could not be copied: {why}").into());
+        }
+        let mut block = block.clone();
+        block.disk = copy.id;
+        Ok(block)
+    }
+
+    /// Whether the machine is there and does not run any more.
+    pub async fn has_stopped(&self, machine: &str) -> bool {
+        self.there(machine).await.is_ok_and(|all| all.iter().any(|m| m.phase.to_string() != "running"))
     }
 
     /// Waits until a machine that just started does what it is told: it is there before anything in it is.
