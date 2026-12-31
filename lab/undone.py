@@ -114,6 +114,8 @@ def play(seed):
         close_gate(gate)
         clear()
     control = second.get("control") or {}
+    # Where the machine that came back told somebody something else, undo keeps the other one and says so.
+    kept_by_undo = {stands.get("current")} if undone.get("undone") and undone.get("otherwise") else set()
     return {
         "the patch goes in, and its number stands with it": first.get("swapped") is True and stands.get("event") == NUMBERS[0]
             and stands.get("previous") == shop and stands.get("undoable") is True and turned_away == 403,
@@ -132,7 +134,7 @@ def play(seed):
         "the patched one lost nothing": still[0] == FIRST and whole(still[1]),
         "an old machine that does not run is told of, and only keep is possible": last.get("swapped") is True and stopped.get("previous") == new
             and stopped.get("undoable") is False and "does not run, so only keep is possible" in said and "error" in no_undo,
-        "keep clears that one away, too": kept_last["exit"] == 0 and end.get("previous") is None and list(left.values()) == [end.get("current")] and whole(at_last),
+        "keep clears that one away, too": kept_last["exit"] == 0 and end.get("previous") is None and set(left.values()) == {end.get("current")} | kept_by_undo and whole(at_last),
     }, {"kind": "undone", "seed": seed, "requests": ledger.requests, "failed": failed[:3], "promises": at_last,
         "why": [r.get("why") or r.get("error") for r in (first, second, broken, refused, last, no_undo)], "control": control.get("changes"),
         "undo": undone.get("error") or undone.get("old"), "identities": [stands, after_undo[1], found_out, no_way_back, settled, stopped, end], "titles": titles,
