@@ -541,7 +541,9 @@ impl Stolen {
     fn clean(&mut self, name: &str, v: &mut Value, of_attack: &BTreeSet<u64>) {
         match v {
             // The names of machines, points and runs are uchron's own.
-            Value::String(_) if matches!(name, "machine" | "point" | "in" | "role" | "event" | "method") => {}
+            Value::String(_) if matches!(name, "machine" | "point" | "in" | "role" | "event") => {}
+            // So is GET, but a visitor may have written anything there.
+            Value::String(s) if name == "method" && s.len() <= "OPTIONS".len() => {}
             Value::String(s) => {
                 let own = matches!(name, "why" | "error" | "against" | "steps" | "left_behind");
                 // Of a long address only the beginning is kept.
