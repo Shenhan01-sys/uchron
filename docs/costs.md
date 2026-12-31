@@ -15,10 +15,11 @@ The journal holds every request and every answer whole, in base64: a third more 
 no point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
 journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a request that is not written down is not
 let in. A body over 16 KiB waits in a file beside the journal until the last of it is there, up to 4 GiB of them
-together, or a quarter of what was free on that disk when uchron began. Then it comes into the memory: those up to 1 MiB
-share 512 MiB, and of larger ones there are sixteen at a time. A page or an ordinary form does not wait. In memory the
-gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An answer is held in memory
-whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
+together, as long as 1 GiB of that disk stays free, or half of what was free when uchron began. One that finds no room
+gets a 503. Then it comes into the memory: those up to 1 MiB share 512 MiB, and of larger ones there are sixteen at a
+time. A page or an ordinary form does not wait. In memory the gate keeps about 80 bytes for each request, and stood at
+25 MB in all after 214,000 of them. An answer is held in memory whole while it passes, up to 64 MiB; a larger one
+becomes a 502, unless `--max-body` allows it.
 
 An exam takes memory for as long as it runs. It keeps the answers that differ, up to 256 MiB of them for each twin, and every
 name that a twin gave to something the application makes up. That grows with the history: in eighteen exams of our lab, over

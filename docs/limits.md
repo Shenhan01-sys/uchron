@@ -121,9 +121,9 @@
 - **Keep a crowd away.** What a visitor announces takes nothing from the others: a long body waits on the journal's disk
   until the last of it is there, and whoever says nothing for 75 seconds is let go. But 4,096 connections at once, or
   fewer where uchron may open fewer files, keep out everybody, however little comes on them. And of bodies that are not
-  there yet the disk holds 4 GiB in all, or a quarter of what was free when uchron began. While somebody really sends
-  that much, everybody else's body over 16 KiB is refused with a 503. Limit connections and slow uploads per visitor in
-  what stands in front of uchron.
+  there yet the disk holds 4 GiB in all, and fewer when it has less than 1 GiB free besides. Whoever has sent that much,
+  and goes on with a letter now and then, has everybody else's body over 16 KiB refused with a 503, for up to 15
+  minutes. Limit connections and slow uploads per visitor in what stands in front of uchron.
 
 The journal holds passwords and customers' data. Only its owner may read it. It lets go of what no point needs any more as
 soon as that is 64 MiB. So with the usual points a busy server's goes back two weeks and a little. On a quiet one, or behind

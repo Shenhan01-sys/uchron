@@ -721,9 +721,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A crowd announces much, sends a little of it, and then nothing. Somebody else has a large file to send.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn whoever_announces_much_and_sends_little_holds_up_nobody() {
+    /// A server that keeps every body it is sent.
+    async fn keeping_server() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (server, kept) = (listener.local_addr().unwrap(), got.clone());
@@ -737,6 +736,34 @@ mod tests {
                 let _ = wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
             }
         });
+        (server, got)
+    }
+
+    /// Two requests on one connection, right behind each other. The first is long and waits to be told to go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_comes_behind_a_long_body_is_the_next_request() {
+        let (server, got) = keeping_server().await;
+        let (_gate, addr, dir) = gate("behind", server).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /a HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 40000\r\n\r\n")
+            .await
+            .unwrap();
+        let mut told = [0; 25];
+        timeout(Duration::from_secs(5), s.read_exact(&mut told)).await.unwrap().unwrap();
+        assert_eq!(&told, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let next = b"POST /b HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 4\r\n\r\nlast";
+        s.write_all(&[&[b'a'; 40_000][..], next].concat()).await.unwrap();
+        let mut answers = String::new();
+        timeout(Duration::from_secs(5), s.read_to_string(&mut answers)).await.unwrap().unwrap();
+        assert_eq!(answers.matches("HTTP/1.1 200").count(), 2, "{answers}");
+        assert!(*got.lock().unwrap() == [vec![b'a'; 40_000], b"last".to_vec()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A crowd announces much, sends a little of it, and then nothing. Somebody else has a large file to send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whoever_announces_much_and_sends_little_holds_up_nobody() {
+        let (server, got) = keeping_server().await;
         let (gate, addr, dir) = gate_with("silent", server, false, 8 << 20).await;
         let mut crowd = Vec::new();
         for n in 0..3 * LARGE_AT_ONCE {
