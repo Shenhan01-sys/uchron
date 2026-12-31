@@ -1960,9 +1960,10 @@ impl Twin {
         let mut all: BTreeMap<u64, Told> = BTreeMap::new();
         let mut seconds: BTreeMap<i64, Vec<&Record>> = BTreeMap::new();
         reads.iter().for_each(|r| seconds.entry(r.t0.floor() as i64).or_default().push(r));
-        // One second of a held clock is right for those that came in it, and no other.
-        for (_, reads) in seconds {
-            let at = reads.iter().map(|r| r.t0).fold(f64::INFINITY, f64::min);
+        // One second of a held clock is right for those that came in it, and no other. It is held well before the end of that
+        // second, or it runs over it, and one twin tells this second and another the next.
+        for (second, reads) in seconds {
+            let at = reads.iter().map(|r| r.t0).fold(second as f64 + 1.0 - TURN, f64::min);
             all.extend(self.ask_at(at, reads, window).await?);
         }
         let mut later: BTreeMap<i64, Vec<&Record>> = BTreeMap::new();
