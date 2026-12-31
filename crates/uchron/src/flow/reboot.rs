@@ -238,12 +238,21 @@ impl Asked {
         }
     }
 
-    /// Whether the patched machine fails a page that the other one gives as ever. To ask who is there is no failure: a patch
+    /// Whether the patched machine asks who is there for a page that the other one gives as ever. That is no failure: a patch
     /// may want a login for a page that had been open, and a restart may have ended all of them.
+    fn asks_who(&self) -> bool {
+        self.instead(|p| matches!(p.status, 401 | 403))
+    }
+
+    /// Whether the patched machine fails a page that the other one gives as ever.
     fn fails(&self) -> bool {
-        let broken = |p: &Response| p.status >= 400 && !matches!(p.status, 401 | 403);
+        self.patched.is_none() && self.instead(|_| true) || self.instead(|p| p.status >= 400) && !self.asks_who()
+    }
+
+    /// Whether the patched machine gave such an answer, or none, for a page that the other one gives as ever.
+    fn instead(&self, such: impl Fn(&Response) -> bool) -> bool {
         let fine = self.witness.as_ref().is_some_and(|w| w.status == self.q.then.status && w.status < 400);
-        self.q.about == About::Page && fine && self.q.now < 400 && self.patched.as_ref().is_none_or(broken)
+        self.q.about == About::Page && fine && self.q.now < 400 && self.patched.as_ref().is_none_or(such)
     }
 
     fn told(&self) -> Value {
@@ -259,8 +268,22 @@ impl Asked {
     }
 }
 
-/// What it comes to, and why, for somebody who has to decide by it.
+/// What it comes to, and why, for somebody who has to decide by it. A server that turns everybody away turns the attack away
+/// as well, so pages that it does not give any more are told.
 fn judge(came: &Came) -> (Outcome, String) {
+    let (outcome, why) = weighed_up(came);
+    let shut: Vec<u64> = came.asked.iter().filter(|a| a.asks_who()).map(|a| a.q.no).collect();
+    if shut.is_empty() || !matches!(outcome, Outcome::Survives | Outcome::Unknown) {
+        return (outcome, why);
+    }
+    let but = format!(
+        "{why}. But it says 401 or 403 to {}, which the unpatched one answers as ever: look whether the patch means that",
+        numbers(&shut)
+    );
+    (outcome, but)
+}
+
+fn weighed_up(came: &Came) -> (Outcome, String) {
     let Some(up) = came.witness else {
         let and = if came.patched.is_some() { ", though the patched one does" } else { "" };
         let why = format!(
@@ -616,6 +639,25 @@ mod tests {
             let (outcome, why) = says(vec![asked(board(now), page(patched, ""), page(witness, ""))]);
             assert_eq!(outcome, Outcome::Unknown, "{now}, {patched}, {witness}: {why}");
         }
+    }
+
+    /// Its files are not its own after the start, say, and it gives nobody anything.
+    #[test]
+    fn a_server_that_turns_everybody_away_is_not_said_to_be_fine_without_a_word_of_it() {
+        let board = |patched| {
+            asked(
+                question(7, About::Page, "/board", page(200, "board"), 200, vec![]),
+                page(patched, ""),
+                page(200, "board"),
+            )
+        };
+        let away = || asked(attack(), page(403, "no"), page(200, "all of the customers: Ana, Bob, Eve"));
+        for patched in [401, 403] {
+            let (outcome, why) = says(vec![away(), board(patched)]);
+            assert_eq!(outcome, Outcome::Survives, "a patch may want a login");
+            assert!(why.contains("401 or 403 to request 7"), "{why}");
+        }
+        assert!(!says(vec![away(), board(200)]).1.contains("401 or 403"));
     }
 
     #[test]

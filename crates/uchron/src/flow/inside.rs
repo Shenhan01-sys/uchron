@@ -549,7 +549,10 @@ mod tests {
         use std::{os::unix::process::CommandExt, process::Command};
         let hidden = std::env::temp_dir().join(format!(".uchron inside {}", std::process::id()));
         std::fs::copy("/bin/sleep", &hidden).unwrap();
-        let mut running = Command::new(&hidden).arg0("x\\n== ports\\n-").arg("60").spawn().unwrap();
+        // Another test may be starting a program, which has the new file open for a moment.
+        let start = || Command::new(&hidden).arg0("x\\n== ports\\n-").arg("60").spawn();
+        let mut running =
+            (0..100).find_map(|_| start().map_err(|_| std::thread::sleep(Duration::from_millis(20))).ok()).unwrap();
         let at = QUESTIONS.find("echo \"== programs\"").unwrap();
         let said = Command::new("sh").args(["-c", &QUESTIONS[at..]]).output().unwrap().stdout;
         running.kill().unwrap();

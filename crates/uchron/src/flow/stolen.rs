@@ -484,7 +484,7 @@ impl Stolen {
     /// a word that uchron uses.
     fn without_in(&mut self, says: &str) -> Option<String> {
         let at = says.find(['"', '('])?;
-        if self.with_keys.is_none() {
+        if self.with_keys.is_none() || !self.unread.is_empty() {
             return Some(format!("{}{ALL_GONE}", &says[..at])); // nobody knows what it holds
         }
         self.without(&says[at..]).map(|rest| format!("{}{rest}", &says[..at]))

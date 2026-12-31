@@ -29,8 +29,8 @@
 - **See everything inside.** That look compares files that changed since the point, by their hash up to 8 MiB and by their
   size above. A file whose content differs in every twin, as a database's and a log's does, tells nothing, and what was
   written into one is not noticed. The twins are asked with their own programs: an intruder who was root before the point,
-  and changed those, can lie. A program that calls itself something else in every twin, and is another file each time, is not
-  told by its name. A log that is first written when an attack is turned away counts as something that the attack left. A
+  and changed those, can lie. A program that is another file in every twin is not told by its name, nor is one that was
+  there anyway, such as a shell, and is told something else each time. A log that is first written when an attack is turned away counts as something that the attack left. A
   machine without `find`, `stat`, `readlink` and `sha256sum` cannot be looked into, and where `find` does not know when a
   file's node changed it goes by a time that `touch` can set. The report says so in both cases.
 - **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take

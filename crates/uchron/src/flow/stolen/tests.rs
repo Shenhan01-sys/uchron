@@ -431,7 +431,7 @@ fn a_report_from_before_there_was_a_list_and_one_whose_list_failed_can_be_read()
 fn of_an_answer_that_was_not_read_to_its_end_nothing_is_told() {
     let key = low(30);
     let report = |no: u64| {
-        json!({"attack": {"requests": [3, 4], "became": [{"no": no, "told": [[format!("DB_PASSWORD={key}"), "no"]],
+        json!({"why": format!("request {no} was told otherwise: \"DB_PASSWORD={key}\""), "attack": {"requests": [3, 4], "became": [{"no": no, "told": [[format!("DB_PASSWORD={key}"), "no"]],
             "example": [format!("DB_PASSWORD={key}"), "no"],
             "both": {"was": format!("the end: DB_PASSWORD={key}"), "now": format!("still {key}"), "like": []}}]}})
     };

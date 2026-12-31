@@ -68,8 +68,7 @@ came through the gate: a cron job, or somebody over SSH. A swap leaves that behi
 first, and you know before.
 
 This only warns, and no patch is refused for it. The gate stays open meanwhile, and in the machine that answers the
-questions are asked with the lowest priority. They read its disk all the same: on a small server, right after such a look,
-a point took up to 1.6 seconds in one round of our lab. An audit, which rehearses many times over, does not look.
+questions are asked with the lowest priority. They read its disk all the same. An audit, which rehearses many times over, does not look.
 
 ## Which keys to change
 
@@ -98,7 +97,7 @@ again. Both machines are asked for a few pages that people opened, and for the a
 |---|---|---|
 | comes up | comes up, and answers the attack as its twin did | the patch survives |
 | comes up | comes up, and answers the attack as the machine did then | the patch is gone, and it is refused |
-| comes up | does not, or fails a page that the other one gives as ever | the server does not come up with this patch, and it is refused |
+| comes up | does not, or fails a page that the other one gives as ever, other than by asking who is there | the server does not come up with this patch, and it is refused |
 | does not | whatever it does | nobody can tell, and nothing is refused for it |
 
 That both of them answer the attack alike is not enough to refuse a patch. Many an application forgets with a restart
