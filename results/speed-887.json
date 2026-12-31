@@ -1,0 +1,123 @@
+{
+ "kind": "speed",
+ "seed": 887,
+ "recording": {
+  "requests": 714,
+  "seconds": 45.4,
+  "per_second": 15.72,
+  "writes": 262
+ },
+ "replays": {
+  "one at a time": {
+   "seconds": 12.0,
+   "control": {
+    "replayed": 714,
+    "changed": 0,
+    "asked_again": 0,
+    "side_by_side": 0,
+    "clock_seconds": 0.197934549,
+    "answer_seconds": 5.351289706,
+    "compare_seconds": 1.842572844,
+    "original_seconds": 5.740906715393066,
+    "slowest_ms": 111.98014
+   },
+   "candidate": {
+    "replayed": 714,
+    "changed": 0,
+    "asked_again": 0,
+    "side_by_side": 0,
+    "clock_seconds": 0.26951907,
+    "answer_seconds": 5.47857911,
+    "compare_seconds": 1.808600815,
+    "original_seconds": 5.740906715393066,
+    "slowest_ms": 238.664858
+   },
+   "error": null
+  },
+  "side by side": {
+   "seconds": 10.97,
+   "control": {
+    "replayed": 714,
+    "changed": 0,
+    "asked_again": 0,
+    "side_by_side": 376,
+    "clock_seconds": 0.082717474,
+    "answer_seconds": 7.82184691,
+    "compare_seconds": 1.896836141,
+    "original_seconds": 5.740906715393066,
+    "slowest_ms": 108.596016
+   },
+   "candidate": {
+    "replayed": 714,
+    "changed": 0,
+    "asked_again": 0,
+    "side_by_side": 376,
+    "clock_seconds": 0.108559301,
+    "answer_seconds": 8.137196303,
+    "compare_seconds": 1.803253721,
+    "original_seconds": 5.740906715393066,
+    "slowest_ms": 270.296686
+   },
+   "error": null
+  }
+ },
+ "live": {
+  "swapped": true,
+  "why": "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo",
+  "per_second": 14.34,
+  "catching_up": 3.58,
+  "visitors_waited_ms": 150.31878600000002,
+  "failed": [],
+  "promises": {
+   "promised": 105,
+   "missing": 0,
+   "doubled": 0
+  },
+  "slowest_request_s": 0.49,
+  "steps": [
+   [
+    0.33,
+    "point pnt_3774ffcaca0e4a96f949 holds every request below 908; visitors waited 329 ms for it"
+   ],
+   [
+    0.331,
+    "2 twins are born from pnt_3774ffcaca0e4a96f949, each shut in by itself"
+   ],
+   [
+    0.677,
+    "all twins answer; the patch runs in lab-shop-candidate-3"
+   ],
+   [
+    10.678,
+    "of 149 requests since the point, 149 are replayed, and 0 with the patch"
+   ],
+   [
+    11.495,
+    "lab-shop-candidate-3 is patched and replays from request 908"
+   ],
+   [
+    15.071,
+    "215 requests replayed: 0 answers of lab-shop-candidate-3 are other than the machine's"
+   ],
+   [
+    15.239,
+    "lab-shop may send nothing out while it waits"
+   ],
+   [
+    15.399,
+    "the twins that are not needed are cleared away"
+   ],
+   [
+    15.4,
+    "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo"
+   ]
+  ]
+ },
+ "checks": {
+  "S1 replaying changes nothing, whichever way": true,
+  "S2 ten requests a second, replayed faster than they came": true,
+  "S3 swapped while busy visitors kept coming, nothing lost": true,
+  "S4 at least 1.3 times faster than one at a time": false
+ },
+ "passed": true
+}

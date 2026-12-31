@@ -83,5 +83,6 @@ once each, and stops with everything as it was when it does not take a write. Wh
 one, somebody has to look, for it is never given the same write twice. What it answers otherwise than visitors were told
 since the swap goes into the journal, and from then on a replay is held against that: it is what this machine did. What
 visitors saw stays there as well, and `blame` and `requests` go by that. So the same patch can go in once more from the
-same point. Where an undo had to be asked twice, what the first one learned is not written down, and such a patch may be
-refused.
+same point. Did somebody try the hole again meanwhile, that worked on the old machine after all, and the patch from
+before is refused until `--attack` names those requests as well. Where an undo had to be asked twice, what the first one
+learned is not written down, and such a patch may be refused.
