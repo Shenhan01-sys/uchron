@@ -105,8 +105,11 @@ The same workflow has 14 more jobs, and each draws 500 histories by lot: an appl
 many ways, somebody who breaks into it, visitors, and one of 20 kinds of patches, good and bad. The answer to each is
 known beforehand. In the last series uchron's was that one **in all 7,000**, none of which a series had drawn before.
 
-One thing it cannot know: a patch that says no and does the intruder's bidding all the same goes in when no visitor asks
-for a page that would show it. That was so in 4 of the 283 histories with such a patch.
+Two things it cannot know. A patch that says no and does the intruder's bidding all the same goes in when no visitor
+asks for a page that would show it. That was so in 4 of the 283 histories with such a patch. And a patch that sometimes
+serves the page of the time before may go in when somebody read that page while somebody else wrote, and all that
+visitors were shown fits an order in which the patch is right. The answer key lets that pass too, so it is not counted
+below. In 5,653 histories made up with such a patch there were 5 of that kind, and uchron let 4 of them in.
 
 It took thirty-seven runs to get there. They drew 250,000 histories, some of them more than once, and in 30 uchron's
 answer was not the known one. Some of these were mistakes of uchron's, such as a good patch refused, and some were in
@@ -198,10 +201,10 @@ no verdict until a point from after the undo was a day old.
 In number 210550, in series 24, a bad patch went in, and we changed what is written down as known, not uchron. The patch
 serves the front page of the time before. One visitor's front page was read half before somebody added a thing and half
 behind that, and what they were shown is, word for word, the whole page from behind it. So a twin is asked for it there.
-From there on, the page of the time before is the right one for everybody who came next, and no answer in that history
-tells such a patch from a good one. In the shop itself it had gone another way, but nobody was shown that. The code from
-before series 23 says the same to that history. So a patch that goes wrong only now and then can go in when nobody in
-the hours replayed met it.
+From there on, the page of the time before is the right one for everybody who came next, and no answer that a visitor
+got tells such a patch from a good one. Uchron could still have known: it asks the witness for such a page in both
+places, and the patched twin only in one. To ask that one twice as well means to change uchron, so it is for a later
+version. The code from before series 23 says the same to that history.
 
 In number 83068 a page tells two things in an order that is rare, and uchron took that for the intruder's work that still showed. A
 good patch could have been refused for the same reason.
