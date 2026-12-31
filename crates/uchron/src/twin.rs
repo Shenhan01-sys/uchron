@@ -92,6 +92,8 @@ const EVERYWHERE: usize = 3;
 const STARTS: Duration = Duration::from_secs(60);
 /// How far back somebody looks for a page to knock with.
 const KNOCKS: u64 = 1000;
+/// How many pages it looks at, for one that is no picture and no style sheet.
+const FACES: usize = 50;
 /// How many requests the witness is ahead when the patched twin is given something to write. What comes right after a
 /// write is then asked right after it: an application that is late with its work would have caught up while the twin
 /// waited for the witness.
@@ -759,6 +761,8 @@ pub struct Twin {
     pub unsteady: BTreeMap<u64, Change>,
     /// Whether the application in a patched twin was seen to answer: until then it is given time to start.
     up: AtomicBool,
+    /// How many requests are asked again right now, for it does not answer them yet.
+    starting: AtomicU64,
     /// The pages that somebody opened, by their kind: the last of each. Only the witness keeps them.
     opened: BTreeMap<String, Record>,
     /// How many reads are replayed at once.
@@ -941,6 +945,7 @@ impl Twin {
             cleared: Sways::default(),
             unsteady: BTreeMap::new(),
             up: AtomicBool::new(false),
+            starting: AtomicU64::new(0),
             opened: BTreeMap::new(),
             at_once: 1,
             next,
@@ -1187,29 +1192,49 @@ impl Twin {
 
     /// Sends a request of the journal. An application that was just patched may still be starting behind a web server
     /// that says so: nobody visits a machine then, so it is asked again until it is up. But no write is sent twice that
-    /// may have been done.
+    /// may have been done. The web server hands out what is only a part of how pages look while nobody is behind it, so
+    /// that says nothing, and whoever was sent before the application was seen to answer is asked again as well.
     async fn deliver(&self, rec: &Record) -> (Response, bool) {
-        let began = Instant::now();
-        loop {
+        let (began, was_up, mut waits) = (Instant::now(), self.up.load(SeqCst), false);
+        let (res, lost) = loop {
             let (res, lost) = self.try_to_send(&rec.request).await;
             let down = matches!(res.status, 502 | 503) && rec.response.status != res.status;
             let done = down && rec.writes && lost;
-            if self.role != "candidate" || self.up.load(Relaxed) || !down || done || began.elapsed() > STARTS {
-                self.up.store(true, Relaxed);
-                return (res, lost);
+            let starts = !was_up || self.starting.load(SeqCst) > 0;
+            if self.role != "candidate" || !starts || !down || done || began.elapsed() > STARTS {
+                break (res, lost);
+            }
+            if !std::mem::replace(&mut waits, true) {
+                self.starting.fetch_add(1, SeqCst);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        if waits {
+            self.starting.fetch_sub(1, SeqCst);
         }
+        if waits || rec.writes || !matches!(res.status, 304 | 502 | 503) && tells_things(&res) {
+            self.up.store(true, SeqCst);
+        }
+        (res, lost)
     }
 
     /// Before a machine that was just patched gets the write `no`, it is asked for a page until it is up: the last one that
     /// somebody asked for before, for that leaves nothing behind which is not there already, or one that is not there.
+    /// Better one that the application makes than what a web server hands out by itself.
     async fn knock(&mut self, no: u64, tail: &Mutex<Tail>) -> io::Result<()> {
         let page = {
             let tail = tail.lock().await;
             let read = |no: &u64| tail.whether(*no, |writes, fate| !writes && fate == Fate::Answered);
-            let page = (no.saturating_sub(KNOCKS)..no).rev().find(read).map(|read| tail.record(read)).transpose()?;
-            let page = page.flatten().map(|page| from_a_stranger(&page.request));
+            let (mut page, mut any) = (None, None);
+            for read in (no.saturating_sub(KNOCKS)..no).rev().filter(read).take(FACES) {
+                let Some(rec) = tail.record(read)? else { continue };
+                if rec.response.status != 304 && tells_things(&rec.response) {
+                    page = Some(rec);
+                    break;
+                }
+                any = any.or(Some(rec));
+            }
+            let page = page.or(any).map(|page| from_a_stranger(&page.request));
             tail.record(no)?.map(|at| {
                 let request = page.unwrap_or_else(|| no_page(&at.request));
                 Record { request, writes: false, ..at }
@@ -1219,6 +1244,7 @@ impl Twin {
             self.set_clock(self.held(&page)).await?;
             self.deliver(&page).await;
         }
+        self.up.store(true, SeqCst);
         Ok(())
     }
 
@@ -2859,7 +2885,7 @@ impl Twin {
     /// not there yet. The others wait until the witness knows where all of these stood, and those that come before the
     /// next write, and is some requests ahead.
     async fn before(&mut self, no: u64, tail: &Mutex<Tail>, window: &Window, whole: u64) -> io::Result<()> {
-        if self.role == "candidate" && !self.up.load(Relaxed) {
+        if self.role == "candidate" && !self.up.load(SeqCst) {
             self.knock(no, tail).await?;
         }
         let (beside, last) = match self.passes_on {

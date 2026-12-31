@@ -385,6 +385,45 @@ async fn a_patched_machine_that_starts_slowly_gets_its_first_write_when_it_is_up
     assert_eq!(shop.shop.lock().unwrap().changes, 1);
 }
 
+/// A patch has the application start again. The web server before it goes on handing out the style sheet meanwhile, side by
+/// side with a page that is asked for at the same moment, or right before a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_style_sheet_does_not_tell_that_the_application_is_up() {
+    /// When the application began to start.
+    static SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let starts: Rules = |shop, req| {
+        let css = || Response { headers: vec![("Content-Type".into(), b"text/css".to_vec())], ..text("p {}") };
+        if req.target == "/style.css" {
+            return css();
+        }
+        if SINCE.lock().unwrap().get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
+            return Response::own(502, "Bad Gateway", "nobody there yet");
+        }
+        shop.changes += u64::from(req.method == "POST");
+        text(if req.method == "POST" { "saved" } else { "<p>hello</p>" })
+    };
+    let day = Day::new("sheet");
+    let css = Response { headers: vec![("Content-Type".into(), b"text/css".to_vec())], ..text("p {}") };
+    let hello = text("<p>hello</p>");
+    for (no, target) in ["/", "/style.css", "/", "/style.css"].into_iter().enumerate() {
+        day.asks(no as u64, target, "", false);
+        let res = if target == "/" { &hello } else { &css };
+        day.told(no as u64, res, None);
+    }
+    day.asks(4, "/note", "x", false);
+    day.saved(4, None);
+    let until = day.whole().await;
+    // From the first on, a page and the sheet are asked for together. From the fourth on, the sheet comes alone.
+    for from in [0, 3] {
+        *SINCE.lock().unwrap() = None;
+        let shop = open(starts).await;
+        let mut candidate = Twin::new("candidate", "c".into(), String::new(), shop.addr, shop.clock, from).at_once(4);
+        candidate.catch_up(&day.tail, until).await.unwrap();
+        assert!(candidate.changed.is_empty(), "from {from} a good patch is turned down: {:?}", told(&candidate));
+        assert_eq!(shop.shop.lock().unwrap().changes, 1, "from {from}");
+    }
+}
+
 // Going on for ever.
 
 /// Somebody waits half a minute for a report. A flow wants to look into something with the gate shut, and everybody who
