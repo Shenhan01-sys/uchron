@@ -21,6 +21,7 @@ $ python3 lab/round.py broken # nginx 7.16, which Ubuntu pulled back: uchron mus
 $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in, and undo must swap back
 $ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
 $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, one that breaks pages, and the right one
+$ python3 lab/stolen.py       # an intruder reads the settings: every key is named, and none of them is told
 $ python3 lab/turn.py         # a second turns while the shop makes a receipt: a patch that spoils only those is still refused
 $ python3 lab/warm.py         # a shop with a lot in memory, its first point, and then one every two seconds
 $ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
