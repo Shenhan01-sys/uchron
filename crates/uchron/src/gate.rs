@@ -7,6 +7,7 @@
 //! ran beside is written down with its answer, so that a replay can ask it in every place it may have had.
 
 use crate::{
+    arrive::{Arrivals, SMALL},
     clock::Clock,
     http1::{Reader, Request, Response},
     journal::Journal,
@@ -36,18 +37,18 @@ use tokio::{
 const CONNECT: Duration = Duration::from_secs(5);
 /// How long the server has to take a request and to answer it.
 pub const ANSWER: Duration = Duration::from_secs(300);
-/// How long a visitor has to send the head of the next request, and to send a body or take an answer.
+/// How long a visitor may say nothing, and how long they have to send the head of a request, to send a body, or to take an
+/// answer.
 const IDLE: Duration = Duration::from_secs(75);
 const TRANSFER: Duration = Duration::from_secs(900);
 /// How many visitors are served at once, when the system allows as many open files, and what is kept for everything
 /// else. The rest wait to be let in, and are not turned away.
 const VISITORS: usize = 4096;
 const SPARE_FILES: usize = 128;
-/// A body from this size on is one of only a few that are held at once.
+/// A body from this size on is one of only a few that are in memory at once. The others wait on the disk.
 const LARGE: usize = 1 << 20;
 const LARGE_AT_ONCE: usize = 16;
 /// Smaller ones take their room out of so many KiB together, but for those that no crowd can fill a memory with.
-const SMALL: usize = 16 << 10;
 const ROOM_KIB: usize = 512 << 10;
 /// The largest body the gate passes on, and a replay reads back, unless told otherwise.
 pub const MAX_BODY: usize = 64 << 20;
@@ -121,6 +122,7 @@ pub struct Gate {
     holds: AtomicU64,
     /// Tells the streams that another machine answers now.
     moved: watch::Sender<()>,
+    arrivals: Arrivals,
     large: Semaphore,
     /// The room that is left for the others, in KiB.
     room: Semaphore,
@@ -176,6 +178,7 @@ impl Gate {
     /// `next` is the number the journal gives its next request.
     pub fn new(upstream: Upstream, journal: Journal, next: u64, max_body: usize) -> Self {
         Gate {
+            arrivals: Arrivals::beside(journal.path(), max_body),
             order: RwLock::new(()),
             writing: Mutex::new(()),
             beside: false,
@@ -248,30 +251,40 @@ impl Gate {
 
     async fn visitor(&self, sock: TcpStream) -> io::Result<()> {
         let (rd, mut wr) = sock.into_split();
-        let mut rd = Reader::new(rd);
+        let mut rd = Reader::new(rd).quiet_for(IDLE);
         while let Some(head) = in_time(IDLE, rd.request_head()).await? {
-            // Held until the answer is there: what a crowd of visitors sends must not fill the memory.
-            let _room = self.room_for(head.length()).await;
             if head.expects_continue() {
                 tell(&mut wr, IDLE, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             }
-            let req = match in_time(TRANSFER, rd.request_body(head, self.max_body)).await {
+            let mut body = self.arrivals.next();
+            let came = in_time(TRANSFER, rd.request_body_into(&head, self.max_body, &mut body)).await;
+            // Only what is there as a whole takes room, until its answer is there: what a crowd of visitors sends must not
+            // fill the memory, and whoever sends nothing must not keep the room from others.
+            let room = match came {
+                Ok(long) => self.room_for(long).await,
+                Err(_) => None,
+            };
+            let req = match came.and_then(|_| head.with(body.whole()?)) {
                 Ok(mut req) => {
                     req.readable();
                     req
                 }
                 Err(e) => {
-                    let refused = Response::own(400, "Bad Request", &e.to_string());
+                    let refused = match e.kind() {
+                        io::ErrorKind::StorageFull => Response::own(503, "Service Unavailable", &e.to_string()),
+                        _ => Response::own(400, "Bad Request", &e.to_string()),
+                    };
                     tell(&mut wr, IDLE, &refused.encode(false, true)).await?;
                     break;
                 }
             };
-            let close = !req.keep_alive();
+            let (close, only_head) = (!req.keep_alive(), req.is_head());
             let (res, stream) = self.answer(&req).await;
+            drop((req, room)); // the visitor may take long to read the answer
             if let Some(stream) = stream {
                 return pass_by(&res, stream, &mut wr, &mut rd).await;
             }
-            in_time(TRANSFER, wr.write_all(&res.encode(req.is_head(), close))).await?;
+            in_time(TRANSFER, wr.write_all(&res.encode(only_head, close))).await?;
             if close {
                 break;
             }
@@ -280,11 +293,11 @@ impl Gate {
         Ok(())
     }
 
-    /// Waits until there is room in the memory for a body that is so long, or of which nobody knows how long it is.
-    async fn room_for(&self, length: Option<usize>) -> Option<SemaphorePermit<'_>> {
+    /// Waits until there is room in the memory for a body that is so long.
+    async fn room_for(&self, length: usize) -> Option<SemaphorePermit<'_>> {
         match length {
-            Some(n) if n < SMALL => None,
-            Some(n) if n < LARGE => self.room.acquire_many((n >> 10) as u32 + 1).await.ok(),
+            0..=SMALL => None,
+            n if n < LARGE => self.room.acquire_many((n >> 10) as u32 + 1).await.ok(),
             _ => self.large.acquire().await.ok(),
         }
     }
@@ -611,11 +624,20 @@ mod tests {
     }
 
     async fn gate_that(name: &str, server: SocketAddr, beside: bool) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
+        gate_with(name, server, beside, 1 << 20).await
+    }
+
+    async fn gate_with(
+        name: &str,
+        server: SocketAddr,
+        beside: bool,
+        max_body: usize,
+    ) -> (Arc<Gate>, SocketAddr, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("uchron-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let up = Upstream::new(name.into(), String::new(), server, Clock::new(still_clock().await, 2));
         let (journal, tail) = Journal::open(&dir, name, &up.is(), &server.to_string()).unwrap();
-        let gate = Gate::new(up, journal, tail.next, 1 << 20).writing(vec![Rule::Path("/also".into())]).beside(beside);
+        let gate = Gate::new(up, journal, tail.next, max_body).writing(vec![Rule::Path("/also".into())]).beside(beside);
         let gate = Arc::new(gate);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -687,16 +709,112 @@ mod tests {
         let (gate, _, dir) = gate("room", still_clock().await).await;
         let soon = |n| timeout(Duration::from_millis(50), gate.room_for(n));
         let mut held = Vec::new();
-        while let Ok(room) = soon(Some(LARGE - 1)).await {
+        while let Ok(room) = soon(LARGE - 1).await {
             held.push(room.expect("a middling body takes room"));
         }
         assert_eq!(held.len() * LARGE, ROOM_KIB << 10);
-        assert!(soon(Some(SMALL - 1)).await.unwrap().is_none(), "a form gets through");
-        assert!(soon(None).await.is_ok() && soon(Some(LARGE)).await.is_ok(), "the large ones have a room of their own");
+        assert!(soon(SMALL).await.unwrap().is_none(), "a form gets through");
+        assert!(soon(LARGE).await.is_ok(), "the large ones have a room of their own");
         held.pop();
-        assert!(soon(Some(LARGE - 1)).await.is_ok(), "whoever is done makes room");
+        assert!(soon(LARGE - 1).await.is_ok(), "whoever is done makes room");
         drop(held);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A crowd announces much, sends a little of it, and then nothing. Somebody else has a large file to send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whoever_announces_much_and_sends_little_holds_up_nobody() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, kept) = (listener.local_addr().unwrap(), got.clone());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (rd, mut wr) = s.into_split();
+                let mut rd = Reader::new(rd);
+                let head = rd.request_head().await.unwrap().unwrap();
+                let req = rd.request_body(head, 8 << 20).await.unwrap();
+                kept.lock().unwrap().push(req.body);
+                let _ = wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+        let (gate, addr, dir) = gate_with("silent", server, false, 8 << 20).await;
+        let mut crowd = Vec::new();
+        for n in 0..3 * LARGE_AT_ONCE {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let (announced, piece) = match n % 3 {
+                0 => ("Content-Length: 8388608".to_string(), "x".repeat(40_000)),
+                1 => (format!("Content-Length: {}", LARGE - 1), "x".repeat(40_000)),
+                _ => ("Transfer-Encoding: chunked".into(), format!("9c40\r\n{}\r\n", "x".repeat(40_000))),
+            };
+            s.write_all(format!("POST /{n} HTTP/1.1\r\nHost: t\r\n{announced}\r\n\r\n{piece}").as_bytes())
+                .await
+                .unwrap();
+            crowd.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((gate.large.available_permits(), gate.room.available_permits()), (LARGE_AT_ONCE, ROOM_KIB));
+        let file: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+        for framed in ["Content-Length: 3145728", "Transfer-Encoding: chunked"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let head = format!("POST /file HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{framed}\r\n\r\n");
+            let mut all = head.into_bytes();
+            match framed.ends_with("chunked") {
+                true => all.extend([b"300000\r\n", &file[..], b"\r\n0\r\n\r\n"].concat()),
+                false => all.extend(&file),
+            }
+            let sent = async {
+                s.write_all(&all).await.unwrap();
+                let mut answer = String::new();
+                s.read_to_string(&mut answer).await.unwrap();
+                answer
+            };
+            let answer = timeout(Duration::from_secs(5), sent).await.expect("it waits for the crowd");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{framed}: {answer}");
+        }
+        let got = got.lock().unwrap();
+        assert!(got.len() == 2 && got.iter().all(|body| *body == file), "the file came through as it was");
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with("arrives"))
+        );
+        drop(crowd);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Somebody sends a large file, and does not read the long answer to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whoever_reads_no_answer_does_not_keep_the_room_of_what_they_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = s.into_split();
+            let mut rd = Reader::new(rd);
+            let head = rd.request_head().await.unwrap().unwrap();
+            rd.request_body(head, 8 << 20).await.unwrap();
+            let long = 48 << 20;
+            let _ = wr.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {long}\r\n\r\n").as_bytes()).await;
+            let _ = wr.write_all(&vec![b'y'; long]).await;
+        });
+        let (gate, addr, dir) = gate_with("unread", server, false, 64 << 20).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: {LARGE}\r\n\r\n").as_bytes()).await.unwrap();
+        s.write_all(&vec![b'x'; LARGE]).await.unwrap();
+        s.read_exact(&mut [0; 12]).await.unwrap(); // the answer is on its way, and stays there
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(gate.large.available_permits(), LARGE_AT_ONCE);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_stops_in_the_middle_of_a_body_is_not_listened_to_for_ever() {
+        let (mut visitor, gate) = tokio::io::duplex(1 << 10);
+        visitor.write_all(b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nhalf").await.unwrap();
+        let mut rd = Reader::new(gate).quiet_for(Duration::from_millis(30));
+        let head = rd.request_head().await.unwrap().unwrap();
+        let came =
+            timeout(Duration::from_secs(5), rd.request_body(head, 1 << 10)).await.expect("it gives up by itself");
+        assert_eq!(came.err().unwrap().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

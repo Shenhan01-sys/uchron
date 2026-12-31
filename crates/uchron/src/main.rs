@@ -6,6 +6,7 @@
 //! answers with the machine's, and swaps the patched twin in. `uchron undo` swaps back.
 
 mod align;
+mod arrive;
 mod audit;
 mod book;
 mod clock;

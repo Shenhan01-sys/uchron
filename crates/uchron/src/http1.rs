@@ -8,6 +8,7 @@ use flate2::read::MultiGzDecoder;
 use std::{
     borrow::Cow,
     io::{self, Read},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -109,9 +110,11 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    /// How long the body will be. Not known of one that comes in chunks.
-    pub fn length(&self) -> Option<usize> {
-        if chunked(&self.headers) { None } else { Some(content_length(&self.headers).ok().flatten().unwrap_or(0)) }
+    /// The request, when its body is there.
+    pub fn with(self, body: Vec<u8>) -> io::Result<Request> {
+        let framed = in_chunks(&self)? || content_length(&self.headers)?.is_some();
+        let RequestHead { method, target, version, headers } = self;
+        Ok(Request { method, target, version, headers, body, framed })
     }
 
     /// Whether the visitor waits for a 100 Continue before it sends the body it announced.
@@ -274,11 +277,17 @@ pub struct Reader<R> {
     inner: R,
     buf: Vec<u8>,
     pos: usize,
+    /// How long the other side may say nothing while it is listened to.
+    quiet: Option<Duration>,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     pub fn new(inner: R) -> Self {
-        Reader { inner, buf: Vec::with_capacity(READ), pos: 0 }
+        Reader { inner, buf: Vec::with_capacity(READ), pos: 0, quiet: None }
+    }
+
+    pub fn quiet_for(self, long: Duration) -> Self {
+        Reader { quiet: Some(long), ..self }
     }
 
     fn pending(&self) -> &[u8] {
@@ -302,13 +311,20 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         }
         let start = self.buf.len();
         self.buf.resize(start + READ, 0);
-        let read = self.inner.read(&mut self.buf[start..]).await;
+        let more = self.inner.read(&mut self.buf[start..]);
+        let read = match self.quiet {
+            Some(long) => tokio::time::timeout(long, more).await.unwrap_or_else(|_| {
+                Err(io::Error::new(io::ErrorKind::TimedOut, format!("nothing more came for {} s", long.as_secs())))
+            }),
+            None => more.await,
+        };
         self.buf.truncate(start + *read.as_ref().unwrap_or(&0));
         read
     }
 
     /// Waits until the other side hangs up. What it still says is read by nobody.
     pub async fn hung_up(&mut self) {
+        self.quiet = None;
         loop {
             self.pos = self.buf.len();
             if !matches!(self.fill().await, Ok(1..)) {
@@ -432,19 +448,11 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         self.head(parse_request).await
     }
 
+    #[cfg(test)]
     pub async fn request_body(&mut self, head: RequestHead, max: usize) -> io::Result<Request> {
-        let (body, framed) = if in_chunks(&head)? {
-            (self.chunks(max).await?, true)
-        } else if let Some(n) = content_length(&head.headers)? {
-            if n > max {
-                return Err(bad("body too large"));
-            }
-            (self.exact(n).await?, true)
-        } else {
-            (Vec::new(), false)
-        };
-        let RequestHead { method, target, version, headers } = head;
-        Ok(Request { method, target, version, headers, body, framed })
+        let mut body = Vec::new();
+        self.request_body_into(&head, max, &mut body).await?;
+        head.with(body)
     }
 
     /// Hands on so many bytes as they come.
@@ -461,8 +469,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         Ok(())
     }
 
-    /// The same as [`Reader::request_body`] for one that may be large: it goes elsewhere as it comes, and never is in memory
-    /// as a whole. Gives its length.
+    /// The body of a request goes elsewhere as it comes, and never is in memory as a whole. Gives its length.
     pub async fn request_body_into(
         &mut self,
         head: &RequestHead,
@@ -614,7 +621,7 @@ mod tests {
         let raw = format!("PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\nb", usize::MAX);
         let mut r = Reader::new(raw.as_bytes());
         let head = r.request_head().await.unwrap().unwrap();
-        assert!(head.length().is_none() && r.request_body(head, 1 << 20).await.is_err());
+        assert!(r.request_body(head, 1 << 20).await.is_err());
     }
 
     #[tokio::test]

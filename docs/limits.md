@@ -118,10 +118,12 @@
   asked for just then, the 502 that comes after it is held against the patch, and a good one may be refused. Try it again. And
   where visitors since the point were told nothing but such things and files, the first 502 is not in the report, however
   late it comes.
-- **Keep a crowd away.** Of bodies of 1 MiB and more, and of those that do not say how long they are, the gate takes 16 at
-  once, for they fill its memory. Each has 15 minutes to arrive. So 16 visitors who announce one and hardly send anything
-  hold up every other large upload for that long, and as each who waits keeps a connection, 4,096 of them, or fewer where uchron may
-  open fewer files, keep out everybody. Limit connections and slow uploads per visitor in what stands in front of uchron.
+- **Keep a crowd away.** What a visitor announces takes nothing from the others: a long body waits on the journal's disk
+  until the last of it is there, and whoever says nothing for 75 seconds is let go. But 4,096 connections at once, or
+  fewer where uchron may open fewer files, keep out everybody, however little comes on them. And of bodies that are not
+  there yet the disk holds 4 GiB in all, or a quarter of what was free when uchron began. While somebody really sends
+  that much, everybody else's body over 16 KiB is refused with a 503. Limit connections and slow uploads per visitor in
+  what stands in front of uchron.
 
 The journal holds passwords and customers' data. Only its owner may read it. It lets go of what no point needs any more as
 soon as that is 64 MiB. So with the usual points a busy server's goes back two weeks and a little. On a quiet one, or behind

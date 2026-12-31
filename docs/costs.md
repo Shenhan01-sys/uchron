@@ -11,13 +11,14 @@ In a shop with hundreds of visitors at once that rule costs too much: OpenCart g
 With `--beside`, where writes still go one after the other but pages are read next to them, it was 92 percent: 311
 requests a second instead of 336.
 
-The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until no
-point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
+The journal holds every request and every answer whole, in base64: a third more bytes than went through the gate, until
+no point needs them any more. With `--every never` and no point taken by hand, that is for good. `watch` warns when the
 journal's disk has less than 1 GiB free. Once it is full, visitors get a 503: a request that is not written down is not
-let in. Bodies of 16 KiB to 1 MiB that are inside at once share 512 MiB, by the length they announce, and larger ones come sixteen at
-a time. Whoever opens hundreds of connections, announces that much and then sends nothing can keep others with such a body
-waiting for up to fifteen minutes. A page or an ordinary form does not wait. In memory the gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An
-answer is held in memory whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
+let in. A body over 16 KiB waits in a file beside the journal until the last of it is there, up to 4 GiB of them
+together, or a quarter of what was free on that disk when uchron began. Then it comes into the memory: those up to 1 MiB
+share 512 MiB, and of larger ones there are sixteen at a time. A page or an ordinary form does not wait. In memory the
+gate keeps about 80 bytes for each request, and stood at 25 MB in all after 214,000 of them. An answer is held in memory
+whole while it passes, up to 64 MiB; a larger one becomes a 502, unless `--max-body` allows it.
 
 An exam takes memory for as long as it runs. It keeps the answers that differ, up to 256 MiB of them for each twin, and every
 name that a twin gave to something the application makes up. That grows with the history: in eighteen exams of our lab, over
