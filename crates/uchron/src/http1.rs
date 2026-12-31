@@ -65,6 +65,9 @@ fn chunked(headers: &Headers) -> bool {
 fn content_length(headers: &Headers) -> io::Result<Option<usize>> {
     let mut found = None;
     for t in named(headers, "content-length").flat_map(tokens) {
+        if !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("content-length is not a number")); // `+5` would be one to Rust, and to no web server
+        }
         let n: usize = t.parse().map_err(|_| bad("content-length is not a number"))?;
         if found.is_some_and(|f| f != n) {
             return Err(bad("two different content-lengths"));
@@ -72,6 +75,22 @@ fn content_length(headers: &Headers) -> io::Result<Option<usize>> {
         found = Some(n);
     }
     Ok(found)
+}
+
+/// Whether a request's body comes in chunks. One that says it both ways, or in a way the gate does not know, is refused,
+/// as nginx does: whoever stands before the gate may take its end for somewhere else, and so for another request.
+fn in_chunks(head: &RequestHead) -> io::Result<bool> {
+    if named(&head.headers, "transfer-encoding").next().is_none() {
+        return Ok(false);
+    }
+    let codings: Vec<String> = named(&head.headers, "transfer-encoding").flat_map(tokens).collect();
+    if codings != ["chunked"] || head.version == 0 {
+        return Err(bad("a transfer-encoding other than chunked"));
+    }
+    match named(&head.headers, "content-length").next() {
+        None => Ok(true),
+        Some(_) => Err(bad("a content-length and a transfer-encoding")),
+    }
 }
 
 fn line(out: &mut Vec<u8>, name: &str, value: &[u8]) {
@@ -312,6 +331,9 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     async fn line(&mut self, max: usize) -> io::Result<Vec<u8>> {
         loop {
             if let Some(i) = self.pending().iter().position(|&b| b == b'\n') {
+                if i > max {
+                    return Err(bad("line too long"));
+                }
                 let mut l = self.take(i + 1);
                 l.pop();
                 if l.last() == Some(&b'\r') {
@@ -334,8 +356,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 return Err(bad("body too large"));
             }
         }
-        let n = self.pending().len();
-        Ok(self.take(n))
+        match self.pending().len() {
+            n if n > max => Err(bad("body too large")),
+            n => Ok(self.take(n)),
+        }
     }
 
     async fn chunks(&mut self, max: usize) -> io::Result<Vec<u8>> {
@@ -358,8 +382,17 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         let size_line = self.line(4096).await?;
         let size_text = String::from_utf8_lossy(&size_line);
         let size = size_text.split(';').next().unwrap_or("").trim();
+        if !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("bad chunk size"));
+        }
         let n = usize::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))?;
-        while n == 0 && !self.line(MAX_HEAD).await?.is_empty() {} // trailers end at an empty line
+        let mut left = MAX_HEAD;
+        while n == 0 {
+            match self.line(left).await?.len() {
+                0 => break, // trailers end at an empty line
+                long => left = left.saturating_sub(long),
+            }
+        }
         Ok(n)
     }
 
@@ -393,7 +426,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     }
 
     pub async fn request_body(&mut self, head: RequestHead, max: usize) -> io::Result<Request> {
-        let (body, framed) = if chunked(&head.headers) {
+        let (body, framed) = if in_chunks(&head)? {
             (self.chunks(max).await?, true)
         } else if let Some(n) = content_length(&head.headers)? {
             if n > max {
@@ -429,7 +462,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         max: usize,
         to: &mut impl io::Write,
     ) -> io::Result<usize> {
-        if !chunked(&head.headers) {
+        if !in_chunks(head)? {
             let n = content_length(&head.headers)?.unwrap_or(0);
             if n > max {
                 return Err(bad("body too large"));
@@ -575,6 +608,41 @@ mod tests {
         let mut r = Reader::new(raw.as_bytes());
         let head = r.request_head().await.unwrap().unwrap();
         assert!(head.length().is_none() && r.request_body(head, 1 << 20).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_body_whose_end_others_may_see_elsewhere_is_refused() {
+        let (zeros, trailers) = ("0".repeat(5000), "a: b\r\n".repeat(MAX_HEAD / 3));
+        for (head, body) in [
+            ("Content-Length: +2", "ab"),
+            ("Content-Length: 2, 3", "ab"),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5", "0\r\n\r\n"),
+            ("Transfer-Encoding: xchunked", ""),
+            ("Transfer-Encoding: gzip, chunked", "0\r\n\r\n"),
+            ("Transfer-Encoding: chunked, identity", "0\r\n\r\n"),
+            ("Transfer-Encoding:", ""),
+            ("Transfer-Encoding: chunked", "+1\r\na\r\n0\r\n\r\n"),
+            ("Transfer-Encoding: chunked", &format!("{zeros}\r\n\r\n")),
+            ("Transfer-Encoding: chunked", &format!("0\r\n{trailers}\r\n")),
+        ] {
+            let raw = format!("POST / HTTP/1.1\r\n{head}\r\n\r\n{body}");
+            let mut r = Reader::new(raw.as_bytes());
+            let asked = r.request_head().await.unwrap().unwrap();
+            let into = Reader::new(body.as_bytes()).request_body_into(&asked, 1 << 20, &mut Vec::new()).await;
+            assert!(into.is_err(), "{head}, of a large one");
+            assert!(r.request_body(asked, 1 << 20).await.is_err(), "{head}");
+        }
+        let mut r = Reader::new(&b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..]);
+        let asked = r.request_head().await.unwrap().unwrap();
+        assert!(r.request_body(asked, 1 << 20).await.is_err(), "nobody spoke of chunks in 1.0");
+        assert_eq!(request(b"POST / HTTP/1.1\r\nContent-Length: 2, 2\r\n\r\nab").await.body, b"ab");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_came_whole_is_measured_as_well() {
+        let raw = b"HTTP/1.0 200 OK\r\n\r\nall of it";
+        assert!(Reader::new(&raw[..]).response(false, 4).await.is_err());
+        assert!(Reader::new(&raw[..]).response(false, 9).await.is_ok());
     }
 
     #[tokio::test]

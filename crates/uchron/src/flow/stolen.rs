@@ -31,7 +31,7 @@ use std::{
 };
 
 /// How long all of it may take. The twins are gone by then and the gate is open, so only the report waits for it.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(20);
 /// How much of one answer is looked at, and how much of all of them.
 const LARGE: usize = 8 << 20;
 const ALL: usize = 128 << 20;
