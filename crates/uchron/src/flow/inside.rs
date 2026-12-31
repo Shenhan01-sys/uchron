@@ -45,6 +45,8 @@ struct Inside {
     ports: BTreeSet<u16>,
     /// Files whose name breaks a line. Nobody needs one, but for hiding.
     hidden: usize,
+    /// Its files are told by a time that whoever writes them can set.
+    by_mtime: bool,
 }
 
 impl Inside {
@@ -55,6 +57,10 @@ impl Inside {
         for line in said.lines() {
             if let Some(next) = line.strip_prefix("== ") {
                 part = match next {
+                    "by mtime" => {
+                        found.by_mtime = true;
+                        continue;
+                    }
                     "files" | "programs" | "ports" | "end" => next,
                     _ => return Err("it answers in a way that is not uchron's".into()),
                 };
@@ -70,7 +76,10 @@ impl Inside {
                     Some(_) => hashes.push(line),
                     None => found.hidden += usize::from(line == "!"),
                 },
-                "programs" => drop(found.programs.insert(line.trim_end().to_string())),
+                "programs" => match line.strip_prefix("p ") {
+                    Some(program) => drop(found.programs.insert(program.trim_end().to_string())),
+                    None => return Err("it answers in a way that is not uchron's".into()),
+                },
                 "ports" => found.ports.extend(u16::from_str_radix(line, 16)),
                 _ => {}
             }
@@ -132,8 +141,13 @@ fn still_there(attacked: &Inside, patched: &Inside, spared: &Inside) -> Vec<Valu
     for home in homes(attacked, patched).intersection(&theirs).filter(|home| !natural.contains(*home)) {
         add("files in", home.clone(), "new, under another name each time");
     }
-    for program in attacked.programs.intersection(&patched.programs).filter(|p| !spared.programs.contains(*p)) {
-        add("program", called(program), "runs");
+    // By what it is, and not only by how it was started: that may be another word in every twin.
+    let same = attacked.programs.intersection(&patched.programs).filter(|p| !spared.programs.contains(*p));
+    let names = |of: &Inside| -> BTreeSet<String> { of.programs.iter().map(|p| called(p)).collect() };
+    let (theirs, natural) = (names(patched), names(spared));
+    let kind = names(attacked).into_iter().filter(|name| theirs.contains(name) && !natural.contains(name));
+    for program in same.map(|p| called(p)).chain(kind).collect::<BTreeSet<String>>() {
+        add("program", program, "runs");
     }
     for port in attacked.ports.intersection(&patched.ports).filter(|p| !spared.ports.contains(p)) {
         add("port", port.to_string(), "open");
@@ -165,13 +179,27 @@ fn by_the_patch(unpatched: &Inside, patched: &Inside, spared: Option<&Inside>) -
         let (u, s) = (unpatched.files.get(*path), spared.and_then(|s| s.files.get(*path)));
         u.is_some() && u == s && u != Some(*is)
     });
-    new.map(str::to_string).chain(changed.map(|(path, _)| path.clone())).collect()
+    let all = new.map(str::to_string).chain(changed.map(|(path, _)| path.clone()));
+    all.filter(|path| !passing(path)).collect()
 }
 
-/// How a program is called: what it is, and what it was told first when that is a file. The rest may hold a password.
+/// What is gone with the next start anyway. An intruder may keep something there, but nobody misses the rest.
+fn passing(path: &str) -> bool {
+    path.starts_with("/run/")
+}
+
+/// The files that are the same in both looks: what somebody was only just writing is not.
+fn settled(first: &Look, then: &Look) -> Look {
+    let (first, then) = (first.as_ref().map_err(String::clone)?, then.as_ref().map_err(String::clone)?);
+    let same = |(path, is): &(&String, &String)| then.files.get(*path) == Some(*is) && !passing(path);
+    let files = first.files.iter().filter(same).map(|(path, is)| (path.clone(), is.clone())).collect();
+    Ok(Inside { files, ..first.clone() })
+}
+
+/// How a program is called: which file it is, and what it was told first when that is one, too. The rest may hold a password.
 fn called(program: &str) -> String {
-    let mut words = program.split_whitespace();
-    let first = words.next().unwrap_or("?");
+    let (first, told) = program.split_once('\t').unwrap_or((program, ""));
+    let mut words = told.split_whitespace().skip(1);
     match words.find(|word| !word.starts_with('-')).filter(|word| word.contains('/') && !word.contains(['=', '@', ':']))
     {
         Some(file) => format!("{first} {file}"),
@@ -179,10 +207,25 @@ fn called(program: &str) -> String {
     }
 }
 
+/// The text without what is written like `7d3f9a1c-55e0-4b2f-8a10-0123456789ab`.
+fn without_ids(text: &str) -> String {
+    let is_id = |some: &[u8]| {
+        some.iter()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() })
+    };
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.as_bytes().windows(36).position(is_id) {
+        out += &format!("{}…", &rest[..at]);
+        rest = &rest[at + 36..];
+    }
+    out + rest
+}
+
 /// A path as a report may tell it: what may be a token in it is left out.
 fn told(path: &str) -> String {
     let mut out = String::new();
-    for word in path.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+    for word in without_ids(path).split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
         let run = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
         let token = run.len() >= TOKEN && run.bytes().any(|b| b.is_ascii_digit());
         out.push_str(if token { "…" } else { run });
@@ -199,7 +242,14 @@ fn compared(live: Option<&Look>, unpatched: &Look, patched: &Look, spared: Optio
     let mut unseen: Vec<String> = Vec::new();
     let mut open = |who: &str, look: Option<&Look>| -> Option<Inside> {
         match look? {
-            Ok(inside) => Some(inside.clone()),
+            Ok(inside) => {
+                if inside.by_mtime {
+                    unseen.push(format!(
+                        "{who}: its `find` goes by a time that an intruder can set, so some may be missing"
+                    ));
+                }
+                Some(inside.clone())
+            }
             Err(why) => {
                 unseen.push(format!("{who}: {why}"));
                 None
@@ -303,13 +353,19 @@ impl Flow {
                 None => None,
             }
         };
-        let (control, patched, spared) =
-            tokio::join!(self.look(&unpatched.control.id, birth.at), self.look(&candidate.id, birth.at), spared);
-        let live = birth.seen.live.get();
+        // The machine that answers is asked once more: what somebody was only just writing is not there twice.
+        let (control, patched, spared, again) = tokio::join!(
+            self.look(&unpatched.control.id, birth.at),
+            self.look(&candidate.id, birth.at),
+            spared,
+            self.look(&birth.up.id, birth.at)
+        );
+        let live = birth.seen.live.get().map(|first| first.iter().zip(&again).map(|(a, b)| settled(a, b)).collect());
+        let live: Option<Vec<Look>> = live;
         let names = self.virt.called(&birth.up.name);
         let each = control.iter().zip(&patched).enumerate().map(|(i, (control, patched))| {
             let machine = names.get(i).filter(|_| names.len() > 1).cloned();
-            let live = live.and_then(|all| all.get(i));
+            let live = live.as_ref().and_then(|all| all.get(i));
             (machine, compared(live, control, patched, spared.as_ref().and_then(|all| all.get(i))))
         });
         let told = kept(each.collect());
@@ -372,7 +428,11 @@ mod tests {
 
     /// A machine with these files, each `path=content`, and every folder above them changed.
     fn machine(files: &[&str]) -> Inside {
-        let mut found = Inside { programs: ["nginx: master".into()].into(), ports: [80].into(), ..Default::default() };
+        let mut found = Inside {
+            programs: ["/usr/sbin/nginx\tnginx: master".into()].into(),
+            ports: [80].into(),
+            ..Default::default()
+        };
         for file in files {
             let (path, is) = file.split_once('=').unwrap();
             found.files.insert(path.into(), is.into());
@@ -418,11 +478,32 @@ mod tests {
     #[test]
     fn a_program_and_a_port_of_the_intruder_are_told_without_what_they_were_given() {
         let mut attacked = machine(&[]);
-        attacked.programs.insert("python3 -u /tmp/miner.py --password=hunter2".into());
+        attacked.programs.insert("/usr/bin/python3.12\tpython3 -u /tmp/miner.py --password=hunter2".into());
         attacked.ports.insert(4444);
         let found = still_there(&attacked, &attacked.clone(), &machine(&[]));
-        assert_eq!(places(&found), ["python3 /tmp/miner.py", "4444"]);
-        assert_eq!(called("mysqld --user=root pass=word"), "mysqld");
+        assert_eq!(places(&found), ["/usr/bin/python3.12 /tmp/miner.py", "4444"]);
+        assert_eq!(called("/usr/sbin/mysqld\tmysqld --user=root pass=word"), "/usr/sbin/mysqld");
+        // It calls itself something else in every twin, or nothing at all.
+        let with = |said: &str| {
+            let mut one = machine(&[]);
+            one.programs.insert(format!("/tmp/.x\t{said}"));
+            one
+        };
+        assert_eq!(places(&still_there(&with("a 17"), &with("b 4"), &machine(&[]))), ["/tmp/.x"]);
+        assert_eq!(places(&still_there(&with(""), &with(""), &machine(&[]))), ["/tmp/.x"]);
+        assert!(still_there(&with("a 17"), &with("b 4"), &with("c 5")).is_empty());
+    }
+
+    #[test]
+    fn what_somebody_is_only_just_writing_is_not_told_to_be_lost_and_neither_is_what_passes() {
+        let first = machine(&["/srv/half=1", "/srv/done=x", "/tmp/upload=1", "/run/some.pid=1"]);
+        let then = machine(&["/srv/half=2", "/srv/done=x", "/run/some.pid=1"]);
+        let live = settled(&Ok(first), &Ok(then));
+        assert_eq!(live.as_ref().unwrap().files.keys().collect::<Vec<_>>(), ["/srv/done"]);
+        assert!(settled(&live, &Err("gone".into())).is_err());
+        let (a, p, s) = (machine(&["/run/lock/x=1"]), machine(&["/run/lock/x=1", "/run/y.pid=2"]), machine(&[]));
+        assert_eq!(places(&still_there(&a, &p, &s)), ["/run/lock/x"], "but an intruder may keep something there");
+        assert!(by_the_patch(&a, &p, Some(&s)).is_empty());
     }
 
     #[test]
@@ -447,18 +528,24 @@ mod tests {
     #[test]
     fn an_answer_is_read_and_one_that_breaks_off_is_not() {
         let said = "== files\nabc  /srv/a b\nd /srv\nf 644:0:0:3 /srv/a b\nf 777:0:0:1 /srv/l\nf 644:0:0:1 /srv/x\\y\n\
-                    \\def  /srv/x\\\\y\n!\n== programs\nsh -c x  \n== ports\n0050\n1F90\n";
+                    \\def  /srv/x\\\\y\n!\n== programs\np /bin/sh\tsh -c x  \n== ports\n0050\n1F90\n";
         assert!(Inside::read(said).is_err());
         let found = Inside::read(&format!("{said}== end\n")).unwrap();
         assert_eq!(found.files["/srv/a b"], "644:0:0:3 abc");
         assert_eq!(found.files["/srv/x\\y"], "644:0:0:1 def");
         assert_eq!((found.files.len(), found.hidden, found.ports), (3, 1, [80, 8080].into()));
+        assert_eq!(found.programs, ["/bin/sh\tsh -c x".to_string()].into());
         assert!(Inside::read("== nonsense\n== end\n").is_err());
+        assert!(Inside::read("== programs\nhalf of one\n== end\n").is_err(), "that is no line of ours");
+        let weak = Inside::read("== by mtime\n== files\n== end\n");
+        let told = compared(None, &weak, &Ok(machine(&[])), None);
+        assert!(told["unseen"][0].as_str().unwrap().contains("an intruder can set"));
     }
 
     #[test]
     fn a_session_in_the_name_of_a_file_is_not_told() {
         assert_eq!(told("/var/lib/php/sess_7d3f9a1c55e04b2f8a"), "/var/lib/php/sess_…");
+        assert_eq!(told("/srv/s/7d3f9a1c-55e0-4b2f-8a10-0123456789ab.json"), "/srv/s/….json");
         assert_eq!(told("/srv/internationalization.php"), "/srv/internationalization.php");
         assert!(told(&"ä/".repeat(300)).chars().count() == WIDE);
     }

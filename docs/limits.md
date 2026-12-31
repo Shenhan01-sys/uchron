@@ -7,7 +7,7 @@
   those requests: the kind, the name each stood behind, and the request, never the value. It knows what others sent
   through the gate, and what keys usually look like. A key that has neither a telling name nor a known shape is not
   found, nor is one that left another way than in an answer, or that the intruder put into another writing first. An
-  answer that was not kept whole, is larger than 8 MiB, or is packed in a way uchron does not read is named as such. So
+  answer that was not kept whole, is larger than 8 MiB, or is packed in a way uchron does not read is named as such, and the report shows nothing of it. So
   an empty list is no proof, and customers' names and addresses are not in it. Of an answer with a key in it the report
   no longer shows what the attack was told then; what `--attack` does not name is shown as ever. Uchron changes no key:
   it does not know where else it is used. `uchron mend` tells the agent nothing of the list, and an audit has none; the
@@ -29,7 +29,10 @@
 - **See everything inside.** That look compares files that changed since the point, by their hash up to 8 MiB and by their
   size above. A file whose content differs in every twin, as a database's and a log's does, tells nothing, and what was
   written into one is not noticed. The twins are asked with their own programs: an intruder who was root before the point,
-  and changed those, can lie. A machine without `find`, `stat` and `sha256sum` cannot be looked into, and the report says so.
+  and changed those, can lie. A program that calls itself something else in every twin, and is another file each time, is not
+  told by its name. A log that is first written when an attack is turned away counts as something that the attack left. A
+  machine without `find`, `stat`, `readlink` and `sha256sum` cannot be looked into, and where `find` does not know when a
+  file's node changed it goes by a time that `touch` can set. The report says so in both cases.
 - **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
@@ -54,7 +57,7 @@
 - **Tell what every restart would do.** `--restart` starts a copy of the disk with the machine's own command, once.
   Where something else starts the application, an operator by hand or a program outside, nothing comes up, and the
   report says that it could not tell. It says so as well when an attack is answered alike whether it works or not, and
-  when a restart ends the login that the attack needs. Then the patch is not refused, so read that line before you
+  when a restart ends the login that the attack needs, or the attack was answered with a mere redirect. Then the patch is not refused, so read that line before you
   swap. The two machines are asked for ten requests of the attack and five pages at most: another page that only fails
   after a restart is not noticed. They start with the environment that the machine had at the point, and one that
   somebody changed since is not tried. Machines that are watched together are not started again at all.

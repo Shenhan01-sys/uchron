@@ -64,9 +64,12 @@ the one that the attack never reached, is the intruder's, and still there:
 ```
 
 The machine that answers visitors is asked as well. A file that it has and the witness has not was written by nobody who
-came through the gate: a cron job, or somebody over SSH. A swap would leave that behind, and the report names it before.
+came through the gate: a cron job, or somebody over SSH. A swap leaves that behind on the old machine, and the report names it: rehearse
+first, and you know before.
 
-This only warns. No patch is refused for it, and no visitor waits for it. An audit does not look.
+This only warns, and no patch is refused for it. The gate stays open meanwhile, and in the machine that answers the
+questions are asked with the lowest priority. They read its disk all the same: on a small server, right after such a look,
+a point took up to 1.6 seconds in one round of our lab. An audit, which rehearses many times over, does not look.
 
 ## Which keys to change
 
@@ -104,7 +107,7 @@ answered once more as it was when it worked. Where no answer says one or the oth
 tell. Without `--attack` it goes by the pages that the patch changed, as you expect, and where there are none, nobody
 can tell either.
 
-It takes some ten seconds for a server that starts fast, and two minutes where one does not come up. Visitors do not
+The shop in our lab takes two seconds for it. Where one of them does not come up, it takes two minutes. Visitors do not
 wait for it. Both machines, their disks and their networks are gone when it is over. It does not go with machines that
 are watched together.
 

@@ -3,24 +3,25 @@
 export LC_ALL=C
 nl='
 '
-for need in find stat sha256sum tr; do
+for need in find stat sha256sum tr readlink; do
   command -v $need >/dev/null || { echo "it has no $need"; exit 9; }
 done
 now=$(date +%s)
 n=$(((now - $1) / 60 + 2))
 [ $n -ge 2 ] || n=2
-find / -maxdepth 0 -cmin -1 >/dev/null 2>&1 && by=-cmin || by=-mmin
+by=-cmin
+find / -maxdepth 0 -cmin -1 >/dev/null 2>&1 || { by=-mmin; echo "== by mtime"; }
 set -f
 roots=/
 while read -r dev on kind rest; do
   case $kind in ext* | xfs | btrfs | overlay | vfat | tmpfs | f2fs) ;; *) continue ;; esac
-  case $on in / | /dev | /run* | /sys* | /proc* | *\\*) continue ;; esac
+  case $on in / | /dev | /sys* | /proc* | *\\*) continue ;; esac
   roots="$roots $on"
 done </proc/mounts
 own=$2
 echo "== files"
 # One walk for everything. What is larger than 8 MiB is told by its size alone.
-find $roots -xdev \( -path /run -o -path /proc -o -path /sys -o -path "$own" \) -prune -o $by -$n \( \
+find $roots -xdev \( -path /proc -o -path /sys -o -path "$own" \) -prune -o $by -$n \( \
   -name "*$nl*" -exec sh -c 'for f; do echo "!"; done' sh {} + \
   -o -path "*$nl*" \
   -o -type d -exec stat -c 'd %n' {} + \
@@ -28,8 +29,11 @@ find $roots -xdev \( -path /run -o -path /proc -o -path /sys -o -path "$own" \) 
   -o -type f -exec stat -c 'f %a:%u:%g:%s %n' {} + -size -16385 -exec sha256sum {} + \) 2>/dev/null
 echo "== programs"
 set +f
+# What a program calls itself is its own choice, and may be nothing. The kernel says which file it runs. Only the kernel's own
+# have none. Never `echo` what strangers wrote: some shells make a new line of a backslash and an n.
 for p in /proc/[0-9]*; do
-  said=$(tr '\0\n' '  ' 2>/dev/null <"$p/cmdline") && [ -n "$said" ] && echo "$said"
+  exe=$(readlink "$p/exe" | tr '\n\t' '  ') && [ -n "$exe" ] || continue
+  printf 'p %s\t%s\n' "$exe" "$(tr '\0\n\t' '   ' <"$p/cmdline")"
 done 2>/dev/null
 echo "== ports"
 for f in /proc/net/tcp /proc/net/tcp6; do

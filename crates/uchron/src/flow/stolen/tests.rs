@@ -426,6 +426,36 @@ fn a_report_from_before_there_was_a_list_and_one_whose_list_failed_can_be_read()
     }
 }
 
+/// Whoever takes much first, or puts the key behind a lot, must not have it stand in the report that says it was not read.
+#[test]
+fn of_an_answer_that_was_not_read_to_its_end_nothing_is_told() {
+    let key = low(30);
+    let report = |no: u64| {
+        json!({"attack": {"requests": [3, 4], "became": [{"no": no, "told": [[format!("DB_PASSWORD={key}"), "no"]],
+            "example": [format!("DB_PASSWORD={key}"), "no"],
+            "both": {"was": format!("the end: DB_PASSWORD={key}"), "now": format!("still {key}"), "like": []}}]}})
+    };
+    let at_the_end = format!("{}DB_PASSWORD={key}", "x ".repeat(LARGE / 2));
+    let mut s = search(&[], &[told(3, asks("/x", &[], ""), &[], at_the_end)]);
+    let mut r = report(3);
+    s.tell(&mut r);
+    assert!(!r.to_string().contains(&key), "behind what is read of one answer");
+    assert_eq!(r["stolen"]["unread"], json!([3]));
+    let much = |no| told(no, asks("/x", &[], ""), &[], "y ".repeat(LARGE / 2));
+    let mut all: Vec<Record> = (10..10 + ALL as u64 / LARGE as u64).map(much).collect();
+    all.push(told(4, asks("/x", &[], ""), &[], format!("DB_PASSWORD={key}")));
+    let mut s = search(&[], &all);
+    let mut r = report(4);
+    s.tell(&mut r);
+    assert!(!r.to_string().contains(&key), "behind what is read of all");
+    // And where there are more keys than are kept apart, nobody knows them all.
+    let many: String = (0..=MOST).map(|n| format!("secret_{n}={}{n:08}\n", low(20))).collect();
+    let mut s = search(&[], &[told(3, asks("/x", &[], ""), &[], many)]);
+    let mut r = report(3);
+    s.tell(&mut r);
+    assert!(r["stolen"]["more"] == true && !r.to_string().contains(&key), "one too many");
+}
+
 /// An intruder has a say in what they are answered, and may want nobody to hear of it for long, or for good.
 #[test]
 fn a_text_made_to_be_hard_takes_no_longer_than_others() {
@@ -457,7 +487,10 @@ fn a_text_made_to_be_hard_takes_no_longer_than_others() {
 /// A failure in the middle of a text would write a part of it into uchron's log.
 #[test]
 fn no_text_whatever_makes_it_fail() {
-    const PARTS: [&str; 32] = [
+    const PARTS: [&str; 35] = [
+        "\u{a0}",
+        "\u{202f}",
+        "\u{3000}",
         "password",
         "DB_PASSWORD",
         "token",
@@ -501,7 +534,8 @@ fn no_text_whatever_makes_it_fail() {
         let text: String = (0..next(24)).map(|_| PARTS[next(PARTS.len())]).collect();
         let mut s = search(&others, &[told(3, asks("/x", &[], ""), &[("X-Token", &text)], text.clone())]);
         let cut = format!("{}…", text.chars().take(next(20)).collect::<String>());
-        let mut r = json!({"why": text, "said": cut, "attack": {"became": []}});
+        let both = json!({"was": cut, "now": cut, "like": []});
+        let mut r = json!({"why": text, "said": cut, "attack": {"requests": [3], "became": [{"no": 3, "both": both}]}});
         s.tell(&mut r);
         lines(&r["stolen"]);
     }

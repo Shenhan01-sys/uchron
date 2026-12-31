@@ -200,7 +200,9 @@ impl Asked {
     fn shows(&self) -> Shows {
         let (Some(patched), Some(witness)) = (&self.patched, &self.witness) else { return Shows::Nothing };
         let (then, now) = (&self.q.then, self.q.now);
-        let as_then = patched.status == then.status && still_told(then, patched) >= AS_THEN;
+        // Many a restart sends everybody to the login, and an attack that worked may have been answered with a redirect, too.
+        let redirect = (300..400).contains(&then.status);
+        let as_then = !redirect && patched.status == then.status && still_told(then, patched) >= AS_THEN;
         if then.status != now {
             return match patched.status == now && witness.status != now {
                 true => Shows::There,
@@ -236,10 +238,12 @@ impl Asked {
         }
     }
 
-    /// Whether the patched machine fails a page that the other one gives as ever.
+    /// Whether the patched machine fails a page that the other one gives as ever. To ask who is there is no failure: a patch
+    /// may want a login for a page that had been open, and a restart may have ended all of them.
     fn fails(&self) -> bool {
+        let broken = |p: &Response| p.status >= 400 && !matches!(p.status, 401 | 403);
         let fine = self.witness.as_ref().is_some_and(|w| w.status == self.q.then.status && w.status < 400);
-        self.q.about == About::Page && fine && self.q.now < 400 && self.patched.as_ref().is_none_or(|p| p.status >= 400)
+        self.q.about == About::Page && fine && self.q.now < 400 && self.patched.as_ref().is_none_or(broken)
     }
 
     fn told(&self) -> Value {
@@ -605,7 +609,10 @@ mod tests {
         let board = |now| question(7, About::Page, "/board", page(200, "board"), now, vec![]);
         let (outcome, why) = says(vec![asked(board(200), page(500, "oops"), page(200, "board"))]);
         assert_eq!((outcome, why.contains("request 7")), (Outcome::Down, true), "{why}");
-        for (now, patched, witness) in [(200, 500, 500), (200, 403, 302), (404, 404, 200)] {
+        // The last two: the patch wants a login where there was none, and nobody has one after a restart.
+        for (now, patched, witness) in
+            [(200, 500, 500), (200, 403, 302), (404, 404, 200), (200, 403, 200), (200, 401, 200)]
+        {
             let (outcome, why) = says(vec![asked(board(now), page(patched, ""), page(witness, ""))]);
             assert_eq!(outcome, Outcome::Unknown, "{now}, {patched}, {witness}: {why}");
         }
@@ -634,6 +641,9 @@ mod tests {
             assert_eq!(outcome, Outcome::Unknown, "{why}");
             assert!(why.contains("ends every login"), "{why}");
         }
+        // The attack itself was answered with an empty redirect, and that is what the login looks like now.
+        let q = question(3, About::Attack, "/buy", to_login(), 403, vec![diff("status 302", "status 403")]);
+        assert_eq!(says(vec![asked(q, to_login(), to_login())]).0, Outcome::Unknown);
         let nobody = Asked { q: attack(), patched: None, witness: None };
         assert_eq!(says(vec![nobody]).0, Outcome::Unknown);
     }

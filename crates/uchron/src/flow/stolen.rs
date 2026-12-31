@@ -59,7 +59,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// What stands in a report where a key stood.
 const GONE: &str = "«left out»";
-const ALL_GONE: &str = "(left out, for a key stood in it)";
+const ALL_GONE: &str = "(left out, for a key stood in it, or may have)";
 
 /// A key in the answer to one request.
 #[derive(PartialEq, Eq, Hash)]
@@ -79,6 +79,8 @@ pub struct Stolen {
     told: Option<Value>,
     /// The requests whose answers had keys in them. Without a list, any may have.
     with_keys: Option<BTreeSet<u64>>,
+    /// Those of them that were not read, or not to their end. Any may have a key where nobody looked.
+    unread: BTreeSet<u64>,
     values: Secrets,
     /// All values in one text, one below the other.
     together: String,
@@ -286,6 +288,7 @@ impl Search {
             hits.push((kind, plain(name), 0..text.len()));
         }
         self.others = others;
+        self.more |= hits.len().max(told.len()) >= MOST;
         for (kind, name, at) in hits {
             self.add(no, kind, name, header.is_some(), text.get(at).unwrap_or_default());
         }
@@ -371,6 +374,12 @@ impl Search {
             place.0.insert(t.no);
             place.1.insert(t.value);
         }
+        if self.more {
+            out.with_keys = None; // there are keys that nobody knows
+        } else {
+            out.with_keys.get_or_insert_default().extend(&self.unread);
+        }
+        out.unread.clone_from(&self.unread);
         let more = self.more || places.len() > LINES;
         let found = places.into_iter().take(LINES).map(|((_, kind, header, name), (requests, values))| {
             json!({"kind": kind.words().0, "known": kind.known(), "name": name, "in": if header { "header" } else { "body" },
@@ -395,7 +404,11 @@ fn whole_words(text: &str) -> String {
         }
         if i < last {
             let before = part.strip_suffix('[').unwrap_or(part).trim_end();
-            part = before.rfind(char::is_whitespace).map_or("", |at| &before[..=at]);
+            // A blank may be longer than a byte.
+            part = before
+                .char_indices()
+                .rfind(|(_, c)| c.is_whitespace())
+                .map_or("", |(at, c)| &before[..at + c.len_utf8()]);
         }
         part
     };
@@ -503,9 +516,11 @@ impl Stolen {
             let all = report["attack"]["requests"].as_array().into_iter().flatten().filter_map(Value::as_u64);
             let of_attack = self.with_keys.clone().unwrap_or_else(|| all.collect());
             for b in report["attack"]["became"].as_array_mut().into_iter().flatten() {
-                let leaked = b["no"].as_u64().is_some_and(|no| of_attack.contains(&no));
+                let b_no = b["no"].as_u64();
+                let leaked = b_no.is_some_and(|no| of_attack.contains(&no));
                 if let Some(both) = b.get_mut("both").filter(|both| leaked && both.is_object()) {
-                    self.leave_out_both(both);
+                    let unread = b_no.is_some_and(|no| self.unread.contains(&no));
+                    self.leave_out_both(both, unread);
                 }
             }
             self.clean("", report, &of_attack);
@@ -513,11 +528,11 @@ impl Stolen {
         report["stolen"] = told;
     }
 
-    /// What the attack was told then is left out, and what it is told now when that still has a key in it.
-    fn leave_out_both(&mut self, both: &mut Value) {
+    /// What the attack was told then is left out, and what it is told now when that still has a key in it, or may have.
+    fn leave_out_both(&mut self, both: &mut Value, unread: bool) {
         let now = both["now"].as_str().unwrap_or_default().to_string();
         let uncut = if now.contains('…') { whole_words(&now) } else { now.clone() };
-        let still = self.with_keys.is_none() || self.without(&now).is_some_and(|told| told != uncut);
+        let still = unread || self.with_keys.is_none() || self.without(&now).is_some_and(|told| told != uncut);
         both["now"] = json!(if still { ALL_GONE } else { &uncut });
         (both["was"], both["like"]) = (json!(ALL_GONE), json!([ALL_GONE]));
     }
