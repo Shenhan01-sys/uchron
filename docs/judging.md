@@ -50,6 +50,32 @@ the patch's doing.**
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
 
+## What no answer shows
+
+An intruder may leave something that no page ever tells of: a file in a hidden folder, a program that waits. A patch that
+only says no lets them leave it again, and every answer is as it should be. So once the answers are judged, the same
+questions are asked inside of all twins: which files changed since the point, and what they are now, which programs run, and
+which ports are open. The rule is the one from above. What is in the attacked twin and in the patched one, and not in
+the one that the attack never reached, is the intruder's, and still there:
+
+```
+  inside   what the attack left is still in the patched twin, though no answer needs to show it: file
+           /var/tmp/.updater (new), program /var/tmp/.updater (runs). Look at it before you trust this patch
+```
+
+The machine that answers visitors is asked as well. A file that it has and the witness has not was written by nobody who
+came through the gate: a cron job, or somebody over SSH. A swap would leave that behind, and the report names it before.
+
+This only warns. No patch is refused for it, and no visitor waits for it. An audit does not look.
+
+## Which keys to change
+
+Data that was stolen does not come back, but a key can be changed. With `--attack`, uchron reads in the journal what those
+requests were answered, and lists the keys in it: those that other visitors were seen to use, such as a password or a
+session, and what looks like one by its name or its form. Each is told by its kind, the name it stood behind and the
+request that got it, and never by its value. The value is taken out of the rest of the report as well, for reports are
+passed on. An empty list is no proof that nothing was stolen.
+
 ## Is it still there after a restart?
 
 A patch may close the hole and be in memory only: a file in `/tmp` or `/run`, a setting given to a running server. It

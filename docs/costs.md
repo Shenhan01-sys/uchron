@@ -25,6 +25,10 @@ apart. The shop in our lab draws more than fifty new codes for each request, and
 300 MiB there at some 10,000 requests. An agent whose questions are as large and as hard to read as they may be added 56 to
 73 MiB.
 
+Every `uchron patch` looks inside the twins and the machine as well, when the answers are judged. In three rounds of our lab
+that took 2.7 to 4.8 seconds, which no visitor waited for. `--restart` takes about ten seconds more, and two minutes when a
+machine does not come up.
+
 A point costs virtax's pool what the machine wrote since the last one. In our lab, with virtax 0.1.23, about 137 MiB of
 that stayed taken for as long as the machine's disk lives, even after the point is let go of, for the layers of a disk that
 hold data were not merged yet ([virtax#1936](https://github.com/boxd-sh/virtax/issues/1936)): 3 GiB a day when somebody

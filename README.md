@@ -26,7 +26,8 @@ $ uchron undo shop                                    # or uchron keep shop, to 
 | **A patched machine takes over from a live one**, 90 times | Visitors of the shop waited 0.015 s in the middle case. The longest wait of all was 2.32 s |
 | **The gate killed** right behind a swap, in the middle of an undo, and with a patch under way | The next gate knows which machine serves, and clears away the twins that were left |
 | **The journal falsified on purpose**: one word of a write changed, or a write left out | Refused |
-| **Patches that must not go in**: one that does nothing, one that only says no, one that breaks a page, an update Ubuntu pulled back | Refused, all of them |
+| **Patches that must not go in**: one that does nothing, one that only says no while a page shows what it still does, one that breaks a page, one that is gone after a restart, an update Ubuntu pulled back | Refused, all of them |
+| **An intruder leaves a program that no page shows**, and a patch only says no | Not refused, for every answer is right. The report names the file and the program, for they are in the patched twin and not in the one that was never attacked |
 
 It did not come out like that at once. Of the twenty-four series before this one fifteen were red, and we say
 [what went wrong](docs/results.md#histories-drawn-by-lot). Every log is [public](docs/results.md).
@@ -88,6 +89,10 @@ twin does as well is the application's way, and what only the patched one does i
   one who uses that page: uchron cannot tell, and you can. The line that puts them in is at the end of the report.
   With `--nightly` cron can ask that every night: what one night found stays open in the next. You hear of what is
   new, and else once a week.
+- **[A look at what no answer tells](docs/judging.md#what-no-answer-shows).** Files, programs and open ports that the attack
+  left and the patched twin still has; files that a swap would leave behind; [the keys](docs/judging.md#which-keys-to-change)
+  that were in what the intruder was told. With [`--restart`](docs/judging.md#is-it-still-there-after-a-restart) uchron starts
+  a copy of the patched disk from nothing: a patch that lived in memory only is refused.
 - **[`uchron mend`](docs/agent.md) lets an agent of yours write the patch.** What it asks for is done on copies, never on the server
   that answers visitors. We gave the lab's shop to a real one, `claude -p`, six times. Every time its first patch deleted a
   page that a scanner in the warehouse still used. Nothing it found on the server told it so. The recorded traffic did, and
@@ -133,12 +138,13 @@ the judge.
 
 ## What it cannot do
 
-- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
+- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone. The report lists the keys that were
+  in it, so that you can change them.
 - **Reach back before it watched.** There must be a point from before the break-in, and a journal since.
-- **See what no answer shows.** A page that nobody asked for since, broken by the patch, is not noticed. So read a patch
+- **Refuse what no answer shows.** A page that nobody asked for since, broken by the patch, is not noticed. So read a patch
   before you put it in, an agent's above all.
-- **Follow what did not come in as a request.** What a cron job, or somebody over SSH, wrote since the point is gone after
-  a swap.
+- **Carry over what did not come in as a request.** What a cron job, or somebody over SSH, wrote since the point stays
+  behind on the old machine. Uchron names such files before you swap.
 - **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today.
 
 [The others](docs/limits.md), and [what it costs](docs/costs.md) on an ordinary day.
