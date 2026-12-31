@@ -58,6 +58,12 @@ working in it:
   visitors, two when two did it, one that only opened a link, and an honest author when it was one;
 - four patches after a break-in whose request is known: one that does nothing, one that says no and does it all the
   same, and one that breaks pages must be refused, the right one swapped in;
+- an intruder who leaves a file and a program behind that no page shows, and somebody who writes a file over SSH: uchron must
+  find in the twins what a patch leaves there, blame the right patch for nothing, and name the file that a swap would lose;
+- an intruder who reads a backup through a hole: uchron must name each key in it by its kind, its place and the request that
+  got it, must not take for a key what only talks of one, and must say none of them in any report;
+- a patch that is only in memory, one that leaves the server unable to start, and a right one: with `--restart` the first two
+  must be refused, and no visitor may notice the machines that this takes;
 - a receipt that the shop makes right before a second is over, and hands out right behind that: a patch that spoils only
   receipts must be refused although the twins took the wrong second at first, and the right patch must not have to wait;
 - an agent, a script, that does as the intruder's page tells it, and makes every mistake before it gets the patch right;
