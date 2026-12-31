@@ -19,7 +19,7 @@ import uuid
 from attack import RENAMED, rename, title
 from box import (FIRST, SHOP, SHOP_NET, UCHRON, address, clear, inside, log, loose_disks, machines, network, open_shop,
                  promises, twin_networks, vx, wait_port)
-from round import (CLOSE_HOLE, DATA, FILE, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron,
+from round import (CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron,
                    watch_nets, whole)
 from visitors import Ledger, Visitor, warm_up
 
@@ -28,11 +28,16 @@ SECRET = f"lab-only-{uuid.uuid4().hex}"
 HELPER = "" if os.environ.get("LAB_CLOCK") == "service" else "setsid /root/lab/uchron-clock >/dev/null 2>&1 </dev/null & "
 # Without its secret it does not start, so whoever starts it again has to pass that on.
 STARTS = f'[ -n "$SHOP_SECRET" ] || exit 1; mkdir -p /run/php; {HELPER}php-fpm8.3 -D && nginx; exec sleep infinity'
-# /tmp is in the machine's memory. The file on the disk, which this one only covers, keeps its hole.
-COVER = "/tmp/rename.php"
+# /tmp is in the machine's memory. The web server runs with the settings there, and those on the disk stay as they are.
+SETTINGS = "/tmp/nginx"
+IN_MEMORY = (f"cp -r /etc/nginx {SETTINGS} && rm {SETTINGS}/sites-enabled/default && "
+             f"sed 's,^    location / ,    location = {HOLE} {{ deny all; }}\\n&,' /etc/nginx/sites-available/default >{SETTINGS}/sites-enabled/default && "
+             f"grep -q 'deny all; }}$' {SETTINGS}/sites-enabled/default && grep -q '{HOLE}' {SETTINGS}/sites-enabled/default && "
+             f"sed -i 's,/etc/nginx,{SETTINGS},g' {SETTINGS}/nginx.conf && nginx -s stop; "
+             "for i in $(seq 100); do pgrep -x nginx >/dev/null || break; sleep 0.1; done; "
+             f"nginx -c {SETTINGS}/nginx.conf")
 PATCHES = {
-    "in memory": f"cp {FILE} {COVER} && {CLOSE_HOLE.replace(FILE, COVER)} && chmod 644 {COVER} && mount --bind {COVER} {FILE} && "
-                 "pkill -o -USR2 php-fpm",
+    "in memory": IN_MEMORY,
     # The web server that runs has read its settings already.
     "does not start": f"{CLOSE_HOLE} && echo 'no such setting;' >/etc/nginx/conf.d/broken.conf",
     "right": CLOSE_HOLE,

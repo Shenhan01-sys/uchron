@@ -269,8 +269,9 @@ fn judge(came: &Came) -> (Outcome, String) {
     if came.patched.is_none() {
         let why = format!(
             "the server does not come up with this patch: started from nothing, it answers nobody within {} seconds, and \
-             the unpatched one does after {up:.0}",
-            COMES_UP.as_secs()
+             the unpatched one does within {}",
+            COMES_UP.as_secs(),
+            up.ceil()
         );
         return (Outcome::Down, why);
     }
