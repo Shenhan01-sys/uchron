@@ -25,6 +25,26 @@ use tokio::{
 };
 
 const LONGEST_HOLD_MS: u64 = 60_000;
+fn undo_request(text: &str) -> Res<(bool, Option<(String, String)>)> {
+    match text.trim() {
+        "" => return Ok((false, None)),
+        "anyway" => return Ok((true, None)),
+        _ => {}
+    }
+    let v: Value = serde_json::from_str(text)?;
+    let object = v.as_object().ok_or("guarded undo needs two machine identities")?;
+    if object.len() != 2 {
+        return Err("guarded undo needs two machine identities".into());
+    }
+    let id = |name: &str| -> Res<String> {
+        let value = object.get(name).and_then(Value::as_str).ok_or("missing machine identity")?;
+        if value.is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
+            return Err("invalid machine identity".into());
+        }
+        Ok(value.into())
+    };
+    Ok((false, Some((id("current")?, id("previous")?))))
+}
 /// How many patches are tried side by side at most, each in a twin of its own.
 pub const ABREAST: usize = 3;
 
@@ -71,14 +91,17 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
             }
             ("hold", _) => hold(&gate, rest).await,
             (
-                "point" | "points" | "requests" | "patch" | "rehearse" | "blame" | "exam" | "bench" | "undo" | "keep"
-                | "dismiss",
+                "point" | "points" | "requests" | "patch" | "patch-identified" | "rehearse" | "blame" | "exam"
+                | "bench" | "undo" | "keep" | "undo-identified" | "keep-identified" | "dismiss" | "identity",
                 None,
             ) => {
                 json!({"error":
                 "this gate watches a machine virtax does not know here, so it can only hold and tell its status"})
             }
             ("points", Some(flow)) => flow.list().await.unwrap_or_else(|e| json!({"error": e.to_string()})),
+            ("identity", Some(flow)) => {
+                flow.identity_snapshot().await.unwrap_or_else(|e| json!({"error": e.to_string()}))
+            }
             ("requests", Some(flow)) => requests(flow, rest).await.unwrap_or_else(|e| json!({"error": e.to_string()})),
             ("exam", Some(flow)) => match exam(flow, rest, &mut lines, &mut wr).await {
                 Ok(()) => return Ok(()),
@@ -92,9 +115,11 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 Ok(()) => return Ok(()),
                 Err(e) => json!({"error": e.to_string()}),
             },
-            ("point" | "patch" | "blame" | "undo" | "keep", Some(flow)) => {
-                long(flow.clone(), word, rest, &mut wr).await
-            }
+            (
+                "point" | "patch" | "patch-identified" | "blame" | "undo" | "keep" | "undo-identified"
+                | "keep-identified",
+                Some(flow),
+            ) => long(flow.clone(), word, rest, &mut wr).await,
             _ => json!({"error": format!("unknown command {line:?}")}),
         };
         send(&mut wr, &reply).await?;
@@ -137,6 +162,11 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
         anew: v["anew"] == true,
         baseline: v["baseline"].as_str().map(str::to_string),
         until: v["until"].as_u64(),
+        event: match v["event"].as_str() {
+            Some(e) if e.len() == 32 && e.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => Some(e.into()),
+            Some(_) => return Err("the number of a patch has to be 32 signs of 0 to 9 and a to f".into()),
+            None => None,
+        },
         at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })
@@ -296,8 +326,22 @@ enum Ask {
 /// A command that takes a while. It runs on its own, so a client that goes away does not stop it halfway, and what it
 /// says on the way is passed on as it comes.
 async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) -> Value {
+    let (anyway, expected) = match word {
+        "undo" | "keep" | "undo-identified" | "keep-identified" => match undo_request(rest) {
+            Ok((_, None)) if word.ends_with("-identified") => return json!({"error": "both identities are required"}),
+            Ok((true, _)) if word == "keep" || word == "keep-identified" => {
+                return json!({"error": "keep does not take anyway"});
+            }
+            Ok(request) => request,
+            Err(e) => return json!({"error": e.to_string()}),
+        },
+        _ => (false, None),
+    };
     let ask = match word {
         "patch" => patch_ask(rest).map(Ask::Patch),
+        "patch-identified" => patch_ask(rest)
+            .and_then(|ask| ask.event.is_some().then_some(ask).ok_or("it needs a number of its own".into()))
+            .map(Ask::Patch),
         "blame" => blame_ask(rest).map(Ask::Blame),
         _ => Ok(Ask::Nothing),
     };
@@ -305,7 +349,7 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
         Ok(ask) => ask,
         Err(e) => return json!({"error": e.to_string()}),
     };
-    let (word, anyway) = (word.to_string(), rest.trim() == "anyway");
+    let word = word.to_string();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let job = aside(async move {
         let to = Say::new(tx);
@@ -313,8 +357,14 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
             (_, Ask::Patch(ask)) => flow.patch(ask, &to).await,
             (_, Ask::Blame(ask)) => flow.blame(ask, &to).await,
             ("point", _) => flow.point(false, &to).await,
-            ("undo", _) => flow.undo(anyway, &to).await,
-            _ => flow.keep(&to).await,
+            ("undo" | "undo-identified", _) => match expected.as_ref() {
+                Some((current, previous)) => flow.undo_when(anyway, Some((current, previous)), &to).await,
+                None => flow.undo(anyway, &to).await,
+            },
+            _ => match expected.as_ref() {
+                Some((current, previous)) => flow.keep_when(Some((current, previous)), &to).await,
+                None => flow.keep(&to).await,
+            },
         }
     });
     while let Some(said) = rx.recv().await {
@@ -379,6 +429,30 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn guarded_undo_requires_two_nonempty_identities_and_keeps_old_forms() {
+        assert_eq!(undo_request("").unwrap(), (false, None));
+        assert_eq!(undo_request("anyway").unwrap(), (true, None));
+        assert_eq!(
+            undo_request(r#"{"current":"new","previous":"old"}"#).unwrap(),
+            (false, Some(("new".into(), "old".into())))
+        );
+        for bad in [r#"{"current":"new"}"#, r#"{"current":"","previous":"old"}"#, "other"] {
+            assert!(undo_request(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_patch_takes_a_number_of_its_own_and_nothing_else_in_its_place() {
+        let number = "0123456789abcdef0123456789abcdef";
+        let ask = |event: Value| patch_ask(&json!({"command": "true", "event": event}).to_string());
+        assert_eq!(ask(json!(number)).unwrap().event.as_deref(), Some(number));
+        assert_eq!(ask(Value::Null).unwrap().event, None);
+        for bad in ["", "0123", &number.to_uppercase(), &format!("{number}0"), &number.replace('0', "/")] {
+            assert!(ask(json!(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_flow_that_thinks_hard_keeps_no_visitor_waiting() {

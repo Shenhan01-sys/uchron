@@ -2436,6 +2436,16 @@ impl Twin {
         Ok(())
     }
 
+    /// Every answer of this machine that was other than what visitors were told, in the names that visitors know. One that
+    /// says nothing of the application is not among them, nor one that there was no room for.
+    pub fn retold(&self) -> Vec<(u64, Response)> {
+        let names = self.own_names();
+        let known = |c: &&Change| !matches!(c.status.1, 502..=504);
+        let of =
+            |(no, c): (&u64, &Change)| Some((*no, renamed(Some(c).filter(known)?.response.as_ref()?, &names.theirs())));
+        self.changed.iter().filter_map(of).collect()
+    }
+
     /// When a machine that requests are passed on to does not answer a write: nobody knows whether it has done it, so it
     /// must not get it once more, and somebody has to be told.
     pub fn gives_up(&mut self) -> Option<String> {

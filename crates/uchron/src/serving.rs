@@ -39,7 +39,12 @@ pub struct Last {
     /// The first request the replaced machine did not see. Not known when an undo broke off halfway.
     pub from: Option<u64>,
     pub owed: Owed,
+    /// The number that whoever asked for the last swap gave it.
+    pub event: Option<String>,
 }
+
+/// The machine a swap replaced: the first request it did not see, what it owes, and the number of that swap.
+pub type Replaced<'a> = (&'a Arc<Upstream>, Option<u64>, &'a Owed, Option<&'a str>);
 
 pub struct Serving {
     file: PathBuf,
@@ -56,15 +61,16 @@ impl Serving {
 
     /// Writes down that `up` answers from now on. Called while the gate is held, before the gate turns to it, so that
     /// a gate that breaks off in between still finds the machine that has everything.
-    pub fn write(&self, up: &Upstream, replaced: Option<(&Arc<Upstream>, Option<u64>, &Owed)>) -> io::Result<()> {
+    pub fn write(&self, up: &Upstream, replaced: Option<Replaced>) -> io::Result<()> {
         let known = |up: &Upstream| {
             let tokens = up.tokens.lock().unwrap_or_else(|e| e.into_inner());
             let pairs = tokens.iter().map(|(a, b)| json!([STANDARD.encode(a), STANDARD.encode(b)]));
             json!({"name": up.name, "id": up.id, "tokens": pairs.collect::<Vec<Value>>()})
         };
-        let from = replaced.and_then(|(_, from, _)| from);
+        let from = replaced.and_then(|(_, from, ..)| from);
         let mut line = json!({"answers": known(up), "replaced": replaced.map(|(up, ..)| known(up)), "from": from});
-        if let Some((_, _, owed)) = replaced {
+        if let Some((_, _, owed, event)) = replaced {
+            line["event"] = json!(event);
             line["missed"] = json!(owed.missed);
             line["otherwise"] = json!(owed.otherwise);
         }
@@ -105,6 +111,7 @@ fn read(bytes: &[u8]) -> Option<Last> {
         replaced: if v["replaced"].is_null() { None } else { Some(known(&v["replaced"])?) },
         from: v["from"].as_u64(),
         owed: Owed { missed: numbers(&v["missed"])?, otherwise: numbers(&v["otherwise"])? },
+        event: v["event"].as_str().map(str::to_string),
     })
 }
 
@@ -127,19 +134,20 @@ mod tests {
         let serving = Serving::at(&dir);
         assert_eq!(serving.last().unwrap(), None);
         let owed = Owed { missed: vec![12, 40], otherwise: vec![13] };
-        serving.write(&new, Some((&old, Some(41), &owed))).unwrap();
+        serving.write(&new, Some((&old, Some(41), &owed, Some("n1")))).unwrap();
         let last = serving.last().unwrap().unwrap();
         assert_eq!(
             (last.answers.name.as_str(), last.answers.id.as_str()),
             ("shop-candidate-1", "mch_shop-candidate-1")
         );
         assert_eq!((last.from, last.owed), (Some(41), owed), "an undo that broke off is not forgotten");
+        assert_eq!(last.event.as_deref(), Some("n1"), "whose swap it was is known after a restart");
         assert_eq!(last.replaced, Some(Known { name: "shop".into(), id: "mch_shop".into(), tokens: HashMap::new() }));
         assert_eq!(last.answers.tokens.get(&b"hers\xff"[..]), Some(&b"its".to_vec()));
         assert_eq!(fs::metadata(serving.path()).unwrap().permissions().mode() & 0o777, 0o600, "it holds logins");
         serving.write(&new, None).unwrap();
         let last = serving.last().unwrap().unwrap();
-        assert_eq!((last.replaced, last.owed), (None, Owed::default()));
+        assert_eq!((last.replaced, last.owed, last.event), (None, Owed::default(), None));
         fs::write(serving.path(), b"{\"answers\":").unwrap();
         assert!(serving.last().is_err(), "half a file is never taken for none");
         fs::remove_dir_all(&dir).unwrap();

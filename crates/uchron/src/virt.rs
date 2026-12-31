@@ -122,6 +122,17 @@ pub fn for_twins(ways: &WaysOut) -> WaysOut {
     firsts(ways).map(|way| Way { net: TWIN_NET.to_string(), ..way.clone() }).collect()
 }
 
+/// The ways of these machines, each under its place among them, also when one before it is gone.
+fn ways_of<'a>(machines: impl Iterator<Item = Option<&'a Machine>>) -> WaysOut {
+    let mut all = Vec::new();
+    for (machine, m) in machines.enumerate() {
+        let mut nets: Vec<&Net> = m.into_iter().flat_map(|m| m.shape.nets()).collect();
+        nets.sort_by_key(|n| n.address.is_none());
+        all.extend(nets.into_iter().map(|n| Way { machine, net: n.name.clone(), egress: n.egress.clone() }));
+    }
+    all
+}
+
 /// These nets again, open where those of the machines are that took their place. Whatever else they have stays shut.
 pub fn open_as(shut: WaysOut, theirs: &WaysOut) -> WaysOut {
     let first: Vec<Way> = firsts(&shut).cloned().collect();
@@ -390,15 +401,39 @@ impl Virt {
 
     /// The machines with this id, when all of them run.
     pub async fn runs(&self, id: &str) -> Res<Vec<Machine>> {
-        let mut all = Vec::new();
-        for id in each(id) {
-            let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
-            if m.phase.to_string() != "running" {
-                return Err(format!("{} is {}", m.name, m.phase).into());
-            }
-            all.push(m);
+        let all = self.there(id).await?;
+        match all.iter().find(|m| m.phase.to_string() != "running") {
+            Some(m) => Err(format!("{} is {}", m.name, m.phase).into()),
+            None => Ok(all),
         }
-        Ok(all)
+    }
+
+    /// What is left of the machines with this id, and whether all of them are there and run. After the server itself was
+    /// started again that takes them a while. Only what virtax says is gone counts as gone. When it does not tell how one
+    /// of them is, that is an error, for whoever takes it for gone forgets somebody's way back.
+    pub async fn waited_for(&self, id: &str, limit: Duration) -> Res<(Vec<Machine>, bool)> {
+        let runs = |all: &Vec<Option<Machine>>| all.iter().flatten().all(|m| m.phase.to_string() == "running");
+        let all = until_known(limit, || self.left_of(id), runs).await?;
+        let whole = all.iter().all(Option::is_some) && runs(&all);
+        Ok((all.into_iter().flatten().collect(), whole))
+    }
+
+    /// Each of the machines with this id, or nothing in the place of one that is gone.
+    async fn left_of(&self, id: &str) -> Res<Vec<Option<Machine>>> {
+        // All at once: one that answers slowly takes no time from the others.
+        let one = async |id: &str| -> Res<Option<Machine>> {
+            match self.client.machine(id.parse::<virtax::MachineId>()?).get().await {
+                Err(virtax::Error::Missing(_)) => Ok(None),
+                told => Ok(Some(told?)),
+            }
+        };
+        join_all(each(id).map(one)).await.into_iter().collect()
+    }
+
+    /// The machines with this id, whether they run or not. Fails when one of them is gone.
+    pub async fn there(&self, id: &str) -> Res<Vec<Machine>> {
+        let all = self.left_of(id).await?.into_iter().zip(each(id));
+        all.map(|(m, id)| m.ok_or_else(|| format!("{id} is gone").into())).collect()
     }
 
     /// Takes a point of all machines with this id at once, and waits until all of it is ready: only then is the instant it
@@ -712,18 +747,21 @@ impl Virt {
 
     /// The net a machine is reached by comes first.
     pub async fn ways_out(&self, machines: &str) -> Res<WaysOut> {
-        let mut all = Vec::new();
-        for (machine, id) in each(machines).enumerate() {
-            let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
-            let mut nets: Vec<&Net> = m.shape.nets().collect();
-            nets.sort_by_key(|n| n.address.is_none());
-            all.extend(nets.into_iter().map(|n| Way { machine, net: n.name.clone(), egress: n.egress.clone() }));
-        }
-        Ok(all)
+        Ok(ways_of(self.there(machines).await?.iter().map(Some)))
+    }
+
+    /// The same of those that are left, when some of them are gone.
+    pub async fn ways_left(&self, machines: &str) -> Res<WaysOut> {
+        Ok(ways_of(self.left_of(machines).await?.iter().map(Option::as_ref)))
     }
 
     /// Changes what running machines may send to the outside. One that cannot be changed keeps nobody from the others.
     pub async fn let_out(&self, machines: &str, ways: WaysOut) -> Res<()> {
+        #[cfg(test)]
+        if let Some(all) = &self.pretended {
+            let refuses = all.lock().unwrap().iter().any(|(id, _)| id == "virtax refuses");
+            return if refuses { Err("refused".into()) } else { Ok(()) };
+        }
         let ids: Vec<&str> = each(machines).collect();
         let change = async |Way { machine, net, egress }: Way| -> Res<()> {
             let id = ids.get(machine).ok_or("there is no such machine to let out")?;
@@ -804,6 +842,11 @@ impl Virt {
         let nets = seen.iter().flat_map(|m| m.shape.nets().map(|n| n.network.clone()).collect::<Vec<_>>()).collect();
         let _ = tokio::time::timeout(CLEAR, handle.stop().force().wait()).await;
         let gone = within(CLEAR, "clearing a machine away", handle.remove().disks(RemoveDisks::All)).await;
+        // One that is gone already is no failure.
+        let gone = match gone {
+            Err(e) if matches!(e.downcast_ref::<virtax::Error>(), Some(virtax::Error::Missing(_))) => Ok(()),
+            gone => gone.map(drop),
+        };
         if gone.is_ok() {
             let _ = self.passing.change(|names| seen.is_some_and(|m| names.remove(&m.name)));
         }
@@ -811,9 +854,75 @@ impl Virt {
     }
 }
 
+/// Asks until the answer is `good`. When the time is over, the last answer stands, and an error is one. A question that was
+/// cut short is none.
+async fn until_known<T>(limit: Duration, ask: impl AsyncFn() -> Res<T>, good: impl Fn(&T) -> bool) -> Res<T> {
+    let until = tokio::time::Instant::now() + limit;
+    let mut told = Err("no answer".into());
+    loop {
+        // When half of the time goes by without an answer, it is asked once more, and whichever comes first counts.
+        let first = ask();
+        tokio::pin!(first);
+        let half = until.min(tokio::time::Instant::now() + limit / 2);
+        let heard = match tokio::time::timeout_at(half, &mut first).await {
+            Ok(now) => Some(now),
+            Err(_) => tokio::select! {
+                now = first => Some(now),
+                now = ask() => Some(now),
+                () = tokio::time::sleep_until(until) => None,
+            },
+        };
+        if let Some(now) = heard {
+            told = now;
+        }
+        if told.as_ref().is_ok_and(&good) || tokio::time::Instant::now() >= until {
+            return told;
+        }
+        tokio::time::sleep_until(until.min(tokio::time::Instant::now() + limit / 20)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn who_waits_for_an_answer_takes_no_error_for_one_and_waits_no_longer_than_that() {
+        let limit = Duration::from_millis(200);
+        let ask = async |answers: &[Result<&'static str, &'static str>]| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let next = async || {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answers[n.min(answers.len() - 1)].map_err(Into::into)
+            };
+            until_known(limit, next, |m| *m == "running").await.map_err(|e| e.to_string())
+        };
+        assert_eq!(ask(&[Err("busy"), Err("busy"), Ok("running")]).await, Ok("running"));
+        assert_eq!(ask(&[Ok("starting"), Ok("running")]).await, Ok("running"));
+        assert_eq!(ask(&[Ok("stopped")]).await, Ok("stopped"));
+        assert_eq!(ask(&[Err("busy")]).await, Err("busy".into()), "nobody knows, and that is no answer");
+        // Each answer takes a while, so the time is over in the middle of one. What was told before that still stands.
+        for takes in [7, 13, 30, 120, 160] {
+            let slow = async || {
+                tokio::time::sleep(Duration::from_millis(takes)).await;
+                Ok("stopped")
+            };
+            let told = until_known(limit, slow, |m| *m == "running").await.map_err(|e| e.to_string());
+            assert_eq!(told, Ok("stopped"), "{takes} ms for each");
+        }
+        let (began, asked) = (Instant::now(), std::sync::atomic::AtomicUsize::new(0));
+        let never = until_known(
+            limit,
+            async || {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<Res<()>>().await
+            },
+            |()| true,
+        );
+        assert_eq!(never.await.map_err(|e| e.to_string()), Err("no answer".into()));
+        assert!(began.elapsed() < limit * 3 / 2, "{:?}", began.elapsed());
+        assert_eq!(asked.into_inner(), 2);
+    }
 
     #[tokio::test]
     async fn machines_that_belong_together_go_by_one_id_and_are_called_alike() {
@@ -856,6 +965,7 @@ mod tests {
         let was = vec![way(0, "eth0", true), way(0, "eth1", true), way(1, "lan", false)];
         assert_eq!(for_twins(&was), [way(0, "eth0", true), way(1, "eth0", false)]);
         assert_eq!(shut(&was), [way(0, "eth0", false), way(0, "eth1", false), way(1, "lan", false)]);
+        assert!(ways_of([None, None].into_iter()).is_empty(), "nobody is left");
         // A gate that starts again finds the old ones shut in, and reads what they had from those in their place.
         let now = vec![way(0, "eth0", true), way(1, "eth0", false)];
         assert_eq!(open_as(shut(&was), &now), [way(0, "eth0", true), way(0, "eth1", false), way(1, "lan", false)]);

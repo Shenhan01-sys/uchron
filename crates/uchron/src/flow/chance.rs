@@ -838,6 +838,7 @@ async fn history(seed: u64) -> Outcome {
         anew: false,
         baseline: None,
         until: None,
+        event: None,
     };
     let (late, shops) = (Arc::<Late>::default(), Slot::new(BTreeMap::new()));
     // Often the twins stop now and then, wherever a replay may, as they do when visitors still come.
