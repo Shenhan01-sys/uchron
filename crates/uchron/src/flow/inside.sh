@@ -32,8 +32,8 @@ set +f
 # What a program calls itself is its own choice, and may be nothing. The kernel says which file it runs. Only the kernel's own
 # have none. Never `echo` what strangers wrote: some shells make a new line of a backslash and an n.
 for p in /proc/[0-9]*; do
-  exe=$(readlink "$p/exe" | tr '\n\t' '  ') && [ -n "$exe" ] || continue
-  printf 'p %s\t%s\n' "$exe" "$(tr '\0\n\t' '   ' <"$p/cmdline")"
+  exe=$(readlink "$p/exe") && [ -n "$exe" ] || continue
+  printf 'p %s\t%s\n' "$(printf %s "$exe" | tr '\n\t' '  ')" "$(tr '\0\n\t' '   ' <"$p/cmdline")"
 done 2>/dev/null
 echo "== ports"
 for f in /proc/net/tcp /proc/net/tcp6; do

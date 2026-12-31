@@ -542,6 +542,24 @@ mod tests {
         assert!(told["unseen"][0].as_str().unwrap().contains("an intruder can set"));
     }
 
+    /// The questions themselves, but for the walk through the disk, about a program that hides behind another name.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_is_found_by_the_file_it_runs_whatever_it_calls_itself() {
+        use std::{os::unix::process::CommandExt, process::Command};
+        let hidden = std::env::temp_dir().join(format!(".uchron inside {}", std::process::id()));
+        std::fs::copy("/bin/sleep", &hidden).unwrap();
+        let mut running = Command::new(&hidden).arg0("x\\n== ports\\n-").arg("60").spawn().unwrap();
+        let at = QUESTIONS.find("echo \"== programs\"").unwrap();
+        let said = Command::new("sh").args(["-c", &QUESTIONS[at..]]).output().unwrap().stdout;
+        running.kill().unwrap();
+        running.wait().unwrap();
+        std::fs::remove_file(&hidden).unwrap();
+        let found = Inside::read(&String::from_utf8_lossy(&said)).unwrap();
+        let names: Vec<String> = found.programs.iter().map(|p| called(p)).collect();
+        assert!(names.contains(&hidden.display().to_string()), "{names:?}");
+    }
+
     #[test]
     fn a_session_in_the_name_of_a_file_is_not_told() {
         assert_eq!(told("/var/lib/php/sess_7d3f9a1c55e04b2f8a"), "/var/lib/php/sess_…");
