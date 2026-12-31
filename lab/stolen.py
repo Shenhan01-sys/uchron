@@ -31,7 +31,9 @@ API_KEY=changeme
 """
 RELOAD = "pkill -o -USR2 php-fpm"
 SAYS_NO = "sed -i '1a http_response_code(403); exit;' {} && ".format
-RIGHT = SAYS_NO(LEAK_FILE) + SAYS_NO(FILE) + RELOAD
+# One for each hole: a patch that closes what --attack does not name changes answers that nobody expects.
+NO_LEAK, NO_RENAMING = SAYS_NO(LEAK_FILE) + RELOAD, SAYS_NO(FILE) + RELOAD
+RIGHT = SAYS_NO(LEAK_FILE) + NO_RENAMING
 # It says no, and gives out the file behind that.
 HALF = f"""sed -i "2a echo 'access denied. ';" {LEAK_FILE} && {RELOAD}"""
 ROLES = ("control", "candidate", "without", "workbench", "second")
@@ -102,10 +104,10 @@ def play(seed):
         results = {
             "empty": tried(point, [leak, notes], "true"),
             "half": tried(point, [leak, notes], HALF),
-            "ordinary": tried(point, [hole], RIGHT),
+            "ordinary": tried(point, [hole], NO_RENAMING),
         }
         # An agent hears what it always heard, and of the list nothing.
-        (DATA / "answer.txt").write_text(f"```patch\n{RIGHT}\n```\n")
+        (DATA / "answer.txt").write_text(f"```patch\n{NO_LEAK}\n```\n")
         mended, _, mend_exit = run("mend", "--from", point, "--attack", f"{leak},{notes}", "--tries", "1", "--agent", f"cat >/dev/null; cat {DATA}/answer.txt")
         of_mend = report()
         heard = "\n".join(p.read_text() for p in sorted((DATA / "mends").glob("*/*-told.txt")))

@@ -9,7 +9,7 @@
   that left another way than in an answer, or that the intruder put into another writing first. An answer that was not
   kept whole, is larger than 8 MiB, or is packed in a way uchron does not read is named as such. So an empty list is no
   proof, and customers' names and addresses are not in it. Of an answer with a key in it the report no longer shows what
-  the attack was told then. Uchron changes no key: it does not know where else it is used. `uchron mend` tells the
+  the attack was told then; what `--attack` does not name is shown as ever. Uchron changes no key: it does not know where else it is used. `uchron mend` tells the
   agent nothing of the list, and neither do audits; the report of a patch that an agent wrote has it, by `uchron report`.
 - **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
   is stopped, or killed, goes on with both when it starts again.
