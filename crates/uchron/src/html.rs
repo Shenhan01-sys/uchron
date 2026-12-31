@@ -1,7 +1,10 @@
 //! A report as one page for a browser: the same as the text, and the three histories side by side. The page is a file of
 //! its own. It loads nothing, runs nothing, and what strangers wrote stands in it as text.
 
-use crate::{flow::inside, points::shown};
+use crate::{
+    flow::{inside, stolen},
+    points::shown,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -217,6 +220,7 @@ pub fn page(r: &Value) -> String {
     out.push_str("</div>");
     out.push_str(&histories(r));
     out.push_str(&looks(&r["attack"]));
+    out.push_str(&stolen::card(&r["stolen"], text));
     let groups = r["candidate"]["groups"].as_array().cloned().unwrap_or_default();
     if !groups.is_empty() {
         out.push_str("<h2>What the patch itself changed</h2>");

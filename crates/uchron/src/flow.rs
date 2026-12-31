@@ -19,6 +19,7 @@ mod review;
 pub mod room;
 mod seconds;
 mod sitting;
+pub mod stolen;
 
 pub use bench::Bench;
 pub use blame::{BlameAsk, Page, Sign};
@@ -1364,11 +1365,12 @@ impl Flow {
     /// expects. Whatever happens, a report is written and the twins that are not needed are cleared away.
     pub async fn patch(self: &Arc<Self>, ask: PatchAsk, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
-        self.patched(ask, to).await
+        self.patched(ask, true, to).await
     }
 
-    /// [`Flow::patch`] for whoever has the turn, and the points.
-    async fn patched(self: &Arc<Self>, mut ask: PatchAsk, to: &Say) -> Res<Value> {
+    /// [`Flow::patch`] for whoever has the turn, and the points. `theft` tells whether the attack is one: an audit names
+    /// requests only to be spared them.
+    async fn patched(self: &Arc<Self>, mut ask: PatchAsk, theft: bool, to: &Say) -> Res<Value> {
         if ask.swap && self.kept.lock().await.is_some() {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
@@ -1445,11 +1447,14 @@ impl Flow {
             self.clear_behind(first).await;
         }
         say(to, "the twins that are not needed are cleared away".to_string());
+        let mut stolen = if theft { self.stolen(&ask, birth.next).await } else { Default::default() };
+        let ran = stolen.hushed(ran);
         let mut report = self.write_up(&ask, &birth, &unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["left_behind"] = json!(left_behind);
         report["in_haste"] = json!(in_haste);
         report["seconds"] = json!(started.elapsed().as_secs_f64());
+        let mut report = stolen::told_in(&Arc::new(stolen.into()), report).await;
         self.file(&mut report)?;
         ran.map(|_| report)
     }

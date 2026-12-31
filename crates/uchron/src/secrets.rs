@@ -7,7 +7,7 @@
 
 use crate::{
     Res,
-    http1::Headers,
+    http1::{Headers, Request},
     record::{Record, Tail},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, hash_map::RandomState},
     fmt,
     hash::BuildHasher,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -262,22 +263,41 @@ fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
-/// A part of a JSON, and whether it stands behind a telling name.
-struct Named<'a> {
-    secrets: &'a mut Secrets,
-    named: bool,
+/// How somebody sent a value that nobody else should be told.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sent {
+    Cookie,
+    /// What stands behind the scheme of an `Authorization`, and the password in a `Basic` one.
+    Login,
+    Password,
+    Header,
+    /// A field of a form, a link or a JSON.
+    Field,
 }
 
-impl Named<'_> {
-    fn number<E>(self, n: impl Into<Number>) -> Result<(), E> {
-        if self.named {
-            self.secrets.add(&n.into().to_string());
+/// Whoever wants to hear of such a value: how it was sent, under which name, and what it is.
+type Tell<'a> = dyn FnMut(Sent, &str, &str) + 'a;
+
+/// A part of a JSON, and the telling name that it stands behind, if there is one.
+struct Named<'a, 'b> {
+    tell: &'a mut Tell<'b>,
+    named: Option<&'a str>,
+}
+
+impl Named<'_, '_> {
+    fn value<E>(self, value: &str) -> Result<(), E> {
+        if let Some(name) = self.named {
+            (self.tell)(Sent::Field, name, value);
         }
         Ok(())
     }
+
+    fn number<E>(self, n: impl Into<Number>) -> Result<(), E> {
+        if self.named.is_some() { self.value(&n.into().to_string()) } else { Ok(()) }
+    }
 }
 
-impl<'de> DeserializeSeed<'de> for Named<'_> {
+impl<'de> DeserializeSeed<'de> for Named<'_, '_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, read: D) -> Result<(), D::Error> {
@@ -285,7 +305,7 @@ impl<'de> DeserializeSeed<'de> for Named<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Named<'_> {
+impl<'de> Visitor<'de> for Named<'_, '_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -294,22 +314,19 @@ impl<'de> Visitor<'de> for Named<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut all: A) -> Result<(), A::Error> {
         while let Some(name) = all.next_key::<String>()? {
-            let named = self.named || private(&name) || personal(&name);
-            all.next_value_seed(Named { secrets: self.secrets, named })?;
+            let named = if private(&name) || personal(&name) { Some(name.as_str()) } else { self.named };
+            all.next_value_seed(Named { tell: &mut *self.tell, named })?;
         }
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<(), A::Error> {
-        while all.next_element_seed(Named { secrets: self.secrets, named: self.named })?.is_some() {}
+        while all.next_element_seed(Named { tell: &mut *self.tell, named: self.named })?.is_some() {}
         Ok(())
     }
 
     fn visit_str<E>(self, s: &str) -> Result<(), E> {
-        if self.named {
-            self.secrets.add(s);
-        }
-        Ok(())
+        self.value(s)
     }
 
     fn visit_u64<E>(self, n: u64) -> Result<(), E> {
@@ -330,6 +347,68 @@ impl<'de> Visitor<'de> for Named<'_> {
 
     fn visit_unit<E>(self) -> Result<(), E> {
         Ok(())
+    }
+}
+
+fn fields(form: &str, tell: &mut Tell) {
+    for (name, value) in form.split('&').filter_map(|f| f.split_once('=')) {
+        let name = unescaped(name);
+        if private(&name) || personal(&name) {
+            tell(Sent::Field, &name, value);
+            tell(Sent::Field, &name, &unescaped(value));
+        }
+    }
+}
+
+/// Reads a JSON of any size as it comes: whoever visits may have sent it, and as a whole it could fill the memory. Tells
+/// whether it was one.
+fn read_json(text: &[u8], tell: &mut Tell) -> bool {
+    let mut read = serde_json::Deserializer::from_slice(text);
+    Named { tell, named: None }.deserialize(&mut read).is_ok() && read.end().is_ok()
+}
+
+fn read_headers(headers: &Headers, tell: &mut Tell) {
+    for (name, value) in headers {
+        let value = String::from_utf8_lossy(value);
+        match name.to_ascii_lowercase().as_str() {
+            "cookie" => {
+                value.split(';').filter_map(|c| c.split_once('=')).for_each(|(k, v)| tell(Sent::Cookie, k.trim(), v))
+            }
+            "set-cookie" => {
+                if let Some((k, v)) = value.split(';').next().and_then(|c| c.split_once('=')) {
+                    tell(Sent::Cookie, k.trim(), v);
+                }
+            }
+            "authorization" | "proxy-authorization" => {
+                let (scheme, given) = value.split_once(' ').unwrap_or(("", &value));
+                tell(Sent::Login, name, given);
+                let basic = scheme.eq_ignore_ascii_case("basic").then(|| STANDARD.decode(given).ok()).flatten();
+                if let Some(pair) = basic
+                    && let Some((_, password)) = String::from_utf8_lossy(&pair).split_once(':')
+                {
+                    tell(Sent::Password, name, password);
+                }
+            }
+            lower if private(lower) => tell(Sent::Header, name, &value),
+            _ => {}
+        }
+    }
+}
+
+/// Tells of every value in a request that is somebody's password, key, cookie or token.
+pub fn sent(r: &Request, tell: &mut Tell) {
+    read_headers(&r.headers, tell);
+    if let Some((_, query)) = r.target.split_once('?') {
+        fields(query, tell);
+    }
+    let kind = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+    let all = if kind.starts_with("multipart/") { parts(&kind, &r.body) } else { Vec::new() };
+    for (name, value) in all.iter().filter(|(name, _)| private(name) || personal(name)) {
+        tell(Sent::Field, name, value);
+    }
+    if !read_json(&r.body, tell) && all.is_empty() {
+        fields(&String::from_utf8_lossy(&r.body), tell);
     }
 }
 
@@ -450,67 +529,41 @@ impl Secrets {
         }
     }
 
-    fn fields(&mut self, form: &str) {
-        for (name, value) in form.split('&').filter_map(|f| f.split_once('=')) {
-            if private(&unescaped(name)) || personal(&unescaped(name)) {
-                self.add(value);
-                self.add(&unescaped(value));
-            }
-        }
-    }
-
-    /// Learns from a JSON of any size as it is read: whoever visits may have sent it, and as a whole it could fill the memory.
-    /// Tells whether it was one.
-    fn json(&mut self, text: &[u8]) -> bool {
-        let mut read = serde_json::Deserializer::from_slice(text);
-        Named { secrets: self, named: false }.deserialize(&mut read).is_ok() && read.end().is_ok()
-    }
-
-    fn headers(&mut self, headers: &Headers) {
-        for (name, value) in headers {
-            let value = String::from_utf8_lossy(value);
-            match name.to_ascii_lowercase().as_str() {
-                "cookie" => value.split(';').filter_map(|c| c.split_once('=')).for_each(|(_, v)| self.add(v)),
-                "set-cookie" => {
-                    if let Some((_, v)) = value.split(';').next().and_then(|c| c.split_once('=')) {
-                        self.add(v);
-                    }
-                }
-                "authorization" | "proxy-authorization" => {
-                    let (scheme, given) = value.split_once(' ').unwrap_or(("", &value));
-                    self.add(given);
-                    let basic = scheme.eq_ignore_ascii_case("basic").then(|| STANDARD.decode(given).ok()).flatten();
-                    if let Some(pair) = basic
-                        && let Some((_, password)) = String::from_utf8_lossy(&pair).split_once(':')
-                    {
-                        self.add(password);
-                    }
-                }
-                name if private(name) => self.add(&value),
-                _ => {}
-            }
-        }
-    }
-
     /// Learns what a request and its answer gave away.
     pub fn learn(&mut self, r: &Record) {
-        self.headers(&r.request.headers);
-        self.headers(&r.response.headers);
-        if let Some((_, query)) = r.request.target.split_once('?') {
-            self.fields(query);
-        }
-        let kind = r.request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-        let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
-        let sent = if kind.starts_with("multipart/") { parts(&kind, &r.request.body) } else { Vec::new() };
-        for (name, value) in &sent {
-            if private(name) || personal(name) {
-                self.add(value);
+        let mut tell = |_: Sent, _: &str, value: &str| self.add(value);
+        sent(&r.request, &mut tell);
+        read_headers(&r.response.headers, &mut tell);
+        read_json(&r.response.plain(), &mut tell);
+    }
+
+    /// Remembers a value and gives its number, unless it is too short or there is no room for it.
+    pub fn put(&mut self, value: &str) -> Option<usize> {
+        self.add(value);
+        self.number(value)
+    }
+
+    /// The number of a value that is known.
+    pub fn number(&self, value: &str) -> Option<usize> {
+        let value = value.trim().as_bytes();
+        if value.len() > HEAD { self.long.get(&sum(value)).copied() } else { self.numbers.get(value).copied() }
+    }
+
+    /// Tells where the values that are known stand in a text, and the number of each: at every place the longest. Gives
+    /// whether it came to the end, for a text may be made to take hours.
+    pub fn places(&mut self, text: &str, mut tell: impl FnMut(Range<usize>, usize)) -> bool {
+        self.sort();
+        self.steps = SOME_STEPS + STEPS * text.len();
+        let mut steps = 0;
+        for at in 0..text.len() {
+            if let Some((long, number)) = self.beginning(&text.as_bytes()[at..], &mut steps) {
+                tell(at..at + long, number);
+            }
+            if steps > self.steps {
+                return false;
             }
         }
-        if !self.json(&r.request.body) && sent.is_empty() {
-            self.fields(&String::from_utf8_lossy(&r.request.body));
-        }
-        self.json(&r.response.plain());
+        true
     }
 
     /// Finds what looks like a secret in a text nobody sent through the gate: a value behind a telling name, a private

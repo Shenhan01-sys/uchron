@@ -7,6 +7,7 @@
 use super::{
     AGAIN_IN_STEP, AGAIN_SLOWLY, Birth, Flow, PatchAsk, SAID, Say, Seconds, Start, UNTRUSTED, Unpatched, broken,
     hurried, last_chars, refused, say,
+    stolen::{self, Stolen},
 };
 use crate::{Res, judge::numbers, record::Record, report, rules::blank, secrets, secrets::Secrets, twin::Twin};
 use futures_util::future::join_all;
@@ -36,6 +37,9 @@ pub struct Exam {
     unpatched: Unpatched,
     workbench: Twin,
     pub(super) secrets: Arc<std::sync::Mutex<Secrets>>,
+    /// Which keys left with the attack. That is for the reports on the disk, and not for the agent: somebody who broke in
+    /// may have chosen the names.
+    stolen: Arc<std::sync::Mutex<Stolen>>,
     /// Where the agent lives, when it does not live beside uchron.
     pub(super) room: Option<super::room::Room>,
     _one: Arc<OwnedMutexGuard<()>>,
@@ -132,9 +136,9 @@ impl Flow {
             let window = self.tail.lock().await.window.clone();
             let unpatched = Unpatched::new(control, Some(without.sparing(ask.spared())), window);
             let until = self.complete().await?;
-            let secrets = Default::default();
+            let (secrets, stolen, flow) = (Default::default(), Default::default(), self.clone());
             let mut exam =
-                Exam { flow: self.clone(), ask, birth, until, unpatched, workbench, secrets, room: None, _one: one };
+                Exam { flow, ask, birth, until, unpatched, workbench, secrets, stolen, room: None, _one: one };
             let why = match exam.begin(to).await {
                 Ok(brief) => {
                     // Every patch is held against these twins, so they had better write in the right second.
@@ -151,14 +155,14 @@ impl Flow {
                     let without = self.doubt_arrival(&mut doubts, &exam.birth, &exam.unpatched.control).await;
                     let early = in_step == 0 && self.late.seen();
                     let Some(why) = without.or_else(|| early.then(|| AGAIN_SLOWLY.to_string())) else {
-                        return Err(e);
+                        return Err(self.quietly(&exam.ask, exam.birth.next, e).await);
                     };
                     if why == AGAIN_SLOWLY {
                         in_step = exam.until;
                     }
                     why
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(self.quietly(&exam.ask, exam.birth.next, e).await),
             };
             say(to, why);
             let without = exam.unpatched.without.as_ref().map(|w| &w.id);
@@ -215,6 +219,7 @@ impl Exam {
             .collect();
         // What came before the point as well: the copy holds it.
         secrets::learn(&self.secrets, &flow.tail, self.until.saturating_sub(REMEMBERED)).await?;
+        self.stolen = Arc::new(flow.stolen(&self.ask, self.birth.next).await.into());
         let mut brief = json!({
             "machine": self.birth.up.name, "point": self.birth.point, "requests": self.until - self.birth.next,
             "attack": self.exhibits(&blows, None).await, "attacks": blows.len(), "effects": effects,
@@ -316,6 +321,7 @@ impl Exam {
         };
         let birth = &birth;
         let ran = ran.or_else(|e| refused(Value::Null, format!("the patch could not be examined: {e}")));
+        let ran = self.stolen.lock().unwrap_or_else(|e| e.into_inner()).hushed(ran);
         let mut report = flow.write_up(ask, birth, &self.unpatched, &candidate, &ran, to).await;
         report["run"] = json!(run);
         report["in_haste"] = json!(in_haste);
@@ -325,7 +331,9 @@ impl Exam {
         report["patch"]["said"] = json!(last_chars(&said, SAID));
         report["patch"]["command"] = json!(script);
         report["seconds"] = json!(began.elapsed().as_secs_f64());
-        flow.file(&mut report)?;
+        let mut kept = stolen::told_in(&self.stolen, report.clone()).await;
+        flow.file(&mut kept)?;
+        kept["stolen"] = Value::Null;
         let of = |v: &Value| -> Vec<u64> { v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect() };
         let mut examples: Vec<Value> = Vec::new();
         let groups = report["candidate"]["groups"].as_array().cloned().unwrap_or_default();
@@ -345,7 +353,7 @@ impl Exam {
         Ok(json!({
             "fine": report["fine"], "run": run, "point": birth.point, "against": report["against"], "why": report["why"],
             "patch": {"exit": report["patch"]["exit"], "said": for_the_writer}, "examples": examples,
-            "script": file.display().to_string(), "report": report::text(&report),
+            "script": file.display().to_string(), "report": report::text(&kept),
         }))
     }
 }

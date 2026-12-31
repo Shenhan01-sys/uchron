@@ -8,7 +8,7 @@
 use crate::{
     Res,
     compare::{self, Diff, SHOWN},
-    flow::inside,
+    flow::{inside, stolen},
     http1::Response,
     judge::{Judged, numbers},
     mend::plainly,
@@ -684,6 +684,7 @@ pub fn text(r: &Value) -> String {
     for (i, line) in inside::lines(&r["inside"]).iter().enumerate() {
         out.push(format!("  {}   {line}", if i == 0 { "inside" } else { "      " }));
     }
+    out.extend(stolen::lines(&r["stolen"]));
     for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("  against  {against}"));
     }

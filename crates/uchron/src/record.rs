@@ -108,6 +108,9 @@ const TURN: usize = 64 << 20;
 /// And how many requests are read at once by whoever only wants to see all of them.
 const FEW: usize = 64;
 
+/// Requests by their numbers, without what they were answered.
+pub type Asked = Vec<(u64, Request)>;
+
 /// Where a line stands in the journal.
 #[derive(Clone, Copy)]
 struct Place {
@@ -624,6 +627,36 @@ impl Tail {
         let all: io::Result<Vec<Record>> =
             numbers.iter().map(|no| self.record(*no)).chain(again).filter_map(Result::transpose).collect();
         Ok(Some((all?, last + 1)))
+    }
+
+    /// What the next requests from `no` on and before `until` asked for, in no more than so many bytes or one that is larger,
+    /// and where to go on behind them. Nothing when there is none any more. Their answers are not read.
+    pub fn asked(&self, no: u64, until: u64, bytes: usize) -> io::Result<Option<(Asked, u64)>> {
+        let (first, mut held) = (no.max(self.first), 0);
+        let fits = |no: &u64| {
+            held += self.asks(*no);
+            held <= bytes || *no == first
+        };
+        let numbers: Vec<u64> = (first..until.min(self.complete)).take(FEW).take_while(fits).collect();
+        let Some(last) = numbers.last() else { return Ok(None) };
+        let all: io::Result<Asked> =
+            numbers.iter().filter_map(|no| Some(self.request(*no).transpose()?.map(|r| (*no, r)))).collect();
+        Ok(Some((all?, last + 1)))
+    }
+
+    /// The first of at most so many requests before `no` whose questions take no more than so many bytes together.
+    pub fn back(&self, no: u64, most: u64, bytes: usize) -> u64 {
+        let mut held = 0;
+        let fits = |no: &u64| {
+            held += self.asks(*no);
+            held <= bytes
+        };
+        (no.saturating_sub(most).max(self.first)..no).rev().take_while(fits).last().unwrap_or(no)
+    }
+
+    /// How much of the journal a request takes without its answer.
+    fn asks(&self, no: u64) -> usize {
+        self.entry(no).and_then(|e| e.question).map_or(0, |place| place.len)
     }
 
     pub fn point(&self, id: &str) -> Option<&Point> {
