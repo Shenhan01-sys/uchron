@@ -420,14 +420,14 @@ impl Virt {
 
     /// Each of the machines with this id, or nothing in the place of one that is gone.
     async fn left_of(&self, id: &str) -> Res<Vec<Option<Machine>>> {
-        let mut all = Vec::new();
-        for id in each(id) {
-            all.push(match self.client.machine(id.parse::<virtax::MachineId>()?).get().await {
-                Err(virtax::Error::Missing(_)) => None,
-                told => Some(told?),
-            });
-        }
-        Ok(all)
+        // All at once: one that answers slowly takes no time from the others.
+        let one = async |id: &str| -> Res<Option<Machine>> {
+            match self.client.machine(id.parse::<virtax::MachineId>()?).get().await {
+                Err(virtax::Error::Missing(_)) => Ok(None),
+                told => Ok(Some(told?)),
+            }
+        };
+        join_all(each(id).map(one)).await.into_iter().collect()
     }
 
     /// The machines with this id, whether they run or not. Fails when one of them is gone.
@@ -757,6 +757,11 @@ impl Virt {
 
     /// Changes what running machines may send to the outside. One that cannot be changed keeps nobody from the others.
     pub async fn let_out(&self, machines: &str, ways: WaysOut) -> Res<()> {
+        #[cfg(test)]
+        if let Some(all) = &self.pretended {
+            let refuses = all.lock().unwrap().iter().any(|(id, _)| id == "virtax refuses");
+            return if refuses { Err("refused".into()) } else { Ok(()) };
+        }
         let ids: Vec<&str> = each(machines).collect();
         let change = async |Way { machine, net, egress }: Way| -> Res<()> {
             let id = ids.get(machine).ok_or("there is no such machine to let out")?;
@@ -849,13 +854,17 @@ impl Virt {
     }
 }
 
-/// Asks until the answer is `good`. When the time is over, the last answer stands, and an error is one.
+/// Asks until the answer is `good`. When the time is over, the last answer stands, and an error is one. A question that was
+/// cut short is none.
 async fn until_known<T>(limit: Duration, ask: impl AsyncFn() -> Res<T>, good: impl Fn(&T) -> bool) -> Res<T> {
     let until = tokio::time::Instant::now() + limit;
+    let mut told = Err("no answer".into());
     loop {
         // One that never answers takes half of the time, and is asked once more.
         let half = until.min(tokio::time::Instant::now() + limit / 2);
-        let told = tokio::time::timeout_at(half, ask()).await.unwrap_or_else(|_| Err("no answer".into()));
+        if let Ok(now) = tokio::time::timeout_at(half, ask()).await {
+            told = now;
+        }
         if told.as_ref().is_ok_and(&good) || tokio::time::Instant::now() >= until {
             return told;
         }
@@ -882,6 +891,15 @@ mod tests {
         assert_eq!(ask(&[Ok("starting"), Ok("running")]).await, Ok("running"));
         assert_eq!(ask(&[Ok("stopped")]).await, Ok("stopped"));
         assert_eq!(ask(&[Err("busy")]).await, Err("busy".into()), "nobody knows, and that is no answer");
+        // Each answer takes a while, so the time is over in the middle of one. What was told before that still stands.
+        for takes in [7, 13, 30] {
+            let slow = async || {
+                tokio::time::sleep(Duration::from_millis(takes)).await;
+                Ok("stopped")
+            };
+            let told = until_known(limit, slow, |m| *m == "running").await.map_err(|e| e.to_string());
+            assert_eq!(told, Ok("stopped"), "{takes} ms for each");
+        }
         let (began, asked) = (Instant::now(), std::sync::atomic::AtomicUsize::new(0));
         let never = until_known(
             limit,

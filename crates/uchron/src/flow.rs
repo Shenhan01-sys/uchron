@@ -75,6 +75,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const SILENT: Duration = Duration::from_secs(3);
 /// How often virtax is asked once more to shut in the machine that a swap replaced.
 const SHUT_IN: usize = 3;
+/// And how soon again after that, for as long as it takes.
+const OPEN: Duration = Duration::from_secs(10);
 /// How soon it looks again after something was wrong that may be over by then.
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long it waits for the requests inside to finish, with every new one waiting behind it: hardly at all while it can
@@ -239,6 +241,8 @@ pub struct Kept {
     pub owed: Owed,
     /// The number that whoever asked for this swap gave it, so it can be told from any other.
     pub event: Option<String>,
+    /// Why it may still send something out, as long as virtax did not shut it in. Whoever broke into it may be there.
+    pub open: Option<String>,
 }
 
 /// The twins nobody patches: the witness, which gets every request, and the one that is spared the attack.
@@ -1908,7 +1912,11 @@ impl Flow {
                     if shut_in.is_ok() {
                         say(to, format!("{} may send nothing out while it waits", up.name));
                     }
-                    why = swapped(&candidate.name, &up.name, shut_in.err().map(|e| e.to_string()));
+                    let open = shut_in.err().map(|e| e.to_string());
+                    if let Some(kept) = self.kept.lock().await.as_mut() {
+                        kept.open = open.clone();
+                    }
+                    why = swapped(&candidate.name, &up.name, open);
                     return Ok(Verdict { hurried, patch, clear: true, swapped: true, why, held: longest });
                 }
                 Last::No(no) => {
@@ -1972,7 +1980,7 @@ impl Flow {
         written.map_err(|e| format!("the swap could not be written down: {e}"))?;
         let old = self.gate.set_upstream(new);
         *self.kept.lock().await =
-            Some(Kept { old, from: Some(until), ways, owed: Owed::default(), event: ask.event.clone() });
+            Some(Kept { old, from: Some(until), ways, owed: Owed::default(), event: ask.event.clone(), open: None });
         Ok(Last::In)
     }
 
@@ -2190,7 +2198,7 @@ impl Flow {
         let _turn = self.turn_before_an_exam("somebody undoes a swap, and that goes first").await?;
         let current = self.gate.upstream();
         let (up, from, ways, owed, event) = match &*self.kept.lock().await {
-            Some(Kept { old, from: Some(from), ways, owed, event }) => {
+            Some(Kept { old, from: Some(from), ways, owed, event, .. }) => {
                 (old.clone(), *from, ways.clone(), owed.clone(), event.clone())
             }
             Some(Kept { old, from: None, .. }) => {
@@ -2223,7 +2231,9 @@ impl Flow {
                 *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = old.tokens();
                 let (from, owed) = (Some(old.next), Owed { missed: old.missed, otherwise: old.otherwise });
                 let _ = self.serving.write(&current, Some((&up, from, &owed, event.as_deref())));
-                *self.kept.lock().await = Some(Kept { old: up.clone(), from, ways, owed, event });
+                // It waits again, and may have been let out for the moment in which it was to answer.
+                let open = self.virt.let_out(&up.id, shut(&ways)).await.err().map(|e| e.to_string());
+                *self.kept.lock().await = Some(Kept { old: up.clone(), from, ways, owed, event, open });
                 return Err(e);
             }
         };
@@ -2312,7 +2322,33 @@ impl Flow {
         let undoable = kept.as_ref().is_some_and(|k| k.from.is_some());
         let previous = kept.as_ref().map(|k| k.old.id.clone());
         Ok(json!({"current": self.gate.upstream().id, "previous": previous, "undoable": undoable,
-                  "event": kept.as_ref().and_then(|k| k.event.clone())}))
+                  "event": kept.as_ref().and_then(|k| k.event.clone()),
+                  "shut_in": kept.as_ref().is_none_or(|k| k.open.is_none())}))
+    }
+
+    /// As long as the machine that waits for undo may send something out, asks virtax again and again to shut it in.
+    pub async fn keep_shut(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(OPEN).await;
+            self.shut_in_again().await;
+        }
+    }
+
+    async fn shut_in_again(&self) {
+        // An undo lets it out again, so nobody may be at that now.
+        let Ok(_one) = self.one.try_lock() else { return };
+        let (id, name, ways) = match &*self.kept.lock().await {
+            Some(Kept { old, ways, open: Some(_), .. }) => (old.id.clone(), old.name.clone(), shut(ways)),
+            _ => return,
+        };
+        let open = self.virt.let_out(&id, ways).await.err().map(|e| e.to_string());
+        match &open {
+            None => eprintln!("uchron: {name} is shut in now, and may send nothing out while it waits"),
+            Some(e) => eprintln!("uchron: {name} MAY STILL HAVE A WAY OUT: {e}"),
+        }
+        if let Some(kept) = self.kept.lock().await.as_mut() {
+            kept.open = open;
+        }
     }
 
     /// Makes the last swap final: the machine it replaced is cleared away, and undo is no longer possible.
@@ -2374,7 +2410,7 @@ mod tests {
         for from in [Some(7), None] {
             let old = flow.gate.upstream();
             *flow.kept.lock().await =
-                Some(Kept { old, from, ways: Vec::new(), owed: Owed::default(), event: Some("n1".into()) });
+                Some(Kept { old, from, ways: Vec::new(), owed: Owed::default(), event: Some("n1".into()), open: None });
             let snapshot = flow.identity_snapshot().await.unwrap();
             assert!(snapshot["previous"].is_string());
             assert_eq!(snapshot["event"], "n1");
@@ -2424,6 +2460,33 @@ mod tests {
         assert!(undo_identity_matches(None, "new-1", "old-1"));
     }
 
+    /// virtax does not shut in what waits. Whoever asks is told so until it does, and it is not left at that.
+    #[tokio::test]
+    async fn a_machine_that_could_not_be_shut_in_is_told_of_until_it_is() {
+        let dir = std::env::temp_dir().join(format!("uchron-not-shut-in-{}", std::process::id()));
+        let shop = review::closed().await;
+        let (gate, mut flow) = review::watched(&shop, &dir).await;
+        let refuses = ("virtax refuses".to_string(), String::new());
+        let there = Arc::new(std::sync::Mutex::new(vec![refuses]));
+        flow.virt.pretended = Some(there.clone());
+        let told = async |flow: &Flow| flow.identity_snapshot().await.unwrap()["shut_in"].clone();
+        assert_eq!(told(&flow).await, true, "nothing waits");
+        let (old, open) = (gate.upstream(), Some("no answer".to_string()));
+        *flow.kept.lock().await =
+            Some(Kept { old, from: Some(0), ways: Vec::new(), owed: Owed::default(), event: None, open });
+        assert_eq!(told(&flow).await, false);
+        flow.shut_in_again().await;
+        assert_eq!(told(&flow).await, false, "it was asked for, and refused");
+        there.lock().unwrap().clear();
+        let turn = flow.one.clone().lock_owned().await;
+        flow.shut_in_again().await;
+        drop(turn);
+        assert_eq!(told(&flow).await, false, "somebody may be at an undo, which lets it out");
+        flow.shut_in_again().await;
+        assert_eq!(told(&flow).await, true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The old shop's database is gone, and the shop itself is found under its own id alone. It is no leftover: somebody
     /// decides what becomes of it, and then it goes.
     #[tokio::test]
@@ -2438,7 +2501,8 @@ mod tests {
         let machine = |id: &str| Arc::new(Upstream::new(id.into(), id.into(), addr, crate::clock::Clock::new(addr, 1)));
         gate.set_upstream(machine("new-shop+new-db"));
         let (old, event) = (machine("old-shop+old-db"), Some("n1".to_string()));
-        *flow.kept.lock().await = Some(Kept { old, from: None, ways: Vec::new(), owed: Owed::default(), event });
+        *flow.kept.lock().await =
+            Some(Kept { old, from: None, ways: Vec::new(), owed: Owed::default(), event, open: None });
         for needed in ["old-shop", "old-db", "old-shop+old-db", "new-db", "new-shop+new-db"] {
             assert!(flow.remove(needed).await.is_some_and(|why| why.contains("is needed")), "{needed}");
         }
@@ -2469,6 +2533,7 @@ mod tests {
             ways: Vec::new(),
             owed: Owed::default(),
             event: None,
+            open: None,
         });
         let flow = Arc::new(flow);
         let turn = flow.one.lock().await;
@@ -2489,6 +2554,7 @@ mod tests {
             ways: Vec::new(),
             owed: Owed::default(),
             event: None,
+            open: None,
         });
         drop(turn);
         let error = tokio::time::timeout(Duration::from_secs(2), running)
@@ -2519,6 +2585,7 @@ mod tests {
             ways: Vec::new(),
             owed: Owed::default(),
             event: None,
+            open: None,
         });
         let flow = Arc::new(flow);
         let turn = flow.one.lock().await;
@@ -2539,6 +2606,7 @@ mod tests {
             ways: Vec::new(),
             owed: Owed::default(),
             event: None,
+            open: None,
         });
         drop(turn);
         let result = tokio::time::timeout(Duration::from_secs(2), running)

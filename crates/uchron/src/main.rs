@@ -126,8 +126,8 @@ For automation, --expect-current and --expect-previous together undo only the sw
 patch --swap --json reports them in swap_identity. A missing or changed identity stops the undo before it changes anything.
 The same two options on keep finalize only that swap. patch --identified NUMBER, with 32 signs of 0 to 9 and a to f made up
 beforehand, puts that number into the report of the run, where what became of it can be read when the answer was lost.
-uchron identity tells which machine answers, which one waits for undo, whether that undo is still possible, and the
-number of the swap. It refuses while something else is at work.
+uchron identity tells which machine answers, which one waits for undo, whether that undo is still possible and that
+machine shut in, and the number of the swap. It refuses while something else is at work.
 
 --attack names the requests of a break-in, which uchron requests helps to find. A third twin, unpatched, then lives
 through the same history without them, and the patched one, which gets them, must answer as that one does: the hole is
@@ -560,10 +560,12 @@ async fn watch(raw: &[String]) -> Res<()> {
             let has = v.ways_left(&old.id).await?;
             let ways = virt::open_as(has.clone(), &v.ways_out(&up.id).await?);
             // A gate that went away right after a swap may not have come to this, and whoever broke in may still be there.
-            if let Err(e) = v.let_out(&old.id, virt::shut(&has)).await {
+            // Until virtax does it, whoever asks is told, and it is asked again and again.
+            let open = v.let_out(&old.id, virt::shut(&has)).await.err().map(|e| e.to_string());
+            if let Some(e) = &open {
                 eprintln!("uchron: {} MAY STILL HAVE A WAY OUT: {e}", old.name);
             }
-            kept = Some(flow::Kept { old, from, ways, owed: l.owed, event: l.event });
+            kept = Some(flow::Kept { old, from, ways, owed: l.owed, event: l.event, open });
         }
     }
     if tail.next > 0 {
@@ -595,6 +597,7 @@ async fn watch(raw: &[String]) -> Res<()> {
     let (first, opens) = tokio::sync::oneshot::channel();
     if let Some(flow) = flow.clone() {
         tokio::spawn(flow.clear_leftovers());
+        tokio::spawn(flow.clone().keep_shut());
         tokio::spawn(async move { flow.keep_points(plan, first).await });
     } else {
         drop(first);
