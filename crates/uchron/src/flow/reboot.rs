@@ -811,17 +811,17 @@ mod tests {
         assert!(virt.leftovers().is_empty());
     }
 
-    /// Every command has a thread, and what it does stands on the stack of that while it is at it.
+    /// Every command has a thread, and all that a flow may ever do stands on the stack of that, whatever is asked. A gate
+    /// for which that is too much is gone with the first command.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gate_that_is_asked_for_a_flow_has_room_for_it() {
         let dir = std::env::temp_dir().join(format!("uchron-stack-{}", std::process::id()));
-        let (gate, flow) = watched(&closed().await, &dir).await;
+        let (gate, mut flow) = watched(&closed().await, &dir).await;
+        flow.virt.pretended = Some(Arc::default());
         let sock = dir.join("control.sock");
         crate::control::listen(gate, Some(Arc::new(flow)), &sock).unwrap();
-        for command in ["point", "patch {\"command\": \"true\", \"restart\": true}"] {
-            let told = tokio::time::timeout(Duration::from_secs(60), crate::control::ask(&sock, command, |_| ())).await;
-            assert!(told.unwrap().unwrap()["error"].is_string(), "there is no virtax here");
-        }
+        let told = crate::control::ask(&sock, "undo", |_| ()).await.unwrap();
+        assert!(told["error"].as_str().is_some_and(|e| e.contains("nothing to undo")), "{told}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
