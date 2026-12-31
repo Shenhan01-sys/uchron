@@ -63,13 +63,15 @@
   that ask who is there with a 401 or a 403, but not one that sends everybody to the login. They start with the
   environment that the machine had at the point, and one that somebody changed since is not tried. Machines that are
   watched together are not started again at all.
-- **See two values trade places on a page that is never in one order.** When an application tells the same things now in one
-  order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
-  intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a
-  patch that says no and does it all the same goes in. In a list that keeps its order it does not. In the answer to a
-  write, which cannot be asked for again, it is enough that other pages, whatever they are about, are known to tell those
-  words in both orders. When only the patched twin tells another order there, and no page was seen to do so, a good patch
-  may be refused.
+- **See two values trade places on a page that is never in one order.** When an application tells the same things now in
+  one order and then in another, uchron counts whether every word is still there, and not which stands beside which. If
+  an intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each
+  time, a patch that says no and does it all the same goes in. In a list that keeps its order it does not. There is one
+  gap: a page that somebody opened in the very moment in which two names were swapped, on a list that puts the name in a
+  tag of its own. Uchron may take that page to have stood before the swap, and then says nothing of it. In the answer to
+  a write, which cannot be asked for again, it is enough that other pages, whatever they are about, are known to tell
+  those words in both orders. When only the patched twin tells another order there, and no page was seen to do so, a
+  good patch may be refused.
 - **Keep secrets from an agent that wants them.** What looks like a secret is hidden from what the agent is told. The
   reports on the disk are for you, and keep what a patch printed as it was. An agent that means harm is root on a copy
   of the machine and can have anything printed in disguise. The pages it is shown may hold customers' names, too. Give
