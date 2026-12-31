@@ -25,7 +25,7 @@ use virtax::{
 };
 
 /// How long virtax may take over a point that nobody waits for; over a twin; and over clearing a machine away.
-const UNHURRIED: Duration = Duration::from_secs(900);
+pub const UNHURRIED: Duration = Duration::from_secs(900);
 const TWIN: Duration = Duration::from_secs(120);
 const CLEAR: Duration = Duration::from_secs(60);
 
@@ -541,9 +541,9 @@ impl Virt {
 
     /// Takes a point only to let go of it again. With the first point of a machine all the memory it uses is written out, a
     /// gigabyte in seconds, and with every later one only what it wrote since.
-    pub async fn warm_up(&self, machines: &str, name: &str) -> Res<()> {
+    pub async fn warm_up(&self, limit: Duration, machines: &str, name: &str) -> Res<()> {
         self.passes(name)?;
-        match self.capture(UNHURRIED, machines, name).await {
+        match self.capture(limit, machines, name).await {
             Ok(point) => self.forget_halfway(&point, name).await,
             Err(e) => {
                 self.discard(name).await;

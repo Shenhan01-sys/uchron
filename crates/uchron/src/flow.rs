@@ -1029,7 +1029,7 @@ impl Flow {
         let (mut taken, mut held) = self.gate.hold(|| self.take(&name, own, HASTY)).await;
         if self.settled(&name, &taken).await {
             say(to, gave_way(&held));
-            if self.write_out(&self.gate.upstream()).await.is_ok() {
+            if self.write_out(&self.gate.upstream(), virt::UNHURRIED).await.is_ok() {
                 let name = self.name_for("point")?;
                 let (again, for_it) = self.gate.hold(|| self.take(&name, own, PATIENT)).await;
                 self.settled(&name, &again).await;
@@ -1063,8 +1063,8 @@ impl Flow {
     }
 
     /// Has virtax write out all that is not in its pool yet of a machine's memory. Nobody waits for it.
-    async fn write_out(&self, up: &Upstream) -> Res<()> {
-        self.virt.warm_up(&up.id, &self.name_for("warming")?).await
+    async fn write_out(&self, up: &Upstream, limit: Duration) -> Res<()> {
+        self.virt.warm_up(limit, &up.id, &self.name_for("warming")?).await
     }
 
     /// Whether there is none of these points of a machine, and it was not swapped in either: a twin is born from one.
@@ -1083,7 +1083,8 @@ impl Flow {
     }
 
     /// Before the first point of a machine: has virtax write out all of its memory while the gate does not wait for that.
-    /// Then nobody waits for more than what the machine wrote since.
+    /// Then nobody waits for more than what the machine wrote since. One that was swapped in began with a point's memory,
+    /// but the patch and the look inside it wrote a lot of their own.
     async fn warm_up(&self) {
         let (up, mut warm) = (self.gate.upstream(), self.warm.lock().await);
         if warm.as_ref() == Some(&up.id) {
@@ -1093,9 +1094,11 @@ impl Flow {
         if !matches!(self.full().await, Ok(None)) {
             return;
         }
-        if self.pointless(&up, &points) {
+        if !points.iter().any(|p| p.of == Some(up.is())) {
+            // An undo waits for this, so what a twin wrote gets no longer than a point that visitors wait for.
+            let limit = if self.run_of(&up.name).is_some() { PATIENT } else { virt::UNHURRIED };
             let began = Instant::now();
-            match self.write_out(&up).await {
+            match self.write_out(&up, limit).await {
                 Ok(()) => eprintln!(
                     "uchron: the memory of {} was written out for its first point, in {:.1} s",
                     up.name,
@@ -1265,10 +1268,10 @@ impl Flow {
             if Instant::now() < not_before {
                 continue;
             }
+            let Ok(still) = self.points.try_lock() else { continue }; // a flow needs them as they are
             if plan.every.is_some() {
                 self.warm_up().await;
             }
-            let Ok(still) = self.points.try_lock() else { continue }; // a flow needs them as they are
             let (noisy, gave) = (tries.noisy, tries.gave_way);
             let looked = self.tend(&plan, &mut last, &mut tries).await;
             drop(still);
@@ -1278,7 +1281,7 @@ impl Flow {
             if let Some(name) = tries.unfinished.take() {
                 self.virt.discard(&name).await;
                 if tries.gave_way > gave {
-                    let _ = self.write_out(&self.gate.upstream()).await;
+                    let _ = self.write_out(&self.gate.upstream(), virt::UNHURRIED).await;
                 }
             }
             let (why, pause) = match looked {

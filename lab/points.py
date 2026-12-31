@@ -10,6 +10,7 @@
 The points are counted in virtax itself, not in what uchron says of them."""
 import datetime
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -84,6 +85,7 @@ def unasked(seed):
         new = candidate.get("machine")
         on_new = promises(dict(ledger.promised), named(new))
         fresh = until(lambda: any(p["here"] for p in known()))
+        behind = re.search(r"memory of \S*-candidate-\d+ was written out", (DATA / "watch.log").read_text()) is not None
         undo = uchron("undo")
         write("on the shop again")
         again = uchron(*patch)
@@ -106,6 +108,7 @@ def unasked(seed):
         "swapped in, exit code 0": first.get("swapped") is True and first["exit"] == 0,
         "the patched machine kept every promise, once": whole(on_new),
         "the patched machine gets a point of its own at once": fresh,
+        "and what it wrote until then is put away while visitors go on": behind,
         "undo swapped back, and the same time works once more": undo.get("undone") is True and again.get("swapped") is True,
         "what the intruder did never happened, and the hole is closed": told == LEDGER[1] and once_more == 403,
         "every promise is kept in the end, once": whole(after),

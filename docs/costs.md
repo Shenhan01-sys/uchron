@@ -40,13 +40,16 @@ After a point the machine's memory is mapped anew as it is read, and copied as i
 shoppers, pages took up to 5 seconds for a short while after one. Most of that comes from virtual machines inside virtual
 machines: with one layer less, touching a page of memory cost a sixth or less of the time.
 
-**A point can keep visitors waiting, but not for long.** Most are ready in a fifth of a second. Two things take longer, and
-we found out what by measuring:
+**A point can keep visitors waiting, but not for long.** Most are ready in a fifth of a second. Three things take longer,
+and we found out what by measuring:
 
 - With the first point of a machine virtax writes out all the memory it uses: 6.5 seconds for 1 GiB on GitHub's servers,
-  and 20.6 for 4. So `uchron watch` takes that point before it lets anybody in, and opens the gate behind it. Nobody waits,
-  and no request is older than the first point, unless virtax could not take one: then the gate opens without. When you ask for points only by hand, the memory is written out with the
-  gate open, before the point that visitors wait for: that one then took 0.09 seconds at 2 GiB.
+  and 20.6 for 4. So `uchron watch` takes that point before it lets anybody in, and opens the gate behind it. Nobody
+  waits, and no request is older than the first point, unless virtax could not take one: then the gate opens without.
+  When you ask for points only by hand, the memory is written out with the gate open, before the point that visitors
+  wait for: that one then took 0.09 seconds at 2 GiB.
+- A patched machine that took over has written a lot since it was born: the patch itself, and the lists of files that the look
+  inside it reads. That goes the same way, with the gate open, before its first point. An `undo` in that moment waits for it.
 - Every thirty-odd points virtax merges the layers of memory that they left, and writes the result out. A point that is
   asked for in the meantime waits until that is done: 9.9 seconds at 2 GiB. So a point that is not ready after 4 seconds
   gives way. Visitors go on, virtax finishes its work, and the point is taken once more. Only when that happens twice in a
