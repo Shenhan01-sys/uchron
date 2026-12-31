@@ -860,9 +860,19 @@ async fn until_known<T>(limit: Duration, ask: impl AsyncFn() -> Res<T>, good: im
     let until = tokio::time::Instant::now() + limit;
     let mut told = Err("no answer".into());
     loop {
-        // One that never answers takes half of the time, and is asked once more.
+        // When half of the time goes by without an answer, it is asked once more, and whichever comes first counts.
+        let first = ask();
+        tokio::pin!(first);
         let half = until.min(tokio::time::Instant::now() + limit / 2);
-        if let Ok(now) = tokio::time::timeout_at(half, ask()).await {
+        let heard = match tokio::time::timeout_at(half, &mut first).await {
+            Ok(now) => Some(now),
+            Err(_) => tokio::select! {
+                now = first => Some(now),
+                now = ask() => Some(now),
+                () = tokio::time::sleep_until(until) => None,
+            },
+        };
+        if let Some(now) = heard {
             told = now;
         }
         if told.as_ref().is_ok_and(&good) || tokio::time::Instant::now() >= until {
@@ -892,7 +902,7 @@ mod tests {
         assert_eq!(ask(&[Ok("stopped")]).await, Ok("stopped"));
         assert_eq!(ask(&[Err("busy")]).await, Err("busy".into()), "nobody knows, and that is no answer");
         // Each answer takes a while, so the time is over in the middle of one. What was told before that still stands.
-        for takes in [7, 13, 30] {
+        for takes in [7, 13, 30, 120, 160] {
             let slow = async || {
                 tokio::time::sleep(Duration::from_millis(takes)).await;
                 Ok("stopped")
