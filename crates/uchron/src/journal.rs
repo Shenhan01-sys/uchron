@@ -40,6 +40,23 @@ struct Out {
     owed: Vec<Value>,
 }
 
+impl Out {
+    fn put(&mut self, lines: &[&Value]) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        for line in self.owed.iter().chain(lines.iter().copied()) {
+            serde_json::to_writer(&mut bytes, line).map_err(io::Error::other)?;
+            bytes.push(b'\n');
+        }
+        if let Err(e) = self.file.write_all(&bytes) {
+            let _ = self.file.set_len(self.whole);
+            return Err(e);
+        }
+        self.whole += bytes.len() as u64;
+        self.owed.clear();
+        Ok(())
+    }
+}
+
 /// The second half of a request that never reached the server.
 fn never(no: u64) -> Value {
     json!({"k": "a", "no": no, "never": true})
@@ -199,23 +216,18 @@ impl Journal {
 
     /// Adds a line, after what is owed. A write that fails halfway, on a full disk, is taken back whole.
     fn write(&self, line: &Value) -> io::Result<()> {
-        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        let mut bytes = Vec::new();
-        for line in out.owed.iter().chain([line]) {
-            serde_json::to_writer(&mut bytes, line).map_err(io::Error::other)?;
-            bytes.push(b'\n');
-        }
-        if let Err(e) = out.file.write_all(&bytes) {
-            let _ = out.file.set_len(out.whole);
-            return Err(e);
-        }
-        out.whole += bytes.len() as u64;
-        out.owed.clear();
-        Ok(())
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).put(&[line])
     }
 
+    /// Has everything on the disk, for a clean stop: what is still owed as well, as nothing may come after it.
     pub fn sync(&self) {
-        let _ = self.out.lock().unwrap_or_else(|e| e.into_inner()).file.sync_all();
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if !out.owed.is_empty()
+            && let Err(e) = out.put(&[])
+        {
+            eprintln!("uchron: {} lines are not in the journal: {e}", out.owed.len());
+        }
+        let _ = out.file.sync_all();
     }
 }
 
@@ -320,6 +332,10 @@ mod tests {
         journal.retold(0, &Response::own(200, "OK", "first"));
         journal.retold(3, &Response::own(200, "OK", "last"));
         journal.out.lock().unwrap().file = good;
+        // Nobody comes any more, and the gate is stopped.
+        journal.sync();
+        tail.poll().unwrap();
+        assert_eq!(tail.record(3).unwrap().unwrap().response.body, b"uchron: last\n");
         whole(&journal, 4);
         tail.poll().unwrap();
         let told = |no| String::from_utf8(tail.record(no).unwrap().unwrap().response.body).unwrap();

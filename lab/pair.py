@@ -13,7 +13,7 @@ import time
 
 from attack import RENAMED, rename
 from box import (FIRST, LAB, SHOP, UCHRON, address, arch, cannot_reach, clear, furnish, inside, keep_as, log, loose_disks,
-                 machines, new_machine, open_shop, there, twin_networks, ways_out)
+                 machines, new_machine, open_shop, there, twin_networks, vx, ways_out)
 from round import (CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, journal, open_gate, uchron,
                    watch_nets, whole, with_requests_since)
 from visitors import Ledger, Visitor, warm_up
@@ -130,9 +130,26 @@ def play(seed):
         # Once the old pair is gone, its addresses are free, and the twins' memory still knows them as each other's.
         kept = uchron("keep")
         later = [patch("after keep", "--", "true"), patch("anew", "--from", point, "--attack", str(found[-1].get("no")), "--anew", "--", CLOSE_HOLE)]
+        # One more swap. When the next gate comes, the database of the old pair is gone, and its shop can send again, as it
+        # could if the last gate had gone away before it shut that in.
+        half = patch("half", "--swap", "--", "true")
+        final = pair_of(half)
+        if not all(final):
+            raise RuntimeError(f"the last swap did not go in: {half.get('why') or half.get('error')}")
+        close_gate(gate)
+        vx("machine", "stop", last[1], "--force", "--wait", as_json=False)
+        vx("machine", "remove", last[1], "--disks", "all", as_json=False)
+        net = next(d["name"] for d in vx("machine", "get", last[0])["shape"]["devices"] if d.get("kind") == "net")
+        vx("machine", "egress", last[0], net, "--all", as_json=False)
+        opened = ways_out(last[0])
+        gate = open_gate("--with", DB, "--beside")
+        waits, no_undo = uchron("identity"), uchron("undo")
+        fenced, there_still = ways_out(last[0]), ours()
+        let_go, settled = uchron("keep"), uchron("identity")
+        time.sleep(4)
         stop.set()
         go_home()
-        end = {"kept": promises(ledger.promised, last[1])} if all(last) else {}
+        end = {"kept": promises(ledger.promised, final[1])}
         asked, answered = journal()
         left, disks_left, nets_left = ours(), loose_disks() - disks, twin_networks()
     finally:
@@ -159,11 +176,14 @@ def play(seed):
         "who only listens is not left waiting for a database that is gone": list(listened.values()) == [True, True],
         "a gate that starts again goes on with both, and not with one": before.get("machine") == uchron_name(indexed) and again["exit"] == 0
             and alone.returncode == 1 and "--with" in alone.stderr,
-        "nothing is left but the pair that answers": left == sorted([uchron_name(indexed), uchron_name(indexed).replace(SHOP, DB, 1)]) and len(disks_left) == 2 and len(nets_left) == 1,
+        "half of an old pair is not forgotten: it is shut in again, and stays until somebody lets go of it": any(opened) and not any(fenced)
+            and waits.get("previous") == "+".join(last) and waits.get("undoable") is False and "error" in no_undo and uchron_name(indexed) in there_still,
+        "and then it goes": let_go["exit"] == 0 and let_go.get("left_behind") is None and settled.get("previous") is None and settled.get("current") == "+".join(final),
+        "nothing is left but the pair that answers": left == sorted([uchron_name(half), uchron_name(half).replace(SHOP, DB, 1)]) and len(disks_left) == 2 and len(nets_left) == 1,
     }, {"kind": "pair", "seed": seed, "requests": ledger.requests, "failed": ledger.failed[:5], "promises": end.get("kept"),
         "why": {name: r.get("why") or r.get("error") for name, r in tried.items()}, "seconds": {name: r.get("seconds") for name, r in tried.items()},
         "visitors_waited_ms": right.get("visitors_waited_ms"), "waited": [right.get("visitors_waited_ms"), undone.get("visitors_waited_ms"), indexed.get("visitors_waited_ms")],
-        "patched": patched, "after_undo": after_undo, "index": index, "listened": listened, "ways": [out_before, open_now, shut], "left": left, "alone": alone.stderr[-300:], "steps": right.get("steps")}
+        "patched": patched, "after_undo": after_undo, "index": index, "listened": listened, "ways": [out_before, open_now, shut, opened, fenced], "half": [waits, no_undo.get("error"), let_go], "left": left, "alone": alone.stderr[-300:], "steps": right.get("steps")}
 
 
 def uchron_name(report):

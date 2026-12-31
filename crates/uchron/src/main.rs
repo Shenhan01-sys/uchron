@@ -517,18 +517,20 @@ async fn watch(raw: &[String]) -> Res<()> {
         let mut waits = None;
         if let Some(old) = l.replaced {
             // Not to know how it is must not look like a swap that is final. Whoever starts this again asks again.
-            waits = v.waited_for(&old.id, PATIENCE).await.map_err(|e| {
+            let how = v.waited_for(&old.id, PATIENCE).await.map_err(|e| {
                 format!(
                     "{} waits for undo or keep since an earlier swap, and virtax does not tell how it is: {e}. Start this \
                      again when it does",
                     old.name
                 )
-            })?.map(|how| (old, how));
-            if waits.is_none() {
-                eprintln!(
-                    "uchron: the machine that an earlier swap replaced is gone, so nothing waits for undo any more"
-                );
-            }
+            })?;
+            waits = match how.0.is_empty() {
+                false => Some((old, how)),
+                true => {
+                    eprintln!("uchron: {} is gone, so nothing waits for undo any more", old.name);
+                    None
+                }
+            };
         }
         if let Some((old, (all, runs))) = waits {
             // One that does not run cannot be undone to, but it is there, and keep clears it away.
@@ -536,7 +538,14 @@ async fn watch(raw: &[String]) -> Res<()> {
                 l.from.filter(|_| runs).filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
             match runs {
                 true => eprintln!("uchron: {} waits for undo or keep", old.name),
-                false => eprintln!("uchron: {} does not run, so only keep is possible: it clears it away", old.name),
+                false => {
+                    let (left, of) = (all.len(), virt::each(&old.id).count());
+                    let how = match left == of {
+                        true => "does not run".to_string(),
+                        false => format!("is only there in part, {left} machine of {of}"),
+                    };
+                    eprintln!("uchron: {} {how}, so only keep is possible: it clears it away", old.name);
+                }
             }
             let ips = match all.iter().map(virt::address).collect::<Res<Vec<IpAddr>>>() {
                 Err(_) if !runs => vec![ip],
@@ -548,10 +557,7 @@ async fn watch(raw: &[String]) -> Res<()> {
             let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
             *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
             // The machine that took its place got its way out, and it got none itself. Any other net it has stays shut.
-            let has = match v.ways_out(&old.id).await {
-                Err(_) if !runs => Vec::new(),
-                has => has?,
-            };
+            let has = v.ways_left(&old.id).await?;
             let ways = virt::open_as(has.clone(), &v.ways_out(&up.id).await?);
             // A gate that went away right after a swap may not have come to this, and whoever broke in may still be there.
             if let Err(e) = v.let_out(&old.id, virt::shut(&has)).await {

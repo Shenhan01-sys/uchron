@@ -987,8 +987,10 @@ impl Flow {
 
     /// Clears a machine away, unless it answers visitors or waits for undo.
     async fn remove(&self, id: &str) -> Option<String> {
-        let waits = self.kept.lock().await.as_ref().is_some_and(|k| k.old.id == id);
-        if waits || self.gate.upstream().id == id {
+        // Where two belong together and one is gone, the other goes by its own id, and is needed all the same.
+        let among = |all: &str| virt::each(all).any(|one| virt::each(id).any(|this| this == one));
+        let waits = self.kept.lock().await.as_ref().is_some_and(|k| among(&k.old.id));
+        if waits || among(&self.gate.upstream().id) {
             return Some(format!("{id} is needed, and stays"));
         }
         self.virt.remove(id).await
@@ -2420,6 +2422,34 @@ mod tests {
         assert!(!undo_identity_matches(Some(("new-1", "old-1")), "new-1", "old-2"));
         assert!(!undo_identity_matches(Some(("", "")), "", ""));
         assert!(undo_identity_matches(None, "new-1", "old-1"));
+    }
+
+    /// The old shop's database is gone, and the shop itself is found under its own id alone. It is no leftover: somebody
+    /// decides what becomes of it, and then it goes.
+    #[tokio::test]
+    async fn what_is_left_of_a_pair_that_waits_is_only_cleared_away_with_keep() {
+        let dir = std::env::temp_dir().join(format!("uchron-half-a-pair-{}", std::process::id()));
+        let shop = review::closed().await;
+        let (gate, mut flow) = review::watched(&shop, &dir).await;
+        let of = |id: &str| (id.to_string(), id.to_string());
+        let there = Arc::new(std::sync::Mutex::new(vec![of("new-shop"), of("new-db"), of("old-shop"), of("twin")]));
+        flow.virt.pretended = Some(there.clone());
+        let addr = gate.upstream().addr;
+        let machine = |id: &str| Arc::new(Upstream::new(id.into(), id.into(), addr, crate::clock::Clock::new(addr, 1)));
+        gate.set_upstream(machine("new-shop+new-db"));
+        let (old, event) = (machine("old-shop+old-db"), Some("n1".to_string()));
+        *flow.kept.lock().await = Some(Kept { old, from: None, ways: Vec::new(), owed: Owed::default(), event });
+        for needed in ["old-shop", "old-db", "old-shop+old-db", "new-db", "new-shop+new-db"] {
+            assert!(flow.remove(needed).await.is_some_and(|why| why.contains("is needed")), "{needed}");
+        }
+        assert_eq!(flow.remove("twin").await, None);
+        let left = || there.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        assert_eq!(left(), ["new-shop", "new-db", "old-shop"]);
+        assert_eq!(flow.identity_snapshot().await.unwrap()["previous"], "old-shop+old-db");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let kept = flow.keep_when(Some(("new-shop+new-db", "old-shop+old-db")), &Say::new(tx)).await.unwrap();
+        assert_eq!((left(), &kept["left_behind"]), (vec!["new-shop".into(), "new-db".into()], &Value::Null));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
