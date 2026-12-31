@@ -96,8 +96,12 @@ def play(seed):
         settled = uchron("identity")
         still = title(new), promises(ledger.promised, new)
         # One more swap, and the machine it replaced does not run any more when the next gate comes.
-        write("before the last swap")
+        # Nothing is swapped in while nobody comes, so somebody has to.
+        go_home = five_visitors(ledger, 1.0, seed + 1)
+        time.sleep(4)
         last = uchron("patch", "--json", "--swap", "--identified", NUMBERS[2], "--", "true")
+        time.sleep(2)
+        go_home()
         close_gate(gate)
         vx("machine", "stop", new, "--force", "--wait", as_json=False)
         gate = open_gate()
