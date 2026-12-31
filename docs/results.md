@@ -5,46 +5,45 @@
 <!--series-->
 The [x86-64 workflow](../.github/workflows/x86-64.yml) builds everything from nothing on clean servers of GitHub's,
 every round on a new one. On 31 December it ran each of 27 kinds of rounds three times, every time with other visitors:
-**all 81 rounds passed**, two of them only when run again ([why](#run-again)). [The
-run](https://github.com/Shenhan01-sys/uchron/actions/runs/52893355166) is public, with the log of each, and what each
-said at its end is in [`results/`](../results). The code is that of
-[`9c823ec`](https://github.com/Shenhan01-sys/uchron/commit/9c823ec), on virtax 0.1.23.
+**all 81 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/52924772184) is public, with
+the log of each, and what each said at its end is in [`results/`](../results). The code is that of
+[`1d67753`](https://github.com/Shenhan01-sys/uchron/commit/1d67753), on virtax 0.1.23.
 
-The applications had promised to keep 9,851 tasks, issues, commits and orders. None was lost and none doubled. By the
-reports that the rounds left behind, patched machines took over 90 times, and in each of 281 tries to patch the
+The applications had promised to keep 9,156 tasks, issues, commits and orders. None was lost and none doubled. By the
+reports that the rounds left behind, patched machines took over 90 times, and in each of 282 tries to patch the
 unpatched twin showed that the replay could be trusted. Tries on a journal that we had falsified on purpose are not
 among them: what became of those is in the results of the rounds called tamper.
 
 One goal we had set beforehand was not reached, though no round fails by it. Replaying requests side by side, as they
-came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.06 to 1.08 times as
+came, should have been 1.3 times as fast as one after the other. On these small servers it was 1.04 to 1.10 times as
 fast.
 
-Two points took too long and gave way to visitors after 4.0 seconds; the longest that anybody waited in those rounds was
-4.0 seconds. The table below has only the points that were taken.
+Three points took too long and gave way to visitors after 4.0 seconds; the longest that anybody waited in those rounds
+was 4.3 seconds. The table below has only the points that were taken.
 <!--/series-->
 
 <!--waits-->
 | What visitors waited for | How often | Fastest | Middle | Slowest |
 |---|---|---|---|---|
-| a point of the shop being taken | 222 | 0.066 s | 0.17 s | 1.49 s |
-| the same, eighty in a row and three times over | 245 | 0.069 s | 0.17 s | 2.15 s |
-| a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.070 s | 0.11 s | 2.22 s |
-| a point of the shop and its database, with the gate shut for both | 12 | 0.10 s | 0.19 s | 0.80 s |
-| a point of Gitea being taken | 12 | 0.068 s | 0.20 s | 2.81 s |
-| the patched shop taking over | 75 | 0.005 s | 0.022 s | 1.15 s |
-| the patched shop and its database taking over | 9 | 0.011 s | 0.019 s | 0.28 s |
-| the patched Gitea taking over | 6 | 0.003 s | 0.028 s | 0.15 s |
+| a point of the shop being taken | 224 | 0.067 s | 0.13 s | 1.48 s |
+| the same, eighty in a row and three times over | 245 | 0.060 s | 0.11 s | 2.28 s |
+| a point of a shop with 1 GiB in memory, one every two seconds | 135 | 0.18 s | 0.26 s | 1.14 s |
+| a point of the shop and its database, with the gate shut for both | 12 | 0.11 s | 0.22 s | 0.82 s |
+| a point of Gitea being taken | 12 | 0.075 s | 0.29 s | 1.37 s |
+| the patched shop taking over | 75 | 0.003 s | 0.015 s | 2.32 s |
+| the patched shop and its database taking over | 9 | 0.010 s | 0.024 s | 0.13 s |
+| the patched Gitea taking over | 6 | 0.004 s | 0.008 s | 0.21 s |
 <!--/waits-->
 
 These are times of virtual machines in a virtual machine in a virtual machine. When the last requests before a swap cannot
 be judged within 20 seconds, nothing is swapped and the machine goes on. In an earlier series one Gitea, just updated, took
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
-A green series does not mean that uchron makes no mistakes. Of the twenty-two before it, thirteen were red, one of them
-only because a download broke off before uchron was there. This one was red at first as well ([why](#run-again)). And
-after each of the first seven that were green somebody who read the code still found something that was judged wrongly,
-or could be. [Below](#histories-drawn-by-lot) is what went wrong. The days here are those of UTC. In Jakarta, where
-uchron was written, it is seven hours later.
+A green series does not mean that uchron makes no mistakes. Of the twenty-four before it, fifteen were red, one of them
+only because a download broke off before uchron was there, and one only until it was [run again](#run-again). And after
+each of the first seven that were green somebody who read the code still found something that was judged wrongly, or
+could be. [Below](#histories-drawn-by-lot) is what went wrong. The days here are those of UTC. In Jakarta, where uchron
+was written, it is seven hours later.
 
 ## What the rounds do
 
@@ -104,18 +103,20 @@ notifications by who was faster, and three for what the release changes in its p
 
 The same workflow has 14 more jobs, and each draws 500 histories by lot: an application made up to change its answers in
 many ways, somebody who breaks into it, visitors, and one of 20 kinds of patches, good and bad. The answer to each is
-known beforehand. In the last series uchron's was that one **in all 7,000**. None of these was new: the same 7,000 had
-come up that same morning, in a series on older code that we stopped, and as known there too.
+known beforehand. In the last series uchron's was that one **in all 7,000**, none of which a series had drawn before.
 
-One thing it cannot know: a patch that says no and does the intruder's bidding all the same goes in when no visitor asks
-for a page that would show it. That was so in 1 of the 303 histories with such a patch.
+Two things it cannot know. A patch that says no and does the intruder's bidding all the same goes in when no visitor
+asks for a page that would show it. That was so in 4 of the 283 histories with such a patch. And a patch that sometimes
+serves the page of the time before may go in when somebody read that page while somebody else wrote, and all that
+visitors were shown fits an order in which the patch is right. The answer key lets that pass too, so it is not counted
+below. In 5,653 histories made up with such a patch there were 5 of that kind, and uchron let 4 of them in.
 
-It took thirty-five runs to get there. They drew 236,000 histories, some of them more than once, and in 29 uchron's
+It took thirty-seven runs to get there. They drew 250,000 histories, some of them more than once, and in 30 uchron's
 answer was not the known one. Some of these were mistakes of uchron's, such as a good patch refused, and some were in
-what we had written down as known. **In two a bad patch went in**: in number 19438 one that sometimes serves a page of
-the time before, and in number 28214 one that closes only one of two holes. Two jobs stopped before their end. Runs that
-drew 500 or fewer at the side of something else are not in the table; since series 8 there were thirty-three of these,
-and all came out as known.
+what we had written down as known. **In three a bad patch went in**: in numbers 19438 and 210550 one that sometimes
+serves a page of the time before, and in number 28214 one that closes only one of two holes. Two jobs stopped before
+their end. Runs that drew 500 or fewer at the side of something else are not in the table; since series 8 there were
+thirty-three of these, and all came out as known.
 
 | Run | Code | Histories | Not as known | Job that stopped |
 |---|---|---|---|---|
@@ -154,14 +155,16 @@ and all came out as known.
 | [52410589571](https://github.com/Shenhan01-sys/uchron/actions/runs/52410589571), series 22 | `d75ba27` | 7,000 | | |
 | [52883375206](https://github.com/Shenhan01-sys/uchron/actions/runs/52883375206), stopped by us | `b8b6429` | 7,000 | | |
 | [52893355166](https://github.com/Shenhan01-sys/uchron/actions/runs/52893355166), series 23 | `9c823ec` | 7,000 | | |
+| [52921285470](https://github.com/Shenhan01-sys/uchron/actions/runs/52921285470), series 24 | `8abfb61` | 7,000 | **210550** | |
+| [52924772184](https://github.com/Shenhan01-sys/uchron/actions/runs/52924772184), series 25 | `1d67753` | 7,000 | | |
 
-Of the 29, 24 are drawn again whenever the tests run; the other five had the same causes as some of those, as far as we
+Of the 30, 25 are drawn again whenever the tests run; the other five had the same causes as some of those, as far as we
 could see. With real applications, series 1 failed in 2 of its 69 rounds, and series 2 and 6 in 1. Those two were the
 same thing: `uchron blame` named the right request, in 66.9 and in 83.9 seconds, and we had set a minute. In the last
-series it took 7.3 to 7.5. Series 9 failed in 1 of its 75: an audit of three updates at once took 214 seconds, and we
+series it took 7.7 to 8.2. Series 9 failed in 1 of its 75: an audit of three updates at once took 214 seconds, and we
 had set three minutes. We had put two more tests in front of it, so that it had half as many requests again to go
-through. They come behind it now. In the last series that audit took 89, 120 and 123 seconds, and two series before it
-90, 102 and 166, so on a slow server there is little to spare.
+through. They come behind it now. In the last series that audit took 146, 149 and 166 seconds, and in series 21 90, 102
+and 166, so on a slow server there is little to spare.
 
 Series 11 failed in 1 of its 78, where the lab had not waited for a point from after an update went in. Series 16 failed
 in 1, for the download of virtax broke off before uchron was there; that round alone was run again, and passed. Series
@@ -186,14 +189,22 @@ By the time we ran those two again the archives had moved behind another front, 
 In [the run on `main`](https://github.com/Shenhan01-sys/uchron/actions/runs/52909256429) that followed, the round called
 updates failed. To see whether a package with one letter changed is refused, the lab puts a proxy of its own in between,
 written in Python, and to that the new front answers 403 for every package. So the changed package never came. Uchron
-asks with `curl`, which is served, and it took nothing in. In the series itself, hours before, that package came and was
-refused.
+asks with `curl`, which is served, and it took nothing in. In series 23 itself, hours before, that package came and was
+refused. The proxy now asks under the name of who asked it, and since then the package comes and is refused again.
 
-The kind of round called undone is new in that series. Until then uchron refused every patch and every audit from a
-point before an undo, where visitors had seen other pages in between: the old machine could not tell what the patched
-one had told them. No round had shown that, and no history. We found it when an agent repaired a shop by itself,
-somebody took that back, and asked for it again. It always refused, so nothing wrong got in that way, but the audit of
-the night had no verdict until a point from after the undo was a day old.
+The kind of round called undone is new in series 23. Until then uchron refused every patch and every audit from a point
+before an undo, where visitors had seen other pages in between: the old machine could not tell what the patched one had
+told them. No round had shown that, and no history. We found it when an agent repaired a shop by itself, somebody took
+that back, and asked for it again. It always refused, so nothing wrong got in that way, but the audit of the night had
+no verdict until a point from after the undo was a day old.
+
+In number 210550, in series 24, a bad patch went in, and we changed what is written down as known, not uchron. The patch
+serves the front page of the time before. One visitor's front page was read half before somebody added a thing and half
+behind that, and what they were shown is, word for word, the whole page from behind it. So a twin is asked for it there.
+From there on, the page of the time before is the right one for everybody who came next, and no answer that a visitor
+got tells such a patch from a good one. Uchron could still have known: it asks the witness for such a page in both
+places, and the patched twin only in one. To ask that one twice as well means to change uchron, so it is for a later
+version. The code from before series 23 says the same to that history.
 
 In number 83068 a page tells two things in an order that is rare, and uchron took that for the intruder's work that still showed. A
 good patch could have been refused for the same reason.

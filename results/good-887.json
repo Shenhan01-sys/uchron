@@ -1,0 +1,79 @@
+{
+ "kind": "good",
+ "seed": 887,
+ "requests": 112,
+ "failed": [],
+ "promises": {
+  "promised": 26,
+  "missing": 0,
+  "doubled": 0
+ },
+ "replayed": 38,
+ "changed": [
+  0,
+  0
+ ],
+ "examples": [],
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 7.613598,
+ "undo_waited_ms": 11.252165,
+ "slowest_request_s": 0.2962827682495117,
+ "replay_seconds": [
+  0.665864881,
+  0.537073599
+ ],
+ "original_seconds": 0.6665103435516357,
+ "steps": [
+  [
+   0.205,
+   "point pnt_46de8d48d2b87026a7a9 holds every request below 55; visitors waited 204 ms for it"
+  ],
+  [
+   0.206,
+   "2 twins are born from pnt_46de8d48d2b87026a7a9, each shut in by itself"
+  ],
+  [
+   1.555,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   11.558,
+   "of 33 requests since the point, 33 are replayed, and 0 with the patch"
+  ],
+  [
+   12.355,
+   "lab-shop-candidate-1 is patched and replays from request 55"
+  ],
+  [
+   12.896,
+   "38 requests replayed: 0 answers of lab-shop-candidate-1 are other than the machine's"
+  ],
+  [
+   12.912,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   13.017,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   13.018,
+   "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the patch really changed the file": true,
+  "the control twin answered exactly like the shop": true,
+  "neither twin had a way out": true,
+  "every promise is kept, once": true,
+  "the new machine has the shop's way out": true,
+  "the replaced shop is shut in": true,
+  "the patched machine kept every promise, once": true,
+  "no twin and no disk of one is left behind": true,
+  "the shop itself answers in the end, as free as before": true,
+  "uchron swapped the update in, nothing changed, exit code 0": true,
+  "undo swapped back": true
+ },
+ "passed": true
+}
