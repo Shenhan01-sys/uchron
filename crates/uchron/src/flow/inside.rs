@@ -49,30 +49,36 @@ impl Inside {
     /// Reads what the questions gave. Whoever is root in there may have written any of it.
     fn read(said: &str) -> Look {
         let mut found = Inside::default();
-        let mut part = "";
+        let (mut part, mut hashes) = ("", Vec::new());
         for line in said.lines() {
             if let Some(next) = line.strip_prefix("== ") {
                 part = match next {
-                    "folders" | "files" | "hashes" | "hidden" | "programs" | "ports" | "end" => next,
+                    "files" | "programs" | "ports" | "end" => next,
                     _ => return Err("it answers in a way that is not uchron's".into()),
                 };
                 continue;
             }
             match part {
-                "folders" => drop(line.split_once(' ').map(|(_, path)| found.folders.insert(path.to_string()))),
-                "files" => drop(line.split_once(' ').map(|(is, path)| found.files.insert(path.into(), is.into()))),
-                "hashes" => {
-                    // A path with a backslash in it is told in a way of its own.
-                    let (hash, path) = line.trim_start_matches('\\').split_once("  ").unwrap_or_default();
-                    let path = if line.starts_with('\\') { path.replace("\\\\", "\\") } else { path.to_string() };
-                    if let Some(is) = found.files.get_mut(&path) {
-                        *is = format!("{is} {hash}");
+                "files" => match line.split_once(' ') {
+                    Some(("d", folder)) => drop(found.folders.insert(folder.to_string())),
+                    Some(("f", rest)) => {
+                        let (is, path) = rest.split_once(' ').unwrap_or_default();
+                        found.files.insert(path.to_string(), is.to_string());
                     }
-                }
-                "hidden" => found.hidden += 1,
+                    Some(_) => hashes.push(line),
+                    None => found.hidden += usize::from(line == "!"),
+                },
                 "programs" => drop(found.programs.insert(line.trim_end().to_string())),
                 "ports" => found.ports.extend(u16::from_str_radix(line, 16)),
                 _ => {}
+            }
+        }
+        for line in hashes {
+            // A path with a backslash in it is told in a way of its own.
+            let (hash, path) = line.trim_start_matches('\\').split_once("  ").unwrap_or_default();
+            let path = if line.starts_with('\\') { path.replace("\\\\", "\\") } else { path.to_string() };
+            if let Some(is) = found.files.get_mut(&path) {
+                *is = format!("{is} {hash}");
             }
         }
         if part == "end" { Ok(found) } else { Err("it stopped in the middle of its answer".into()) }
@@ -432,8 +438,8 @@ mod tests {
 
     #[test]
     fn an_answer_is_read_and_one_that_breaks_off_is_not() {
-        let said = "== folders\n755:0:0 /srv\n== files\n644:0:0:3 /srv/a b\n777:0:0:1 /srv/l\n644:0:0:1 /srv/x\\y\n\
-                    == hashes\nabc  /srv/a b\n\\def  /srv/x\\\\y\n== hidden\n.\n== programs\nsh -c x  \n== ports\n0050\n1F90\n";
+        let said = "== files\nabc  /srv/a b\nd /srv\nf 644:0:0:3 /srv/a b\nf 777:0:0:1 /srv/l\nf 644:0:0:1 /srv/x\\y\n\
+                    \\def  /srv/x\\\\y\n!\n== programs\nsh -c x  \n== ports\n0050\n1F90\n";
         assert!(Inside::read(said).is_err());
         let found = Inside::read(&format!("{said}== end\n")).unwrap();
         assert_eq!(found.files["/srv/a b"], "644:0:0:3 abc");

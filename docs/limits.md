@@ -12,10 +12,15 @@
   the clock helper gets in. It takes an `oci` machine, which is one made from an image.
 - **Take back work the application puts off.** Mail that could not leave a twin during the replay may leave the patched
   machine once it has taken over, a second time.
-- **See what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A
+- **Refuse what no answer shows.** It judges by what visitors were told, and `blame` finds only what somebody was shown. A
   page nobody asked for since, broken by the patch or by the intruder, is not noticed. So read a patch before you put it
-  in, an agent's above all. That holds for the intruder's work too: a patch that says no and does it all the same goes
-  in when no answer shows that.
+  in, an agent's above all. A patch that says no and does the intruder's bidding all the same goes in when no answer shows
+  that. But `patch` looks inside the twins as well, and the report warns of files, programs and open ports that the attack
+  left and the patched twin still has.
+- **See everything inside.** That look compares files that changed since the point, by their hash up to 8 MiB and by their
+  size above. A file whose content differs in every twin, as a database's and a log's does, tells nothing, and what was
+  written into one is not noticed. The twins are asked with their own programs: an intruder who was root before the point,
+  and changed those, can lie. A machine without `find`, `stat` and `sha256sum` cannot be looked into, and the report says so.
 - **Check every code that is made of the time.** A second may turn while the machine writes one, and the twins may take
   the wrong one. Two unpatched twins find that out together. Without `--attack` there is only one, and a code that is
   made of the attacker's too, as a commit on top of theirs is, comes out otherwise in the twin that was spared the attack.
@@ -28,7 +33,8 @@
   who wrote something was sent to such a number, uchron says so and does not swap, unless you `--accept` it. Where nobody
   was told the number, it does not notice.
 - **Follow what visitors did not do.** What a cron job, or somebody over SSH, wrote since the point is not in the journal,
-  and is gone after a swap.
+  and is gone after a swap. The report names such files before you swap, but not what they wrote into a file that visitors
+  write as well, a database above all. The old machine still has it until `uchron keep`.
 - **Tell a hole from an answer.** A request of the attack counts as fended off when it is answered otherwise. When it still
   gets the same status and at least half of what it got then, uchron refuses the patch until you have looked and `--accept`
   that request by its number. Three things pass for a no though the hole may be open: a page that tells mostly something

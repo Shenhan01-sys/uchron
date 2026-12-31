@@ -18,18 +18,14 @@ while read -r dev on kind rest; do
   roots="$roots $on"
 done </proc/mounts
 own=$2
-changed() {
-  find $roots -xdev \( -path /run -o -path /proc -o -path /sys -o -path "$own" \) -prune -o $by -$n "$@" 2>/dev/null
-}
-echo "== folders"
-changed -type d ! -path "*$nl*" -exec stat -c '%a:%u:%g %n' {} +
 echo "== files"
-changed \( -type f -o -type l \) ! -path "*$nl*" -exec stat -c '%a:%u:%g:%s %n' {} +
-echo "== hashes"
-# What is larger than 8 MiB is told by its size alone.
-changed -type f -size -16385 ! -path "*$nl*" -exec sha256sum {} +
-echo "== hidden"
-changed -name "*$nl*" -exec sh -c 'for f; do echo .; done' sh {} +
+# One walk for everything. What is larger than 8 MiB is told by its size alone.
+find $roots -xdev \( -path /run -o -path /proc -o -path /sys -o -path "$own" \) -prune -o $by -$n \( \
+  -name "*$nl*" -exec sh -c 'for f; do echo "!"; done' sh {} + \
+  -o -path "*$nl*" \
+  -o -type d -exec stat -c 'd %n' {} + \
+  -o -type l -exec stat -c 'f %a:%u:%g:%s %n' {} + \
+  -o -type f -exec stat -c 'f %a:%u:%g:%s %n' {} + -size -16385 -exec sha256sum {} + \) 2>/dev/null
 echo "== programs"
 set +f
 for p in /proc/[0-9]*; do
