@@ -1,0 +1,513 @@
+{
+ "kind": "tamper",
+ "seed": 879,
+ "requests": 156,
+ "failed": [],
+ "promises": {
+  "promised": 28,
+  "missing": 0,
+  "doubled": 0
+ },
+ "drawn": {
+  "write": 79,
+  "page": 156,
+  "title": "Pack order a29b4b49d4",
+  "call": 125,
+  "of": 24
+ },
+ "since_the_point": 72,
+ "refused": {
+  "a write is reworded": true,
+  "a write is left out": true,
+  "the answer to a write is reworded": true,
+  "a page is reworded": false,
+  "nothing is changed": false
+ },
+ "tried": {
+  "a write is reworded": {
+   "lines": 1,
+   "swapped": false,
+   "exit": 3,
+   "why": "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped",
+   "witness": {
+    "replayed": 104,
+    "changed": 12,
+    "unknown": 0,
+    "never_arrived": 0,
+    "moments": 0,
+    "agreed": []
+   },
+   "examples": [
+    {
+     "differences": 1,
+     "first": [
+      "order",
+      "other"
+     ],
+     "method": "GET",
+     "no": 83,
+     "status": [
+      200,
+      200
+     ],
+     "still": [
+      [
+       "order",
+       "other"
+      ]
+     ],
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "told": [
+      [
+       "order",
+       "other"
+      ]
+     ]
+    },
+    {
+     "differences": 1,
+     "first": [
+      "order",
+      "other"
+     ],
+     "method": "GET",
+     "no": 94,
+     "status": [
+      200,
+      200
+     ],
+     "still": [
+      [
+       "order",
+       "other"
+      ]
+     ],
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "told": [
+      [
+       "order",
+       "other"
+      ]
+     ]
+    },
+    {
+     "differences": 1,
+     "first": [
+      "order",
+      "other"
+     ],
+     "method": "GET",
+     "no": 97,
+     "status": [
+      200,
+      200
+     ],
+     "still": [
+      [
+       "order",
+       "other"
+      ]
+     ],
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "told": [
+      [
+       "order",
+       "other"
+      ]
+     ]
+    }
+   ],
+   "steps": [
+    [
+     0.001,
+     "2 twins are born from pnt_4d13b3bd2db5fdc7baff, each shut in by itself"
+    ],
+    [
+     1.443,
+     "all twins answer; the patch runs in lab-shop-candidate-1"
+    ],
+    [
+     1.494,
+     "lab-shop-candidate-1 is patched and replays from request 72"
+    ],
+    [
+     11.445,
+     "of 104 requests since the point, 104 are replayed, and 104 with the patch"
+    ],
+    [
+     15.595,
+     "the twins that are not needed are cleared away"
+    ],
+    [
+     15.6,
+     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped"
+    ]
+   ],
+   "seconds": 15.6,
+   "serving": "lab-shop",
+   "opened": true,
+   "undone": null,
+   "holds": null,
+   "new": "lab-shop-candidate-1"
+  },
+  "a write is left out": {
+   "lines": 2,
+   "swapped": false,
+   "exit": 3,
+   "why": "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped (lab-shop-control-1 answered too much otherwise by request 144, first at request 83, GET /?controller=BoardViewController&action=show&project_id=2: \"10\" became \"9\")",
+   "witness": {
+    "replayed": 71,
+    "changed": 21,
+    "unknown": 0,
+    "never_arrived": 1,
+    "moments": 0,
+    "agreed": []
+   },
+   "examples": [
+    {
+     "differences": 6,
+     "first": [
+      "10",
+      "9"
+     ],
+     "method": "GET",
+     "no": 83,
+     "status": [
+      200,
+      200
+     ],
+     "still": [],
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "told": [
+      [
+       "10",
+       "9"
+      ],
+      [
+       "10",
+       "9"
+      ],
+      [
+       "10",
+       "9"
+      ],
+      [
+       "color-yellow",
+       "color-blue"
+      ],
+      [
+       "0",
+       ""
+      ],
+      [
+       "\" class=\"\" title='' >Pack order a29b4b49d4</a>            </div>\n            \n            \n\n<div class=\"task-…104d49a5",
+       ""
+      ]
+     ]
+    },
+    {
+     "differences": 1,
+     "first": [
+      "28",
+      "27"
+     ],
+     "method": "POST",
+     "no": 90,
+     "status": [
+      200,
+      200
+     ],
+     "still": [],
+     "target": "/jsonrpc.php",
+     "told": [
+      [
+       "28",
+       "27"
+      ]
+     ]
+    },
+    {
+     "differences": 28,
+     "first": [
+      "11",
+      "10"
+     ],
+     "method": "GET",
+     "no": 94,
+     "status": [
+      200,
+      200
+     ],
+     "still": [],
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "told": [
+      [
+       "11",
+       "10"
+      ],
+      [
+       "11",
+       "10"
+      ],
+      [
+       "11",
+       "10"
+      ],
+      [
+       "color-yellow",
+       "color-blue"
+      ],
+      [
+       "0",
+       ""
+      ],
+      [
+       "",
+       "<li>\n                <a href=\"/?controller=TaskSuppressionController&amp;action=confirm&amp;task_id=24\" class…317c95a1"
+      ],
+      [
+       "Pack",
+       "Send back"
+      ],
+      [
+       "a29b4b49d4",
+       "d4784e719b"
+      ]
+     ]
+    }
+   ],
+   "steps": [
+    [
+     0.001,
+     "2 twins are born from pnt_4d13b3bd2db5fdc7baff, each shut in by itself"
+    ],
+    [
+     1.184,
+     "all twins answer; the patch runs in lab-shop-candidate-1"
+    ],
+    [
+     1.234,
+     "lab-shop-candidate-1 is patched and replays from request 72"
+    ],
+    [
+     11.185,
+     "of 104 requests since the point, 42 are replayed, and 0 with the patch"
+    ],
+    [
+     15.367,
+     "the twins that are not needed are cleared away"
+    ],
+    [
+     15.378,
+     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped (lab-shop-control-1 answered too much otherwise by request 144, first at request 83, GET /?controller=BoardViewController&action=show&project_id=2: \"10\" became \"9\")"
+    ]
+   ],
+   "seconds": 15.4,
+   "serving": "lab-shop",
+   "opened": true,
+   "undone": null,
+   "holds": null,
+   "new": "lab-shop-candidate-1"
+  },
+  "the answer to a write is reworded": {
+   "lines": 1,
+   "swapped": false,
+   "exit": 3,
+   "why": "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped",
+   "witness": {
+    "replayed": 104,
+    "changed": 1,
+    "unknown": 0,
+    "never_arrived": 0,
+    "moments": 0,
+    "agreed": []
+   },
+   "examples": [
+    {
+     "differences": 1,
+     "first": [
+      "refuse",
+      "result"
+     ],
+     "method": "POST",
+     "no": 125,
+     "status": [
+      200,
+      200
+     ],
+     "still": [],
+     "target": "/jsonrpc.php",
+     "told": [
+      [
+       "refuse",
+       "result"
+      ]
+     ]
+    }
+   ],
+   "steps": [
+    [
+     0.001,
+     "2 twins are born from pnt_4d13b3bd2db5fdc7baff, each shut in by itself"
+    ],
+    [
+     1.209,
+     "all twins answer; the patch runs in lab-shop-candidate-1"
+    ],
+    [
+     1.254,
+     "lab-shop-candidate-1 is patched and replays from request 72"
+    ],
+    [
+     3.146,
+     "the twins that are not needed are cleared away"
+    ],
+    [
+     3.146,
+     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped"
+    ]
+   ],
+   "seconds": 3.2,
+   "serving": "lab-shop",
+   "opened": true,
+   "undone": null,
+   "holds": null,
+   "new": "lab-shop-candidate-1"
+  },
+  "a page is reworded": {
+   "lines": 1,
+   "swapped": true,
+   "exit": 0,
+   "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+   "witness": {
+    "replayed": 104,
+    "changed": 0,
+    "unknown": 0,
+    "never_arrived": 0,
+    "moments": 1,
+    "agreed": [
+     {
+      "first": [
+       "other",
+       "order"
+      ],
+      "method": "GET",
+      "no": 156,
+      "target": "/?controller=BoardViewController&action=show&project_id=2"
+     }
+    ]
+   },
+   "examples": [],
+   "steps": [
+    [
+     0.001,
+     "2 twins are born from pnt_4d13b3bd2db5fdc7baff, each shut in by itself"
+    ],
+    [
+     1.175,
+     "all twins answer; the patch runs in lab-shop-candidate-1"
+    ],
+    [
+     1.231,
+     "lab-shop-candidate-1 is patched and replays from request 72"
+    ],
+    [
+     5.249,
+     "104 requests replayed: 0 answers of lab-shop-candidate-1 are other than the machine's"
+    ],
+    [
+     5.315,
+     "lab-shop may send nothing out while it waits"
+    ],
+    [
+     5.778,
+     "the twins that are not needed are cleared away"
+    ],
+    [
+     5.778,
+     "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+    ]
+   ],
+   "seconds": 5.8,
+   "serving": "lab-shop",
+   "opened": true,
+   "undone": true,
+   "holds": {
+    "written": [
+     1,
+     1
+    ],
+    "false": [
+     0,
+     0
+    ]
+   },
+   "new": "lab-shop-candidate-1"
+  },
+  "nothing is changed": {
+   "lines": 0,
+   "swapped": true,
+   "exit": 0,
+   "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+   "witness": {
+    "replayed": 104,
+    "changed": 0,
+    "unknown": 0,
+    "never_arrived": 0,
+    "moments": 0,
+    "agreed": []
+   },
+   "examples": [],
+   "steps": [
+    [
+     0.001,
+     "2 twins are born from pnt_4d13b3bd2db5fdc7baff, each shut in by itself"
+    ],
+    [
+     1.164,
+     "all twins answer; the patch runs in lab-shop-candidate-1"
+    ],
+    [
+     1.215,
+     "lab-shop-candidate-1 is patched and replays from request 72"
+    ],
+    [
+     3.102,
+     "104 requests replayed: 0 answers of lab-shop-candidate-1 are other than the machine's"
+    ],
+    [
+     3.15,
+     "lab-shop may send nothing out while it waits"
+    ],
+    [
+     3.266,
+     "the twins that are not needed are cleared away"
+    ],
+    [
+     3.266,
+     "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+    ]
+   ],
+   "seconds": 3.3,
+   "serving": "lab-shop-candidate-1",
+   "opened": true,
+   "undone": null,
+   "holds": null,
+   "new": "lab-shop-candidate-1"
+  }
+ },
+ "checks": {
+  "no visitor's request failed": true,
+  "one thing was changed each time": true,
+  "T-a a write that says another word is refused": true,
+  "T-b a write that is left out is refused": true,
+  "T-c where only a page was told with another word, the patch goes in": true,
+  "T-c and the report names that page": true,
+  "T-c and the false word is nowhere in the new machine": true,
+  "T-d the journal as it was is accepted, exit code 0": true,
+  "T-d every promise is kept, once": true,
+  "T-e the shop serves all along, and again after undo": true,
+  "T-e and nothing in it was changed": true
+ },
+ "passed": true
+}
