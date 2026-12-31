@@ -396,3 +396,49 @@ async fn a_receipt_is_not_excused_with_a_drawn_code_that_has_the_same_label() {
         }
     }
 }
+
+/// Somebody reads a page beside a write, and is answered right before the second turns. The page shows a time of a week ago,
+/// which nothing but the second it was made in explains. A held clock runs on for a while before it is set back, and in a
+/// busy twin that is long enough to see the next second: it must not be held so late that one twin does and another does not.
+#[tokio::test]
+async fn a_page_from_right_before_a_second_turned_is_of_that_second_in_every_twin() {
+    fn since(shop: &mut Shop, req: &Request, later: i64) -> Response {
+        if req.target != "/" {
+            return plain(shop, req);
+        }
+        let week = (shop.held + shop.runs_on) as i64 - 7 * 86_400 + later;
+        let week = jiff::Timestamp::from_second(week).unwrap();
+        text(&format!("<p>changes: <b>{}</b></p><p>since <b>{week}</b></p>", shop.changes))
+    }
+    let sold: Rules = |shop, req| since(shop, req, 0);
+    let a_second_off: Rules = |shop, req| since(shop, req, 1);
+    let day = Day::new("right-before");
+    let answers = |no: u64, at: f64, res: &Response, beside| day.journal.answer(no, Some(at), 0.0, res, beside);
+    let saved = Response::own(200, "OK", "saved");
+    day.asks_at(0, TURN - 0.6, "/note", "x", false);
+    answers(0, TURN - 0.59, &saved, None);
+    day.asks_at(1, TURN - 0.02, "/note", "x", false);
+    day.asks_at(2, TURN - 0.015, "/", "", false);
+    let mut machine = Shop { changes: 2, held: TURN - 0.01, ..Shop::default() };
+    answers(2, TURN - 0.005, &sold(&mut machine, &request("GET", "/")), Some((1, 2)));
+    answers(1, TURN - 0.004, &saved, Some((2, 3)));
+    let until = day.whole().await;
+    assert_eq!(until, 3);
+    let mut blamed = Vec::new();
+    for (role, rules, runs_on) in
+        [("control", sold, 0.03), ("without", sold, 0.0), ("candidate", sold, 0.03), ("candidate", a_second_off, 0.0)]
+    {
+        let shop = open(rules).await;
+        shop.shop.lock().unwrap().runs_on = runs_on;
+        let twin = day.twin(role, &shop);
+        let mut twin = if role == "control" { twin.strict() } else { twin };
+        twin.catch_up(&day.tail, until).await.unwrap();
+        blamed.push(twin.changed.keys().copied().collect::<Vec<u64>>());
+    }
+    let nobody = Vec::new;
+    assert_eq!(
+        blamed,
+        [nobody(), nobody(), nobody(), vec![2]],
+        "a patch that moves a time by one second is still found"
+    );
+}

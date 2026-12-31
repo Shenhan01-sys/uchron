@@ -40,8 +40,10 @@ struct Shop {
     /// How long it takes for an answer, in milliseconds, and how many more it does the work for and then gives none.
     slow: u64,
     cuts: u64,
-    /// Where its clock is held.
+    /// Where its clock is held, by the second and exactly, and how far it has run on whenever the shop looks at it.
     now: i64,
+    held: f64,
+    runs_on: f64,
 }
 
 /// What a shop answers. A patched one is another such rule.
@@ -109,7 +111,8 @@ async fn open(rules: Rules) -> Open {
                 let mut lines = BufReader::new(rd).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(secs) = line.strip_prefix("T ") {
-                        wall.lock().unwrap().now = secs.parse::<f64>().unwrap() as i64;
+                        let (held, mut shop) = (secs.parse::<f64>().unwrap(), wall.lock().unwrap());
+                        (shop.now, shop.held) = (held as i64, held);
                     }
                     let answer = if line.starts_with("B ") { format!("{AT:.6}\n") } else { "ok\n".into() };
                     let _ = wr.write_all(answer.as_bytes()).await;
