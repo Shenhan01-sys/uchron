@@ -303,6 +303,7 @@ fn looking(point: String, at_once: usize) -> PatchAsk {
         anew: false,
         baseline: None,
         until: None,
+        event: None,
     }
 }
 

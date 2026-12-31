@@ -390,13 +390,32 @@ impl Virt {
 
     /// The machines with this id, when all of them run.
     pub async fn runs(&self, id: &str) -> Res<Vec<Machine>> {
+        let all = self.there(id).await?;
+        match all.iter().find(|m| m.phase.to_string() != "running") {
+            Some(m) => Err(format!("{} is {}", m.name, m.phase).into()),
+            None => Ok(all),
+        }
+    }
+
+    /// The machines with this id, and whether they run. After the server itself was started again that takes them a while.
+    /// Nothing when one of them is gone.
+    pub async fn waited_for(&self, id: &str, limit: Duration) -> Option<(Vec<Machine>, bool)> {
+        let until = tokio::time::Instant::now() + limit;
+        loop {
+            let all = self.there(id).await.ok()?;
+            let runs = all.iter().all(|m| m.phase.to_string() == "running");
+            if runs || tokio::time::Instant::now() >= until {
+                return Some((all, runs));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// The machines with this id, whether they run or not. Fails when one of them is gone.
+    pub async fn there(&self, id: &str) -> Res<Vec<Machine>> {
         let mut all = Vec::new();
         for id in each(id) {
-            let m = self.client.machine(id.parse::<virtax::MachineId>()?).get().await?;
-            if m.phase.to_string() != "running" {
-                return Err(format!("{} is {}", m.name, m.phase).into());
-            }
-            all.push(m);
+            all.push(self.client.machine(id.parse::<virtax::MachineId>()?).get().await?);
         }
         Ok(all)
     }

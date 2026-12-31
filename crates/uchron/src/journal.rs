@@ -180,6 +180,15 @@ impl Journal {
         }
     }
 
+    /// What the machine that an undo brought back answered to request `no`, where that is other than what the visitor was
+    /// told by the machine between. From here on it is what this machine answered, and the first line stays as it was.
+    pub fn retold(&self, no: u64, res: &Response) -> io::Result<()> {
+        self.write(&json!({
+            "k": "retold", "of": no,
+            "s": res.status, "r": res.reason, "h": headers(&res.headers), "b": STANDARD.encode(&res.body),
+        }))
+    }
+
     fn owe(&self, line: Value) {
         self.out.lock().unwrap_or_else(|e| e.into_inner()).owed.push(line);
     }

@@ -72,8 +72,8 @@ usage:
                         [--looks 20] [--tries 5]
   uchron hired <machine> [--check [--known SUM]] [--json]
   uchron dismiss <machine>
-  uchron undo <machine> [--anyway]
-  uchron keep <machine>
+  uchron undo <machine> [--anyway | --expect-current ID --expect-previous ID]
+  uchron keep <machine> [--expect-current ID --expect-previous ID]
   uchron report <machine> [--run N] [--json|--html FILE]
   uchron updates <machine> --into FOLDER [--in MACHINE] [--json]
   uchron hold <machine> --for MS
@@ -122,6 +122,12 @@ The machine a swap replaced keeps running until undo puts it back or keep clears
 request it missed, and stops at a write it does not take; with --anyway it passes over those. When the old machine does
 not take a write, or answers it otherwise than visitors were told, the patched one is kept, shut in, for it holds what
 they were told.
+For automation, --expect-current and --expect-previous together undo only the swap with those machine IDs. A successful
+patch --swap --json reports them in swap_identity. A missing or changed identity stops the undo before it changes anything.
+The same two options on keep finalize only that swap. patch --identified NUMBER, with 32 signs of 0 to 9 and a to f made up
+beforehand, puts that number into the report of the run, where what became of it can be read when the answer was lost.
+uchron identity tells which machine answers, which one waits for undo, whether that undo is still possible, and the
+number of the swap. It refuses while something else is at work.
 
 --attack names the requests of a break-in, which uchron requests helps to find. A third twin, unpatched, then lives
 through the same history without them, and the patched one, which gets them, must answer as that one does: the hole is
@@ -217,7 +223,8 @@ const WATCHING: [&str; 13] = [
     "keep-all",
     "keep-daily",
 ];
-const PATCHING: [&str; 10] = ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json"];
+const PATCHING: [&str; 11] =
+    ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json", "identified"];
 const MENDING: [&str; 18] = [
     "attack",
     "agent",
@@ -376,7 +383,7 @@ async fn run() {
         Some("points") => list(rest).await,
         Some("requests") => requests(rest).await,
         Some("blame") => blame(rest).await,
-        Some(command @ ("point" | "undo" | "keep" | "status")) => simple(command, rest).await,
+        Some(command @ ("point" | "undo" | "keep" | "status" | "identity")) => simple(command, rest).await,
         Some("version" | "--version") => {
             println!("uchron {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -508,24 +515,35 @@ async fn watch(raw: &[String]) -> Res<()> {
             eprintln!("uchron: {name} answers in the place of {machine} since an earlier swap");
         }
         if let Some(old) = l.replaced
-            && let Ok(all) = v.runs(&old.id).await
+            && let Some((all, runs)) = v.waited_for(&old.id, PATIENCE).await
         {
-            let from = l.from.filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
-            eprintln!("uchron: {} waits for undo or keep", old.name);
-            let ips = all.iter().map(virt::address).collect::<Res<Vec<IpAddr>>>()?;
+            // One that does not run cannot be undone to, but it is there, and keep clears it away.
+            let from =
+                l.from.filter(|_| runs).filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);
+            match runs {
+                true => eprintln!("uchron: {} waits for undo or keep", old.name),
+                false => eprintln!("uchron: {} does not run, so only keep is possible: it clears it away", old.name),
+            }
+            let ips = match all.iter().map(virt::address).collect::<Res<Vec<IpAddr>>>() {
+                Err(_) if !runs => vec![ip],
+                ips => ips?,
+            };
             let addr = SocketAddr::new(ips[0], port);
             let clock = of_old.like(ips[0], &ips[1..], 4);
             let tokens = old.tokens;
             let old = Arc::new(gate::Upstream::new(old.name, old.id, addr, clock));
             *old.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
             // The machine that took its place got its way out, and it got none itself. Any other net it has stays shut.
-            let has = v.ways_out(&old.id).await?;
+            let has = match v.ways_out(&old.id).await {
+                Err(_) if !runs => Vec::new(),
+                has => has?,
+            };
             let ways = virt::open_as(has.clone(), &v.ways_out(&up.id).await?);
             // A gate that went away right after a swap may not have come to this, and whoever broke in may still be there.
             if let Err(e) = v.let_out(&old.id, virt::shut(&has)).await {
                 eprintln!("uchron: {} MAY STILL HAVE A WAY OUT: {e}", old.name);
             }
-            kept = Some(flow::Kept { old, from, ways, owed: l.owed });
+            kept = Some(flow::Kept { old, from, ways, owed: l.owed, event: l.event });
         }
     }
     if tail.next > 0 {
@@ -692,7 +710,31 @@ async fn talk(dir: &Path, command: &str) -> Res<()> {
 }
 
 async fn simple(command: &str, raw: &[String]) -> Res<()> {
-    let a = Args::parse(raw, if command == "undo" { &["anyway"] } else { &[] }, 1, false)?;
+    let a = Args::parse(
+        raw,
+        match command {
+            "undo" => &["anyway", "expect-current", "expect-previous"],
+            "keep" => &["expect-current", "expect-previous"],
+            _ => &[],
+        },
+        1,
+        false,
+    )?;
+    if matches!(command, "undo" | "keep") {
+        match (a.flag("expect-current"), a.flag("expect-previous")) {
+            (Some(current), Some(previous))
+                if !current.is_empty() && !previous.is_empty() && a.flag("anyway").is_none() =>
+            {
+                return talk(
+                    &a.data(a.word(0, "machine")?),
+                    &format!("{command}-identified {}", json!({"current": current, "previous": previous})),
+                )
+                .await;
+            }
+            (None, None) => {}
+            _ => return Err("guarded undo needs both identities, without --anyway".into()),
+        }
+    }
     let anyway = if command == "undo" && a.flag("anyway").is_some() { " anyway" } else { "" };
     talk(&a.data(a.word(0, "machine")?), &format!("{command}{anyway}")).await
 }
@@ -797,6 +839,7 @@ fn asking(a: &Args) -> Res<Value> {
         "from": from, "before": before, "swap": a.flag("swap").is_some(), "accept": accept, "attack": attack,
         "anew": a.flag("anew").is_some(), "command": command(&a.rest), "with": with, "in": a.flag("in"),
         "at_once": a.flag("at-once").map(str::parse::<u64>).transpose()?, "baseline": a.flag("baseline"),
+        "event": a.flag("identified"),
     }))
 }
 
@@ -806,7 +849,8 @@ async fn patch(raw: &[String]) -> Res<()> {
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
     }
-    let command = format!("patch {}", asking(&a)?);
+    let verb = if a.flag("identified").is_some() { "patch-identified" } else { "patch" };
+    let command = format!("{verb} {}", asking(&a)?);
     let r = asked(&a.data(machine), &command).await?;
     if a.flag("json").is_some() {
         println!("{r}");
@@ -1292,6 +1336,153 @@ async fn updates(raw: &[String]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn identity_command_asks_the_running_watcher() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("uchron-identity-wire-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            writer.write_all(b"{\"current\":\"new\",\"previous\":\"old\"}\n").await.unwrap();
+            line
+        });
+        let args = ["shop", "--data", dir.to_str().unwrap()].map(String::from);
+        simple("identity", &args).await.unwrap();
+        assert_eq!(gate.await.unwrap(), "identity\n");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identified_patch_cannot_start_on_an_old_watcher() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("uchron-old-watcher-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let args = [
+            "shop",
+            "--data",
+            dir.to_str().unwrap(),
+            "--identified",
+            "0123456789abcdef0123456789abcdef",
+            "--swap",
+            "--from",
+            "pnt_1",
+            "--",
+            "true",
+        ]
+        .map(String::from);
+        assert!(Args::parse(&args, &PATCHING, 1, true).is_ok());
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("patch-identified "), "old watcher would execute: {line}");
+            writer.write_all(b"{\"error\":\"unknown command\"}\n").await.unwrap();
+        });
+        assert!(patch(&args).await.is_err());
+        gate.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_undo_sends_both_identities_to_the_gate() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("uchron-guarded-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            writer.write_all(b"{\"undone\":true}\n").await.unwrap();
+            line
+        });
+        let args =
+            ["shop", "--data", dir.to_str().unwrap(), "--expect-current", "new-id", "--expect-previous", "old-id"]
+                .map(String::from);
+        simple("undo", &args).await.unwrap();
+        let line = gate.await.unwrap();
+        let value: Value = serde_json::from_str(line.strip_prefix("undo-identified ").unwrap()).unwrap();
+        assert_eq!(value, json!({"current":"new-id", "previous":"old-id"}));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_keep_sends_both_identities_to_the_gate() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("uchron-guarded-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gate = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            writer.write_all(b"{\"kept\":true}\n").await.unwrap();
+            line
+        });
+        let args =
+            ["shop", "--data", dir.to_str().unwrap(), "--expect-current", "new-id", "--expect-previous", "old-id"]
+                .map(String::from);
+        simple("keep", &args).await.unwrap();
+        let line = gate.await.unwrap();
+        let value: Value = serde_json::from_str(line.strip_prefix("keep-identified ").unwrap()).unwrap();
+        assert_eq!(value, json!({"current":"new-id", "previous":"old-id"}));
+        assert!(simple("keep", &args[..4]).await.is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identified_undo_and_keep_cannot_start_on_an_old_watcher() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        for command in ["undo", "keep"] {
+            let dir = std::env::temp_dir().join(format!("uchron-old-{command}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("control.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let gate = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(reader).read_line(&mut line).await.unwrap();
+                let old_would_execute = line.starts_with("undo ") || line.starts_with("keep ");
+                if old_would_execute {
+                    writer.write_all(b"{\"executed\":true}\n").await.unwrap();
+                } else {
+                    writer.write_all(b"{\"error\":\"unknown command\"}\n").await.unwrap();
+                }
+                old_would_execute
+            });
+            let args =
+                ["shop", "--data", dir.to_str().unwrap(), "--expect-current", "new-id", "--expect-previous", "old-id"]
+                    .map(String::from);
+            let outcome = simple(command, &args).await;
+            let executed = gate.await.unwrap();
+            assert!(!executed && outcome.is_err(), "old watcher executed guarded {command}");
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
 
     fn args(line: &[&str], known: &[&str], rest: bool) -> Res<Args> {
         Args::parse(&line.iter().map(|w| w.to_string()).collect::<Vec<_>>(), known, 1, rest)

@@ -80,6 +80,10 @@ working in it:
   before anybody comes in, one that takes long must give way, and none may get lost or be left over;
 - a second patch on top of the first, which is refused from a point before the first: that hole would be open again;
 - a gate that is stopped and started again, before a patch and after it;
+- a break-in that is undone, brought back with `undo`, and undone once more from the same point, though visitors saw other
+  pages in between than the old machine tells. Then the gate is killed right behind a swap, and in the middle of an undo,
+  and once the old machine does not run when the next gate comes: `uchron identity` must know which swap it was, and offer
+  no undo that cannot be;
 - a web server that goes away for a while, and a gate that is killed in the middle of its work, once with a patch under
   way: the next gate clears away the twins it left;
 - a journal that somebody changed: with one word of a write changed, or a write left out, uchron must refuse; with one

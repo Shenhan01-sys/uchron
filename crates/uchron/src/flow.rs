@@ -104,6 +104,9 @@ const AGAIN_IN_STEP: &str = "this application works on after it answered, and th
 const NOT_UNDONE: &str =
     "the last requests took too long while visitors waited: nothing undone, and undo can be asked again";
 const TOO_LONG: &str = "the last requests took too long while visitors waited: nothing swapped";
+fn undo_identity_matches(expected: Option<(&str, &str)>, current: &str, previous: &str) -> bool {
+    expected.is_none_or(|(a, b)| !a.is_empty() && !b.is_empty() && a == current && b == previous)
+}
 const UNTRUSTED: &str =
     "the control twin answered differently from the machine, so the replay cannot be trusted: nothing swapped";
 /// How much of what a patch says is kept: the end of it.
@@ -191,6 +194,9 @@ pub struct PatchAsk {
     pub baseline: Option<String>,
     /// A rehearsal sees no request from this number on, although there are more by now: so one can be held against another.
     pub until: Option<u64>,
+    /// A number that whoever asks made up beforehand. It stands in the report, so what became of it can be looked up there
+    /// when the answer was lost.
+    pub event: Option<String>,
 }
 
 impl PatchAsk {
@@ -231,6 +237,8 @@ pub struct Kept {
     pub ways: WaysOut,
     /// What an undo that broke off left undone. The machine that answers now holds it, and must not be cleared away.
     pub owed: Owed,
+    /// The number that whoever asked for this swap gave it, so it can be told from any other.
+    pub event: Option<String>,
 }
 
 /// The twins nobody patches: the witness, which gets every request, and the one that is spared the attack.
@@ -1603,6 +1611,9 @@ impl Flow {
                 say(to, v.why.clone());
                 report["patch"] = v.patch.clone();
                 report["swapped"] = json!(v.swapped);
+                if v.swapped {
+                    report["swap_identity"] = json!({"current": candidate.id, "previous": birth.up.id});
+                }
                 report["why"] = json!(v.why);
                 report["visitors_waited_ms"] = ms(&v.held);
                 // What the command's exit code tells a script: the patch is in, or a rehearsal found nothing against it.
@@ -1613,6 +1624,9 @@ impl Flow {
                 report["fine"] = json!(false);
                 report["error"] = json!(e.to_string());
             }
+        }
+        if let Some(event) = &ask.event {
+            report["event"] = json!(event);
         }
         report["steps"] = to.steps();
         report
@@ -1952,10 +1966,11 @@ impl Flow {
         self.virt.let_out(&candidate.id, for_twins(&ways)).await?;
         let new = candidate.upstream();
         self.virt.keep(&candidate.name)?;
-        let written = self.serving.write(&new, Some((up, Some(until), &Owed::default())));
+        let written = self.serving.write(&new, Some((up, Some(until), &Owed::default(), ask.event.as_deref())));
         written.map_err(|e| format!("the swap could not be written down: {e}"))?;
         let old = self.gate.set_upstream(new);
-        *self.kept.lock().await = Some(Kept { old, from: Some(until), ways, owed: Owed::default() });
+        *self.kept.lock().await =
+            Some(Kept { old, from: Some(until), ways, owed: Owed::default(), event: ask.event.clone() });
         Ok(Last::In)
     }
 
@@ -2165,10 +2180,17 @@ impl Flow {
     /// visitors wrote since the swap. With `anyway` such writes are passed over, and that machine is kept. When it fails
     /// halfway, undo can be asked again: it goes on from where it stopped.
     pub async fn undo(&self, anyway: bool, to: &Say) -> Res<Value> {
+        self.undo_when(anyway, None, to).await
+    }
+
+    /// Conditionally undo only the exact swap named by the caller, checked while the flow has the turn.
+    pub async fn undo_when(&self, anyway: bool, expected: Option<(&str, &str)>, to: &Say) -> Res<Value> {
         let _turn = self.turn_before_an_exam("somebody undoes a swap, and that goes first").await?;
         let current = self.gate.upstream();
-        let (up, from, ways, owed) = match &*self.kept.lock().await {
-            Some(Kept { old, from: Some(from), ways, owed }) => (old.clone(), *from, ways.clone(), owed.clone()),
+        let (up, from, ways, owed, event) = match &*self.kept.lock().await {
+            Some(Kept { old, from: Some(from), ways, owed, event }) => {
+                (old.clone(), *from, ways.clone(), owed.clone(), event.clone())
+            }
             Some(Kept { old, from: None, .. }) => {
                 return Err(format!(
                     "the journal since the swap is not at hand, so what {} missed cannot be replayed into it. It still \
@@ -2179,6 +2201,9 @@ impl Flow {
             }
             None => return Err("nothing to undo: no swap waits".into()),
         };
+        if !undo_identity_matches(expected, &current.id, &up.id) {
+            return Err("the swap changed since this undo was requested: nothing undone".into());
+        }
         let learned = names_for_undo(&up, &current);
         let mut old = Twin::new("old", up.name.clone(), up.id.clone(), up.addr, 0, from)
             .timed_by(up.clock.again(1))
@@ -2189,18 +2214,25 @@ impl Flow {
         old.ready().await?;
         say(to, format!("passing on to {} what {} answered from request {from} on", old.name, current.name));
         // Should this gate break off now, the next one must not replay a second time what the machine gets here.
-        self.serving.write(&current, Some((&up, None, &owed)))?;
+        self.serving.write(&current, Some((&up, None, &owed, event.as_deref())))?;
         let held = match self.bring_back(&mut old, &current, &ways).await {
             Ok(held) => held,
             Err(e) => {
                 *up.tokens.lock().unwrap_or_else(|e| e.into_inner()) = old.tokens();
                 let (from, owed) = (Some(old.next), Owed { missed: old.missed, otherwise: old.otherwise });
-                let _ = self.serving.write(&current, Some((&up, from, &owed)));
-                *self.kept.lock().await = Some(Kept { old: up.clone(), from, ways, owed });
+                let _ = self.serving.write(&current, Some((&up, from, &owed, event.as_deref())));
+                *self.kept.lock().await = Some(Kept { old: up.clone(), from, ways, owed, event });
                 return Err(e);
             }
         };
         *self.kept.lock().await = None;
+        // Whoever replays this time once more is held against what this machine told, for that is where its data comes from.
+        for (no, res) in old.retold() {
+            if let Err(e) = self.gate.journal().retold(no, &res) {
+                say(to, format!("what {} answered to request {no} is not in the journal: {e}", old.name));
+                break;
+            }
+        }
         let (missed, otherwise) = (old.missed.clone(), old.otherwise.clone());
         let (removed, left) = match missed.is_empty() && otherwise.is_empty() {
             true => (Some(&current.name), self.remove(&current.id).await),
@@ -2273,24 +2305,84 @@ impl Flow {
         done.map(|()| held)
     }
 
+    /// Read a consistent swap identity without interrupting an operation already in progress.
+    pub async fn identity_snapshot(&self) -> Res<Value> {
+        let _one = self.one.try_lock().map_err(|_| "another operation is in progress")?;
+        let kept = self.kept.lock().await;
+        // A gate that went away in the middle of an undo leaves both machines, and nothing to go on with but keep.
+        let undoable = kept.as_ref().is_some_and(|k| k.from.is_some());
+        let previous = kept.as_ref().map(|k| k.old.id.clone());
+        Ok(json!({"current": self.gate.upstream().id, "previous": previous, "undoable": undoable,
+                  "event": kept.as_ref().and_then(|k| k.event.clone())}))
+    }
+
     /// Makes the last swap final: the machine it replaced is cleared away, and undo is no longer possible.
     pub async fn keep(&self, to: &Say) -> Res<Value> {
+        self.keep_when(None, to).await
+    }
+
+    /// Finalize only the exact swap named by the caller, checked while the flow has the turn.
+    pub async fn keep_when(&self, expected: Option<(&str, &str)>, to: &Say) -> Res<Value> {
         let _turn = self.turn().await?;
         let mut waits = self.kept.lock().await;
+        if let Some(kept) = waits.as_ref()
+            && !undo_identity_matches(expected, &self.gate.upstream().id, &kept.old.id)
+        {
+            return Err("the swap changed since finalization was requested: nothing finalized".into());
+        }
         if waits.is_some() {
             self.serving.write(&self.gate.upstream(), None)?;
         }
         let kept = waits.take().ok_or("nothing to keep: no swap waits")?;
         // It waits no more, and may go.
         let left = self.virt.remove(&kept.old.id).await;
-        say(to, format!("{} is cleared away; the swap is final", kept.old.name));
+        say(to, keep_notice(&kept.old.name, left.is_some()));
         Ok(json!({"kept": self.gate.upstream().name, "removed": kept.old.name, "left_behind": left}))
+    }
+}
+
+fn keep_notice(name: &str, cleanup_failed: bool) -> String {
+    if cleanup_failed {
+        format!("the swap is final, but {name} could not be cleared away")
+    } else {
+        format!("{name} is cleared away; the swap is final")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_notice_reports_failed_cleanup() {
+        assert!(keep_notice("old", true).contains("could not"));
+        assert!(!keep_notice("old", true).contains("is cleared away"));
+        assert!(keep_notice("old", false).contains("cleared away"));
+    }
+
+    #[tokio::test]
+    async fn identity_snapshot_refuses_when_another_flow_has_the_turn() {
+        let dir = std::env::temp_dir().join(format!("uchron-identity-busy-{}", std::process::id()));
+        let shop = review::closed().await;
+        let (_gate, flow) = review::watched(&shop, &dir).await;
+        let guard = flow.one.lock().await;
+        assert!(flow.identity_snapshot().await.is_err());
+        drop(guard);
+        let snapshot = flow.identity_snapshot().await.unwrap();
+        assert!(snapshot["current"].is_string());
+        assert!(snapshot["previous"].is_null());
+        assert_eq!(snapshot["undoable"], false, "there is nothing to undo");
+        for from in [Some(7), None] {
+            let old = flow.gate.upstream();
+            *flow.kept.lock().await =
+                Some(Kept { old, from, ways: Vec::new(), owed: Owed::default(), event: Some("n1".into()) });
+            let snapshot = flow.identity_snapshot().await.unwrap();
+            assert!(snapshot["previous"].is_string());
+            assert_eq!(snapshot["event"], "n1");
+            assert_eq!(snapshot["undoable"], from.is_some(), "undo needs to know what the machine missed");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_race_is_over_when_the_last_twin_is_near_and_none_ends_it_before_the_patch_is_in() {
@@ -2322,5 +2414,113 @@ mod tests {
         assert!(!unseen(&t, &Rule::parse("all").unwrap()));
         t.replayed = 1;
         assert!(!unseen(&t, &[]));
+    }
+
+    #[test]
+    fn undo_identity_must_match_both_machines() {
+        assert!(undo_identity_matches(Some(("new-1", "old-1")), "new-1", "old-1"));
+        assert!(!undo_identity_matches(Some(("new-1", "old-1")), "new-2", "old-1"));
+        assert!(!undo_identity_matches(Some(("new-1", "old-1")), "new-1", "old-2"));
+        assert!(!undo_identity_matches(Some(("", "")), "", ""));
+        assert!(undo_identity_matches(None, "new-1", "old-1"));
+    }
+
+    #[tokio::test]
+    async fn guarded_undo_checks_identity_after_waiting_for_its_turn() {
+        let dir = std::env::temp_dir().join(format!("uchron-undo-guard-race-{}", std::process::id()));
+        let shop = review::closed().await;
+        let (gate, mut flow) = review::watched(&shop, &dir).await;
+        flow.virt.pretended = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let addr = gate.upstream().addr;
+        let machine = |name: &str, id: &str| {
+            Arc::new(Upstream::new(name.into(), id.into(), addr, crate::clock::Clock::new(addr, 1)))
+        };
+        gate.set_upstream(machine("first", "new-1"));
+        *flow.kept.lock().await = Some(Kept {
+            old: machine("old", "old-1"),
+            from: Some(0),
+            ways: Vec::new(),
+            owed: Owed::default(),
+            event: None,
+        });
+        let flow = Arc::new(flow);
+        let turn = flow.one.lock().await;
+        *flow.gives_way.lock().unwrap() = Some(Arc::new(Notify::new()));
+        let running = {
+            let flow = flow.clone();
+            tokio::spawn(async move {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                flow.undo_when(false, Some(("new-1", "old-1")), &Say::new(tx)).await.map_err(|e| e.to_string())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!running.is_finished());
+        gate.set_upstream(machine("second", "new-2"));
+        *flow.kept.lock().await = Some(Kept {
+            old: machine("other", "old-2"),
+            from: Some(0),
+            ways: Vec::new(),
+            owed: Owed::default(),
+            event: None,
+        });
+        drop(turn);
+        let error = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("guard did not reject the changed swap")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("swap changed"), "{error}");
+        assert_eq!(gate.upstream().id, "new-2");
+        assert_eq!(flow.kept.lock().await.as_ref().unwrap().old.id, "old-2");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guarded_keep_checks_identity_after_waiting_for_its_turn() {
+        let dir = std::env::temp_dir().join(format!("uchron-keep-guard-race-{}", std::process::id()));
+        let shop = review::closed().await;
+        let (gate, mut flow) = review::watched(&shop, &dir).await;
+        flow.virt.pretended = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let addr = gate.upstream().addr;
+        let machine = |name: &str, id: &str| {
+            Arc::new(Upstream::new(name.into(), id.into(), addr, crate::clock::Clock::new(addr, 1)))
+        };
+        gate.set_upstream(machine("first", "new-1"));
+        *flow.kept.lock().await = Some(Kept {
+            old: machine("old", "old-1"),
+            from: Some(0),
+            ways: Vec::new(),
+            owed: Owed::default(),
+            event: None,
+        });
+        let flow = Arc::new(flow);
+        let turn = flow.one.lock().await;
+        *flow.gives_way.lock().unwrap() = Some(Arc::new(Notify::new()));
+        let running = {
+            let flow = flow.clone();
+            tokio::spawn(async move {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                flow.keep_when(Some(("new-1", "old-1")), &Say::new(tx)).await.map_err(|e| e.to_string())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!running.is_finished());
+        gate.set_upstream(machine("second", "new-2"));
+        *flow.kept.lock().await = Some(Kept {
+            old: machine("other", "old-2"),
+            from: Some(0),
+            ways: Vec::new(),
+            owed: Owed::default(),
+            event: None,
+        });
+        drop(turn);
+        let result = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("guard did not stop the changed swap")
+            .unwrap();
+        assert!(result.unwrap_err().contains("swap changed"));
+        assert_eq!(gate.upstream().id, "new-2");
+        assert_eq!(flow.kept.lock().await.as_ref().unwrap().old.id, "old-2");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

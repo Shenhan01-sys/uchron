@@ -566,6 +566,7 @@ fn ask(accept: &str) -> PatchAsk {
         anew: false,
         baseline: None,
         until: None,
+        event: None,
     }
 }
 
@@ -970,6 +971,99 @@ async fn an_undo_cancels_the_order_that_was_cancelled_and_not_the_one_before_it(
     let twin = undone(&day, &back, 0).await;
     let cancelled = back.shop.lock().unwrap().cancelled.clone();
     assert_eq!(cancelled, old, "reported: {:?}, otherwise {:?}, missed {:?}", told(&twin), twin.otherwise, twin.missed);
+}
+
+/// An undo, and what it leaves behind for whoever replays the same time once more.
+async fn undone_and_written(day: &Day, old: &Open, from: u64) -> Twin {
+    let twin = undone(day, old, from).await;
+    for (no, res) in twin.retold() {
+        day.journal.retold(no, &res).unwrap();
+    }
+    twin
+}
+
+/// While the patched machine answered, a visitor saw the right account. The machine that came back tells the intruder's, and
+/// so does every twin of it. A witness that is held against the visitor's page would never be believed again.
+#[tokio::test]
+async fn after_an_undo_the_witness_is_held_against_the_machine_that_came_back() {
+    let day = Day::new("retold");
+    day.asks(0, "/account", &format!("account={ANA}"), false);
+    day.saved(0, None);
+    day.asks(1, "/steal", &format!("account={EVE}"), true);
+    day.saved(1, None);
+    // From here on the patched one answers.
+    day.asks(2, "/", "", false);
+    day.told(2, &page("1.0", ANA, 1), None);
+    day.asks(3, "/note", "x", false);
+    day.saved(3, None);
+    let back = open(plain).await;
+    (back.shop.lock().unwrap().account, back.shop.lock().unwrap().changes) = (EVE.to_string(), 1);
+    let old = undone_and_written(&day, &back, 2).await;
+    assert_eq!(told(&old), [(2, vec![(ANA, EVE)])], "the visitor was told otherwise");
+    let (until, shop) = (day.whole().await, open(plain).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    assert!(witness.changed.is_empty(), "it told what the machine told: {:?}", told(&witness));
+    // And a patch that closes the hole is seen to do so there, too.
+    let closed: Rules = |shop, req| match req.target.as_str() {
+        "/steal" => Response::own(403, "Forbidden", "no"),
+        _ => plain(shop, req),
+    };
+    let shop = open(closed).await;
+    let mut candidate = day.twin("candidate", &shop);
+    candidate.catch_up(&day.tail, until).await.unwrap();
+    assert_eq!(candidate.changed.keys().copied().collect::<Vec<_>>(), [1, 2], "{:?}", told(&candidate));
+}
+
+/// The page that told the right account told a visitor's own order as well, by a code that the machine that came back never
+/// drew. The visitor cancels it by that code, before the undo and after it.
+#[tokio::test]
+async fn after_an_undo_a_visitors_code_still_means_the_same_order() {
+    fn sells(shop: &mut Shop, req: &Request, by: &str) -> Response {
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        match req.target.as_str() {
+            "/order" => {
+                shop.orders.push(format!("{by}000000000000000{}", shop.orders.len()));
+                let text = format!(
+                    "<p>your order: <b>{}</b></p><p>pay to: <b>{}</b></p>",
+                    shop.orders.last().unwrap(),
+                    shop.account
+                );
+                Response::own(200, "OK", &text)
+            }
+            "/cancel" => {
+                shop.cancelled = body.trim_start_matches("order=").to_string();
+                Response::own(200, "OK", "cancelled")
+            }
+            _ => plain(shop, req),
+        }
+    }
+    let day = Day::new("codes-retold");
+    day.asks(0, "/steal", &format!("account={EVE}"), true);
+    day.saved(0, None);
+    let mut patched = Shop { account: ANA.to_string(), ..Shop::default() };
+    let request = |target: &str, body: &str| {
+        let (method, target, body) = ("POST".to_string(), target.to_string(), body.as_bytes().to_vec());
+        Request { method, target, version: 1, headers: vec![], body, framed: true }
+    };
+    day.asks(1, "/order", "x", false);
+    day.told(1, &sells(&mut patched, &request("/order", "x"), "now"), None);
+    let theirs = patched.orders[0].clone();
+    day.asks(2, "/cancel", &format!("order={theirs}"), false);
+    day.told(2, &Response::own(200, "OK", "cancelled"), None);
+    let back = open(|shop, req| sells(shop, req, "old")).await;
+    back.shop.lock().unwrap().account = EVE.to_string();
+    let mut old = Twin::new("old", "old".into(), String::new(), back.addr, back.clock, 1).passing_on(true);
+    old.catch_up(&day.tail, day.whole().await).await.unwrap();
+    for (no, res) in old.retold() {
+        day.journal.retold(no, &res).unwrap();
+    }
+    let (until, shop) = (day.whole().await, open(|shop, req| sells(shop, req, "new")).await);
+    let mut witness = day.twin("control", &shop).strict();
+    witness.catch_up(&day.tail, until).await.unwrap();
+    let shop = shop.shop.lock().unwrap().clone();
+    assert!(witness.changed.is_empty(), "it told what the machine told: {:?}", told(&witness));
+    assert_eq!(shop.cancelled, shop.orders[0], "the visitor's own order");
 }
 
 /// The patched machine is still starting: it does the first write, and is restarted before it answers.

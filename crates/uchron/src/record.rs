@@ -132,6 +132,8 @@ struct Half {
 struct Entry {
     question: Option<Place>,
     answer: Option<Place>,
+    /// What the machine answered that an undo brought back, where it is other than what the visitor was told.
+    retold: Option<Place>,
     t0: f64,
     t1: f64,
     fate: Fate,
@@ -244,7 +246,7 @@ fn whole(q: Half, a: Half, latest: f64) -> Entry {
     let t0 = q.time.unwrap_or(latest);
     // A clock that jumps while a request is inside tells nothing of how long it took.
     let t1 = a.time.filter(|t1| (0.0..LONGEST).contains(&(t1 - t0))).unwrap_or(t0);
-    Entry { question: q.place, answer: a.place, t0, t1, fate, writes: q.writes, beside: a.beside }
+    Entry { question: q.place, answer: a.place, retold: None, t0, t1, fate, writes: q.writes, beside: a.beside }
 }
 
 impl Tail {
@@ -387,6 +389,12 @@ impl Tail {
                     line: place.at,
                     swapped: self.swapped,
                 }),
+                Some("retold") => {
+                    let at = v["of"].as_u64().and_then(|no| no.checked_sub(self.first));
+                    if let Some(e) = at.and_then(|at| self.entries.get_mut(at as usize)) {
+                        e.retold = Some(place);
+                    }
+                }
                 Some("gone") => self.points.retain(|p| Some(p.id.as_str()) != v["id"].as_str()),
                 Some(k @ ("start" | "swap")) => {
                     self.machine = v["is"].as_str().map(String::from);
@@ -437,7 +445,7 @@ impl Tail {
     /// Request `no` as it stands in the journal, when it is whole.
     pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
         let (Some(e), Some(request)) = (self.entry(no), self.request(no)?) else { return Ok(None) };
-        let a = self.line(e.answer)?;
+        let a = self.line(e.retold.or(e.answer))?;
         let beside = e.beside.filter(|_| !e.writes && e.fate == Fate::Answered);
         let response = Response {
             status: a["s"].as_u64().unwrap_or(0) as u16,
@@ -587,7 +595,7 @@ impl Tail {
 
     /// How much of the journal a request and its answer take.
     fn size(&self, no: u64) -> usize {
-        let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.answer]);
+        let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.retold.or(e.answer)]);
         halves.into_iter().flatten().map(|place| place.len).sum()
     }
 
