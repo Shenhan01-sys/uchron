@@ -15,7 +15,7 @@ import time
 
 from attack import RENAMED, rename, title
 from box import FIRST, SHOP, clear, log, machines, promises, tasks, vx
-from round import CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, open_gate, uchron, whole
+from round import CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, open_gate, uchron, whole, with_requests_since
 from visitors import Ledger, Visitor, warm_up
 
 WRITES = 60
@@ -103,7 +103,7 @@ def play(seed):
         # Nothing is swapped in while nobody comes, so somebody has to.
         go_home = five_visitors(ledger, 1.0, seed + 1)
         time.sleep(4)
-        last = uchron("patch", "--json", "--swap", "--identified", NUMBERS[2], "--", "true")
+        last = uchron("patch", "--json", "--swap", "--from", with_requests_since(), "--identified", NUMBERS[2], "--", "true")
         time.sleep(2)
         go_home()
         if not last.get("swapped"):
