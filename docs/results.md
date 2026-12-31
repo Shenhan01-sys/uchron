@@ -41,9 +41,10 @@ be judged within 20 seconds, nothing is swapped and the machine goes on. In an e
 three to six seconds for some of its pages, and visitors waited 7.69 seconds for it to take over.
 
 A green series does not mean that uchron makes no mistakes. Of the twenty-two before it, thirteen were red, one of them
-only because a download broke off before uchron was there. And after each of the first seven that were green somebody
-who read the code still found something that was judged wrongly, or could be. [Below](#histories-drawn-by-lot) is what
-went wrong. The days here are those of UTC. In Jakarta, where uchron was written, it is seven hours later.
+only because a download broke off before uchron was there. This one was red at first as well ([why](#run-again)). And
+after each of the first seven that were green somebody who read the code still found something that was judged wrongly,
+or could be. [Below](#histories-drawn-by-lot) is what went wrong. The days here are those of UTC. In Jakarta, where
+uchron was written, it is seven hours later.
 
 ## What the rounds do
 
@@ -103,18 +104,18 @@ notifications by who was faster, and three for what the release changes in its p
 
 The same workflow has 14 more jobs, and each draws 500 histories by lot: an application made up to change its answers in
 many ways, somebody who breaks into it, visitors, and one of 20 kinds of patches, good and bad. The answer to each is
-known beforehand. In the last series uchron's was that one **in all 7,000**, of which 5,000 had come up that same
-morning as well, in a series on older code that we stopped, and as known there too.
+known beforehand. In the last series uchron's was that one **in all 7,000**. None of these was new: the same 7,000 had
+come up that same morning, in a series on older code that we stopped, and as known there too.
 
 One thing it cannot know: a patch that says no and does the intruder's bidding all the same goes in when no visitor asks
 for a page that would show it. That was so in 1 of the 303 histories with such a patch.
 
-It took thirty-five runs to get there. They drew 234,000 histories, some of them more than once, and in 29 uchron's
+It took thirty-five runs to get there. They drew 236,000 histories, some of them more than once, and in 29 uchron's
 answer was not the known one. Some of these were mistakes of uchron's, such as a good patch refused, and some were in
 what we had written down as known. **In two a bad patch went in**: in number 19438 one that sometimes serves a page of
-the time before, and in number 28214 one that closes only one of two holes. Two jobs stopped before their end, and four
-more when we stopped a whole series. Runs that drew 500 or fewer at the side of something else are not in the table;
-since series 8 there were thirty-one of these, and all came out as known.
+the time before, and in number 28214 one that closes only one of two holes. Two jobs stopped before their end. Runs that
+drew 500 or fewer at the side of something else are not in the table; since series 8 there were thirty-three of these,
+and all came out as known.
 
 | Run | Code | Histories | Not as known | Job that stopped |
 |---|---|---|---|---|
@@ -151,7 +152,7 @@ since series 8 there were thirty-one of these, and all came out as known.
 | [52399034254](https://github.com/Shenhan01-sys/uchron/actions/runs/52399034254) | `4ff9e0f` | 7,000 | | |
 | [52399029628](https://github.com/Shenhan01-sys/uchron/actions/runs/52399029628), series 21 | `4ff9e0f` | 7,000 | | |
 | [52410589571](https://github.com/Shenhan01-sys/uchron/actions/runs/52410589571), series 22 | `d75ba27` | 7,000 | | |
-| [52883375206](https://github.com/Shenhan01-sys/uchron/actions/runs/52883375206), stopped by us | `b8b6429` | 5,000 | | from 198501, 199501, 202501, 203501 |
+| [52883375206](https://github.com/Shenhan01-sys/uchron/actions/runs/52883375206), stopped by us | `b8b6429` | 7,000 | | |
 | [52893355166](https://github.com/Shenhan01-sys/uchron/actions/runs/52893355166), series 23 | `9c823ec` | 7,000 | | |
 
 Of the 29, 24 are drawn again whenever the tests run; the other five had the same causes as some of those, as far as we
@@ -181,10 +182,18 @@ tried again right after that, took 120, 166 and 211. We changed neither the thre
 four servers had that list within 15 seconds, ran those two rounds again, and they took 44 and 46. So where the archive
 is slow, the audit of the night is slow as well. No visitor waits for it.
 
-The kind of round called undone is new in that series. Until then uchron refused the same patch after an undo, where
-visitors had seen other pages in between: the old machine could not tell what the patched one had told them. No round
-had shown that, and no history. We found it when an agent repaired a shop by itself, somebody took that back, and asked
-for it again. It always refused, so nothing wrong got in that way.
+By the time we ran those two again the archives had moved behind another front, and that brought out a fault of the lab.
+In [the run on `main`](https://github.com/Shenhan01-sys/uchron/actions/runs/52909256429) that followed, the round called
+updates failed. To see whether a package with one letter changed is refused, the lab puts a proxy of its own in between,
+written in Python, and to that the new front answers 403 for every package. So the changed package never came. Uchron
+asks with `curl`, which is served, and it took nothing in. In the series itself, hours before, that package came and was
+refused.
+
+The kind of round called undone is new in that series. Until then uchron refused every patch and every audit from a
+point before an undo, where visitors had seen other pages in between: the old machine could not tell what the patched
+one had told them. No round had shown that, and no history. We found it when an agent repaired a shop by itself,
+somebody took that back, and asked for it again. It always refused, so nothing wrong got in that way, but the audit of
+the night had no verdict until a point from after the undo was a day old.
 
 In number 83068 a page tells two things in an order that is rare, and uchron took that for the intruder's work that still showed. A
 good patch could have been refused for the same reason.

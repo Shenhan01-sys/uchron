@@ -76,11 +76,12 @@ lab-shop run 1: the patch changed 9 answers that nobody expects: requests 61, 62
 
 `patch` exits with 0 when the patch is in, or when a rehearsal finds nothing against it; with 3 when uchron refuses it;
 with 1 when something went wrong. While the replaced machine waits for undo, it gets no visitors and may send nothing
-out: whoever broke into it may still be there. When virtax does not take that order, uchron gives it again every ten
-seconds until it does. The swap stands all the same, and the report begins with it: shut that machine in by hand, or let
-go of it with `uchron keep`. `undo` passes on to it every request since the swap, once each, and stops with everything
-as it was when it does not take a write. When it does not even say whether it took one, somebody has to look, for it is
-never given the same write twice. What it answers otherwise than visitors were told since the swap goes into the
-journal, and from then on a replay is held against that: it is what this machine did. What visitors saw stays there as
-well, and `blame` and `requests` go by that. So the same patch can go in once more from the same point. Where an undo
-had to be asked twice, what the first one learned is not written down, and such a patch may be refused.
+out: whoever broke into it may still be there. When virtax does not take that order, uchron gives it again, about every
+ten seconds while it is at nothing else, until it does. The swap stands all the same, and the report begins with it:
+shut that machine in by hand, or let go of it with `uchron keep`. `undo` passes on to it every request since the swap,
+once each, and stops with everything as it was when it does not take a write. When it does not even say whether it took
+one, somebody has to look, for it is never given the same write twice. What it answers otherwise than visitors were told
+since the swap goes into the journal, and from then on a replay is held against that: it is what this machine did. What
+visitors saw stays there as well, and `blame` and `requests` go by that. So the same patch can go in once more from the
+same point. Where an undo had to be asked twice, what the first one learned is not written down, and such a patch may be
+refused.
