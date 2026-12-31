@@ -67,9 +67,10 @@ const LAG: Duration = Duration::from_millis(120);
 /// tells the front page of the time before went in: one that was read in two halves reads as a whole one from behind the
 /// write, the twins ask for it there, and from there on every page of the time before is the right one.
 /// In 409 a page was read beside a write right before a second turned, and the clock of one twin ran on into the next.
-const ONCE_WRONG: [u64; 27] = [
+/// In 223849 two things changed names while a page was read, and it was taken to stand before that, in another order.
+const ONCE_WRONG: [u64; 28] = [
     409, 615, 830, 1758, 2888, 7223, 8715, 8829, 9411, 10964, 12723, 19438, 22142, 23584, 25305, 28214, 28341, 39943,
-    47791, 55989, 56640, 83068, 100595, 121399, 149242, 174278, 210550,
+    47791, 55989, 56640, 83068, 100595, 121399, 149242, 174278, 210550, 223849,
 ];
 
 struct Dice(u64);

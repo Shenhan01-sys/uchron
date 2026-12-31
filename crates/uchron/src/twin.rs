@@ -349,10 +349,36 @@ struct Said {
     fits: bool,
     /// Whether it is so only when nobody minds in which order the words of it stand.
     order: bool,
+    /// Whether one of those words stands in a row that the original did not tell at all, beside words of another.
+    mixed: bool,
     /// How many names it takes for that which nobody knew.
     names: usize,
     /// Whether something else changed from one of its answers to the next.
     anew: bool,
+}
+
+/// Whether an answer that holds the same words as the original's puts one of those that changed places into a row that the
+/// original does not have.
+fn mixes(theirs: &Response, told: &Told) -> bool {
+    fn rows(page: &[u8]) -> HashMap<&[u8], usize> {
+        let tags = page.contains(&b'<');
+        let ends =
+            |b: &u8| if tags { matches!(b, b'<' | b'>') } else { matches!(b, b'{' | b'}' | b'[' | b']' | b'\n') };
+        // Behind every other end stands what a tag says, which nobody reads.
+        let every = if tags { 2 } else { 1 };
+        page.split(ends).step_by(every).fold(HashMap::new(), |mut all, row| {
+            *all.entry(row).or_default() += 1;
+            all
+        })
+    }
+    let (theirs, mine) = (theirs.plain(), told.res.plain());
+    let (theirs, mine) = (rows(&theirs), rows(&mine));
+    // A space, or a comma, stands everywhere.
+    let word = |w: &&[u8]| w.iter().any(u8::is_ascii_alphanumeric);
+    let moved = told.out.diffs.iter().flat_map(|d| compare::words(d.now.as_bytes()));
+    let moved: HashSet<&[u8]> = moved.filter(word).collect();
+    mine.iter()
+        .any(|(row, n)| theirs.get(row).is_none_or(|m| m < n) && compare::words(row).iter().any(|w| moved.contains(w)))
 }
 
 /// A read that is asked again and again where it may have stood.
@@ -1881,7 +1907,7 @@ impl Twin {
     async fn among(&mut self, open: Open, told: Told, window: &Window) -> io::Result<()> {
         let Open { rec, mut said } = open;
         let told = self.as_the_witness(&rec, told, window).await?;
-        said.push(Said { behind: self.behind, told, fits: false, order: false, names: 0, anew: false });
+        said.push(Said { behind: self.behind, told, fits: false, order: false, mixed: false, names: 0, anew: false });
         if !self.past_all(&rec) {
             self.open.insert(rec.no, Open { rec, said });
             return Ok(());
@@ -2039,7 +2065,8 @@ impl Twin {
                 self.was_hasty(&rec, &first, &told.raw);
             }
             let names = told.names.iter().filter(|c| !drawn.contains(&c.was)).count();
-            (rec, Said { behind: self.behind, told, fits, order, names, anew: !anew.is_empty() })
+            let mixed = fits && order && mixes(&rec.response, &told);
+            (rec, Said { behind: self.behind, told, fits, order, mixed, names, anew: !anew.is_empty() })
         };
         Ok(all.into_iter().map(end).collect())
     }
@@ -2257,9 +2284,11 @@ impl Twin {
             let all = s.told.out.diffs.len();
             s.order && s.told.out.diffs.iter().all(somewhere) && said.iter().all(|o| right(o) < all)
         };
-        // It stood where the fewest names have to be made up for it, and there as early as may be.
+        // It stood where the fewest names have to be made up for it, and there as early as may be. Rows that stand in another
+        // order say nothing of the place, for many a page has none. But where two things have changed names, the words are
+        // the same and every row is another one: then it stood where it was told row for row, if there is such a place.
         let places = said.iter().enumerate().filter(|(_, s)| s.fits && !halves(s));
-        let place = places.min_by_key(|(_, s)| (s.names, s.behind)).map(|(i, _)| i);
+        let place = places.min_by_key(|(_, s)| (s.names, s.mixed, s.behind)).map(|(i, _)| i);
         let Some(mut there) = place.or(said.len().checked_sub(1)).map(|i| said.remove(i)) else { return Ok(()) };
         self.learn_names(&rec, &mut there.told);
         if place.is_some() && there.anew {
@@ -3958,6 +3987,65 @@ mod tests {
         assert_eq!(patched.changed[&3].diffs[0].now, "3", "that it told 2 before the second was sold is no excuse");
         let same = twin("without", 0).await;
         assert!(same.changed.is_empty(), "it tells what the witness tells: {}", same.summary());
+    }
+
+    /// Two things change names while somebody looks, and they are shown the page from behind that. Before it the page holds the
+    /// same words in another order, and whoever is asked for it there blames no patch that keeps the names as they were.
+    #[tokio::test]
+    async fn a_page_stood_where_it_was_told_word_for_word_and_not_where_two_names_stand_the_other_way() {
+        let clock = clock_helper(Arc::new(AtomicU64::new(0))).await;
+        let dir = std::env::temp_dir().join(format!("uchron-twin-test-{}-names", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let list = |changed: bool| {
+            let (one, two) = if changed { ("birch", "alder") } else { ("alder", "birch") };
+            let body = format!("<li>{one}, by person 0</li><li>{two}, by person 1</li>").into_bytes();
+            Response { status: 200, reason: "OK".into(), headers: vec![], body }
+        };
+        let shop = async |changes: bool| {
+            let (door, changed) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), Arc::new(AtomicU64::new(0)));
+            let addr = door.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((s, _)) = door.accept().await {
+                    let (rd, mut wr) = s.into_split();
+                    let mut rd = Reader::new(rd);
+                    let Ok(Some(head)) = rd.request_head().await else { continue };
+                    let Ok(req) = rd.request_body(head, 1 << 20).await else { continue };
+                    let told = match req.method == "POST" {
+                        true => {
+                            Response { body: b"done".to_vec(), ..list(changed.fetch_max(changes.into(), SeqCst) > 9) }
+                        }
+                        false => list(changed.load(SeqCst) > 0),
+                    };
+                    let _ = wr.write_all(&told.encode(false, true)).await;
+                }
+            });
+            addr
+        };
+        let (journal, _) = Journal::open(&dir, "names", "mch", "ip").unwrap();
+        for (no, method) in ["POST", "GET"].into_iter().enumerate() {
+            let at = 1_798_226_086.1 + no as f64 / 1000.0;
+            journal.request(no as u64, Some(at), 0.0, no == 0, &ask(method, &format!("/{no}")), "names").unwrap();
+        }
+        journal.answer(0, Some(1_798_226_086.2), 0.0, &Response { body: b"done".to_vec(), ..list(false) }, None);
+        journal.answer(1, Some(1_798_226_086.2), 0.0, &list(true), Some((0, 1)));
+        let (tail, shown) = (Mutex::new(Tail::open(journal.path()).unwrap()), Shown::from(0));
+        tail.lock().await.poll().unwrap();
+        let twin = async |role, changes| {
+            let twin =
+                Twin::new(role, "t".into(), String::new(), shop(changes).await, clock.port(), 0).going_by(&shown);
+            let mut twin = if role == "control" { twin.strict() } else { twin };
+            twin.catch_up(&tail, 2).await.unwrap();
+            twin.changed.keys().copied().collect::<Vec<_>>()
+        };
+        assert!(twin("control", true).await.is_empty());
+        assert_eq!(
+            shown.place(1),
+            Some(Place::Behind(1)),
+            "behind the write, where the page is the one that was shown"
+        );
+        assert_eq!(twin("candidate", false).await, [1], "it kept the names as they were");
+        assert!(twin("without", true).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
