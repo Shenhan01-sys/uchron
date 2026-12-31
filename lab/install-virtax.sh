@@ -47,8 +47,10 @@ fi
 echo "== virtax $version for $arch"
 cd "$work"
 installer=virtax-install-linux-$arch
-curl -fsSL --retry 3 -o SHA256SUMS "$releases/releases/$version/SHA256SUMS"
-curl -fsSL --retry 3 -o "$installer" "$releases/releases/$version/$installer"
+# Where a server cannot reach them for a moment, it tries again.
+get() { curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors -o "$1" "$releases/$2"; }
+get SHA256SUMS "releases/$version/SHA256SUMS"
+get "$installer" "releases/$version/$installer"
 grep " $installer\$" SHA256SUMS | sha256sum -c -
 chmod +x "$installer"
 if [ ! -f cluster.toml ]; then
@@ -58,7 +60,12 @@ if [ ! -f cluster.toml ]; then
 fi
 [ -z "${OFFER_CLOCK:-}" ] || "$here/offer-clock.sh" before-up
 "./$installer" up cluster.toml
-curl -fsSL "$releases/install-vx.sh" | VIRTAX_VERSION=$version sh
+get install-vx.sh install-vx.sh
+for try in 1 2 3; do
+  VIRTAX_VERSION=$version sh install-vx.sh && break
+  [ "$try" -lt 3 ]
+  sleep 10
+done
 
 umask 077
 cat >env <<END
