@@ -11,6 +11,7 @@ mod blame;
 mod chance;
 mod doubts;
 mod exam;
+pub mod inside;
 mod needed;
 mod rehearse;
 #[cfg(test)]
@@ -584,6 +585,8 @@ struct Birth {
     left_out: Arc<BTreeSet<u64>>,
     /// Where the clock is held for writes in the middle of which a second turned.
     seconds: Arc<BTreeMap<u64, f64>>,
+    /// What a look inside the machines found.
+    seen: Arc<inside::Seen>,
 }
 
 impl Birth {
@@ -1555,6 +1558,7 @@ impl Flow {
             largest,
             left_out,
             seconds,
+            seen: Arc::default(),
         })
     }
 
@@ -1633,6 +1637,9 @@ impl Flow {
         }
         if let Some(event) = &ask.event {
             report["event"] = json!(event);
+        }
+        if let Some(inside) = birth.seen.told.get() {
+            report["inside"] = inside.clone();
         }
         report["steps"] = to.steps();
         report
@@ -1718,6 +1725,9 @@ impl Flow {
         let last = AtomicBool::new(false);
         let work = async {
             let v = self.examine(ask, birth, unpatched, candidate, to).await?;
+            if v.patch["exit"] == 0 && !v.why.starts_with(UNTRUSTED) {
+                self.look_inside(ask, birth, unpatched, candidate, to).await;
+            }
             if !v.clear || !ask.swap {
                 return Ok(v);
             }
@@ -1776,7 +1786,9 @@ impl Flow {
             candidate.stand_still(twin).await?;
         }
         let patched = async {
-            let patch = self.put_in(ask, candidate).await.map_err(Stop::Failed)?;
+            // What the machine that answers holds by now, the twins get to see: they replay as far as this, and further.
+            let (patch, ()) = tokio::join!(self.put_in(ask, candidate), self.look_at_the_live_one(birth));
+            let patch = patch.map_err(Stop::Failed)?;
             if patch["exit"] != 0 {
                 return Err(Stop::Broken(patch));
             }

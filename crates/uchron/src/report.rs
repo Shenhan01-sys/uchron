@@ -8,6 +8,7 @@
 use crate::{
     Res,
     compare::{self, Diff, SHOWN},
+    flow::inside,
     http1::Response,
     judge::{Judged, numbers},
     mend::plainly,
@@ -679,6 +680,9 @@ pub fn text(r: &Value) -> String {
             "  undone   {} the patched twin gave as in the history without the attack",
             count(attack["undone"].as_u64().unwrap_or(0), "answer")
         ));
+    }
+    for (i, line) in inside::lines(&r["inside"]).iter().enumerate() {
+        out.push(format!("  {}   {line}", if i == 0 { "inside" } else { "      " }));
     }
     for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("  against  {against}"));

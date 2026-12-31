@@ -273,7 +273,7 @@ impl Virt {
 
     /// What the machines of a twin are called, or their points, when the first is called this: `shop-control-3` and
     /// `db-control-3`.
-    fn called(&self, name: &str) -> Vec<String> {
+    pub fn called(&self, name: &str) -> Vec<String> {
         let Some((first, others)) = self.together.split_first() else { return vec![name.to_string()] };
         let rest = name.strip_prefix(first.as_str()).unwrap_or(name);
         [name.to_string()].into_iter().chain(others.iter().map(|other| format!("{other}{rest}"))).collect()

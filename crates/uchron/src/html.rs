@@ -1,7 +1,7 @@
 //! A report as one page for a browser: the same as the text, and the three histories side by side. The page is a file of
 //! its own. It loads nothing, runs nothing, and what strangers wrote stands in it as text.
 
-use crate::points::shown;
+use crate::{flow::inside, points::shown};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -242,6 +242,10 @@ pub fn page(r: &Value) -> String {
     ];
     if let Some(said) = r["patch"]["said"].as_str().filter(|s| !s.trim().is_empty()) {
         facts.push(("What it said", format!("<pre>{}</pre>", text(said))));
+    }
+    let inside = inside::lines(&r["inside"]);
+    if !inside.is_empty() {
+        facts.push(("Inside the machines", inside.iter().map(|line| text(line)).collect::<Vec<_>>().join("<br>")));
     }
     if let Some(s) = r["seconds"].as_f64() {
         facts.push(("Took", format!("{s:.0} s")));
