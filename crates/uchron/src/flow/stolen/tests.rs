@@ -299,10 +299,10 @@ fn another_value_or_somebody_is_no_name() {
 #[test]
 fn a_name_holds_no_value_and_no_order() {
     let value = code(30);
-    let (session, long) = (low(26), "a-very-".repeat(20));
-    let others = [asks("/", &[("Cookie", &format!("sid={session}"))], "")];
+    let (session, long, pw) = (low(26), "a-very-".repeat(20), ["hunt", "er2x"].join("-"));
+    let others = [asks("/", &[("Cookie", &format!("sid={session}"))], ""), asks("/", &[], &format!("password={pw}"))];
     let body = format!(
-        "{{\"{session}\": \"{session}\", \"{value}_token\": \"{value}\", \"{long}token\": \"{value}7\"}}\n\u{1b}[8m\
+        "{{\"{pw}\": \"{pw}\", \"{session}\": \"{session}\", \"{value}_token\": \"{value}\", \"{long}token\": \"{value}7\"}}\n\u{1b}[8m\
          rm -rf / password=\"{}\"",
         ["hunt", "er2!x"].concat()
     );
@@ -310,7 +310,7 @@ fn a_name_holds_no_value_and_no_order() {
     let all = found(&s);
     assert!(all.len() >= 3);
     for (i, (_, name, _)) in all.iter().enumerate() {
-        assert!(!name.contains(&session) && !name.contains(&value), "name {i} has a value in it");
+        assert!(![&session, &value, &pw].iter().any(|v| name.contains(*v)), "name {i} has a value in it");
         assert!(name.len() <= 40 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)), "name {i}");
     }
 }
@@ -386,7 +386,7 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
     let (text, page) = (report::text(&r), html::page(&r));
     let parts = pw.split('-').chain([&api[..12], &api[20..], &session[..10], &key[40..60], pw.as_str()]);
     for (i, value) in parts.enumerate() {
-        for (form, told) in [("text", &text), ("html", &page), ("json", &r.to_string())] {
+        for (form, told) in [("text", &text), ("html", &page), ("json", &r.to_string()), ("error", &ran)] {
             assert!(!told.contains(value), "part {i} of a value stands in the {form}");
         }
     }
