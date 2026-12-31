@@ -27,6 +27,8 @@ type Look = Result<Inside, String>;
 /// What was seen on the way of one flow.
 #[derive(Default)]
 pub(super) struct Seen {
+    /// Set when nobody looks: an audit rehearses many times over, is about the answers, and swaps nothing.
+    pub(super) spared: OnceLock<()>,
     /// The machine that answers visitors, one look for each of those that belong together.
     live: OnceLock<Vec<Look>>,
     pub(super) told: OnceLock<Value>,
@@ -277,6 +279,9 @@ impl Flow {
     /// Looks into the machine that answers visitors. Every request that it has answered until then is replayed into the
     /// twins before those are looked into, so what a visitor did is there as well.
     pub(super) async fn look_at_the_live_one(&self, birth: &Birth) {
+        if birth.seen.spared.get().is_some() {
+            return;
+        }
         let _ = birth.seen.live.set(self.look(&birth.up.id, birth.at).await);
     }
 
@@ -289,6 +294,9 @@ impl Flow {
         candidate: &Twin,
         to: &Say,
     ) {
+        if birth.seen.spared.get().is_some() {
+            return;
+        }
         let spared = async {
             match unpatched.without.as_ref().filter(|_| !ask.attack.is_empty()) {
                 Some(twin) => Some(self.look(&twin.id, birth.at).await),

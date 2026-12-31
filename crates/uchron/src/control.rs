@@ -48,13 +48,18 @@ fn undo_request(text: &str) -> Res<(bool, Option<(String, String)>)> {
 /// How many patches are tried side by side at most, each in a twin of its own.
 pub const ABREAST: usize = 3;
 
+/// How much a flow may have on the stack of its thread. The usual 2 MiB were nearly used up, and a gate whose thread needs
+/// more is gone, with every visitor in it. Only what is used takes memory.
+const STACK: usize = 16 << 20;
+
 /// Does work on a thread of its own. A flow that holds thousands of answers against each other thinks for seconds without
 /// a pause, and while one of the threads that serve visitors does that, the others may not hear of anything new.
 fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> oneshot::Receiver<T> {
-    let ((tx, rx), runtime) = (oneshot::channel(), Handle::current());
-    thread::spawn(move || {
+    let ((tx, rx), runtime, work) = (oneshot::channel(), Handle::current(), Box::pin(work));
+    let work = move || {
         let _ = tx.send(runtime.block_on(work)); // nobody has to wait for it
-    });
+    };
+    thread::Builder::new().stack_size(STACK).spawn(work).expect("a thread for a command");
     rx
 }
 

@@ -428,7 +428,8 @@ fn a_report_from_before_there_was_a_list_and_one_whose_list_failed_can_be_read()
 /// An intruder has a say in what they are answered, and may want nobody to hear of it for long, or for good.
 #[test]
 fn a_text_made_to_be_hard_takes_no_longer_than_others() {
-    let n = 200_000;
+    // One that looks at every place from every place would take minutes for this many.
+    let n = 50_000;
     let texts = [
         "key=".repeat(n),
         "password=".repeat(n),

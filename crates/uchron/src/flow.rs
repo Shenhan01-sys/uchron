@@ -1380,6 +1380,9 @@ impl Flow {
         let (mut doubts, mut seconds, mut in_haste) = (self.doubts(), Seconds::default(), Vec::new());
         let (birth, unpatched, candidate, ran, run) = loop {
             let birth = self.prepare(&ask, in_step, &doubts, &seconds, to).await?;
+            if !theft {
+                let _ = birth.seen.spared.set(());
+            }
             let run = self.next_run();
             let mut roles = vec!["control", "candidate"];
             if !ask.attack.is_empty() || ask.baseline.is_some() {

@@ -195,14 +195,23 @@ fn personal(name: &str) -> bool {
 /// Whether a value of this name is a secret although it is as short as a word of everyday life. It is hidden where the
 /// name stands, and nowhere else.
 fn short_code(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.split(['_', '-']).any(|w| ["cvv", "cvv2", "cvc", "csc", "pin", "otp"].contains(&w))
+    // `otpCode` is two words, and so is `%5Botp`, a bracket and a name.
+    let begins =
+        |(at, c): (usize, char)| c.is_ascii_uppercase() && name[..at].ends_with(|c: char| c.is_ascii_lowercase());
+    let mut ends: Vec<usize> = name.char_indices().filter(|at| begins(*at)).map(|(at, _)| at).collect();
+    ends.push(name.len());
+    let mut from = 0;
+    ends.into_iter().any(|end| {
+        let part = name[std::mem::replace(&mut from, end)..end].to_ascii_lowercase();
+        let part = part.strip_prefix("5b").unwrap_or(&part);
+        part.split(['_', '-']).any(|w| ["cvv", "cvv2", "cvc", "csc", "pin", "otp"].contains(&w))
+    })
 }
 
 /// The fields of a form that is sent in parts, by name.
 fn parts(kind: &str, body: &[u8]) -> Vec<(String, String)> {
     let after = |text: &str, what: &str| {
-        let rest = text.split_once(what)?.1;
+        let rest = &text[text.to_ascii_lowercase().find(what)? + what.len()..];
         let value = rest.strip_prefix('"').unwrap_or(rest);
         Some(value.split(['"', ';', '\r', '\n']).next().unwrap_or_default().to_string())
     };
@@ -211,7 +220,10 @@ fn parts(kind: &str, body: &[u8]) -> Vec<(String, String)> {
     let field = |part: &str| {
         let (head, value) = part.split_once("\r\n\r\n")?;
         (!head.contains("filename=")).then_some(())?;
-        Some((after(head, " name=")?, value.strip_suffix("\r\n").unwrap_or(value).to_string()))
+        Some((
+            after(head, " name=").or_else(|| after(head, ";name="))?,
+            value.strip_suffix("\r\n").unwrap_or(value).to_string(),
+        ))
     };
     body.split(&format!("--{boundary}")).filter_map(field).collect()
 }
@@ -227,7 +239,8 @@ fn without_short_codes(text: &str) -> String {
         if !short_code(name) {
             continue;
         }
-        let gap = rest.len() - rest.trim_start_matches(|c: char| "\"'=:>, \r\n".contains(c)).len();
+        let behind = rest.strip_prefix("%5D").or_else(|| rest.strip_prefix("%5d")).unwrap_or(rest);
+        let gap = rest.len() - behind.trim_start_matches(|c: char| "\"'=:>,] \r\n".contains(c)).len();
         let digits = rest[gap..].bytes().take_while(u8::is_ascii_digit).count();
         if rest[..gap].contains(['=', ':', '"', '\n'])
             && (3..9).contains(&digits)
@@ -786,6 +799,43 @@ mod tests {
         let file = s.clean("define('API_AUTHENTICATION_TOKEN', 'lab-only-key');");
         let number = header.strip_prefix("X-Key: ").unwrap();
         assert_eq!(file, format!("define('API_AUTHENTICATION_TOKEN', '{number}');"));
+    }
+
+    #[test]
+    fn a_short_code_is_hidden_however_its_name_is_written_and_nothing_beside_it() {
+        for text in [
+            r#"{"otpCode":"123456"}"#,
+            r#"{"pinCode": 123456}"#,
+            r#"{"cardCvv":"123456"}"#,
+            "user[otp]=123456",
+            "user%5Botp%5D=123456&x=1",
+            "user%5botp%5d=123456",
+            "OTP: 123456",
+        ] {
+            let told = without_short_codes(text);
+            assert_eq!(told, text.replace("123456", "«secret»"));
+        }
+        for text in
+            [r#"{"shopping":"123456"}"#, "spinCount=123456", "options[0]=123456", "opinion=123456", "OTPS=123456"]
+        {
+            assert_eq!(without_short_codes(text), text);
+        }
+    }
+
+    #[test]
+    fn a_form_in_parts_is_read_however_its_head_is_written() {
+        for (kind, head) in [
+            ("multipart/form-data; boundary=x", "form-data; name=\"password\""),
+            ("multipart/form-data; boundary=x", "form-data;name=\"password\""),
+            ("multipart/form-data; Boundary=x", "form-data; Name=password"),
+        ] {
+            let body = format!("--x\r\nContent-Disposition: {head}\r\n\r\nhunter2\r\n--x--\r\n");
+            assert_eq!(
+                parts(kind, body.as_bytes()),
+                [("password".to_string(), "hunter2".to_string())],
+                "{kind}, {head}"
+            );
+        }
     }
 
     #[test]
