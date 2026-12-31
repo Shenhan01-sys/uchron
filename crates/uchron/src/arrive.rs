@@ -13,25 +13,24 @@ use std::{
 
 /// So much of a body waits in memory: a form does not need a file.
 pub const SMALL: usize = 16 << 10;
-/// All that waits on the disk together takes no more than this.
+/// All that waits on the disk together takes no more than this, and never more than it leaves free there for the journal.
 const ON_DISK: u64 = 4 << 30;
-/// So much stays free there for the journal, or half of what was free at first when that is less.
-const KEPT_FREE: u64 = 1 << 30;
 
 pub struct Arrivals {
     dir: PathBuf,
     most: u64,
-    kept_free: u64,
     held: AtomicU64,
     files: AtomicU64,
+    free: fn(&Path) -> io::Result<u64>,
 }
 
 /// What has come of one body.
 pub struct Arriving<'a> {
     all: &'a Arrivals,
-    start: Vec<u8>,
     file: Option<File>,
     on_disk: u64,
+    /// What came last, or all of a small one.
+    rest: Vec<u8>,
 }
 
 /// How much is free on the disk that holds this.
@@ -49,16 +48,15 @@ impl Arrivals {
     /// Beside the journal, for that disk is watched, and the journal takes every body in the end.
     pub fn beside(journal: &Path, max_body: usize) -> Self {
         let dir = journal.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let kept_free = free(&dir).map_or(0, |free| KEPT_FREE.min(free / 2));
-        Self::of(dir, ON_DISK.max(max_body as u64), kept_free)
+        Self::of(dir, ON_DISK.max(max_body as u64), free)
     }
 
-    fn of(dir: PathBuf, most: u64, kept_free: u64) -> Self {
-        Arrivals { dir, most, kept_free, held: AtomicU64::new(0), files: AtomicU64::new(0) }
+    fn of(dir: PathBuf, most: u64, free: fn(&Path) -> io::Result<u64>) -> Self {
+        Arrivals { dir, most, held: AtomicU64::new(0), files: AtomicU64::new(0), free }
     }
 
     pub fn next(&self) -> Arriving<'_> {
-        Arriving { all: self, start: Vec::new(), file: None, on_disk: 0 }
+        Arriving { all: self, file: None, on_disk: 0, rest: Vec::new() }
     }
 
     /// A file without a name: it is gone with whoever has it open.
@@ -72,9 +70,11 @@ impl Arrivals {
 
 impl Arriving<'_> {
     pub fn whole(mut self) -> io::Result<Vec<u8>> {
-        let Some(file) = &mut self.file else { return Ok(std::mem::take(&mut self.start)) };
-        let mut body = Vec::with_capacity(self.on_disk as usize);
+        let rest = std::mem::take(&mut self.rest);
+        let Some(file) = &mut self.file else { return Ok(rest) };
+        let mut body = Vec::with_capacity(self.on_disk as usize + rest.len());
         file.rewind().and_then(|()| file.read_to_end(&mut body)).map_err(no_room)?;
+        body.extend(rest);
         Ok(body)
     }
 
@@ -83,7 +83,7 @@ impl Arriving<'_> {
         self.on_disk += n;
         let held = self.all.held.fetch_add(n, SeqCst) + n;
         // Asked every time, for others write there as well: once it is full, everybody is turned away.
-        if held > self.all.most || free(&self.all.dir)? < self.all.kept_free.saturating_add(n) {
+        if held > self.all.most || held > (self.all.free)(&self.all.dir)? {
             return Err(io::ErrorKind::StorageFull.into());
         }
         if self.file.is_none() {
@@ -94,16 +94,13 @@ impl Arriving<'_> {
 }
 
 impl Write for Arriving<'_> {
+    /// Put away in pieces that are not small, however small they come.
     fn write(&mut self, some: &[u8]) -> io::Result<usize> {
-        if self.file.is_none() && self.start.len() + some.len() <= SMALL {
-            self.start.extend_from_slice(some);
-            return Ok(some.len());
+        self.rest.extend_from_slice(some);
+        if self.rest.len() > SMALL {
+            let rest = std::mem::take(&mut self.rest);
+            self.put_away(&rest).map_err(no_room)?;
         }
-        let start = std::mem::take(&mut self.start);
-        if !start.is_empty() {
-            self.put_away(&start).map_err(no_room)?;
-        }
-        self.put_away(some).map_err(no_room)?;
         Ok(some.len())
     }
 
@@ -126,10 +123,10 @@ mod tests {
     fn a_body_comes_back_as_it_was_and_leaves_nothing_behind() {
         let dir = std::env::temp_dir().join(format!("uchron-arrive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let all = Arrivals::of(dir.clone(), 1 << 20, 0);
+        let all = Arrivals::of(dir.clone(), 1 << 20, |_| Ok(u64::MAX));
         for long in [0, 1, SMALL, SMALL + 1, 300_000] {
             let body: Vec<u8> = (0..long).map(|i| (i % 251) as u8).collect();
-            for piece in [7_000, SMALL, SMALL + 1, long.max(1)] {
+            for piece in [7, 7_000, SMALL, SMALL + 1, long.max(1)] {
                 let mut one = all.next();
                 body.chunks(piece).for_each(|some| one.write_all(some).unwrap());
                 assert_eq!(one.file.is_some(), long > SMALL, "a file for {long} bytes");
@@ -144,14 +141,25 @@ mod tests {
         drop((one, other));
         all.next().write_all(&vec![3; 1 << 20]).unwrap();
         assert_eq!(all.held.load(SeqCst), 0);
-        // The journal keeps its room, and what goes wrong with the disk is not the visitor's fault. A form needs no disk.
-        let full = Arrivals::of(dir.clone(), 1 << 20, free(&dir).unwrap() * 2);
-        let gone = Arrivals::of(dir.join("nowhere"), 1 << 20, 0);
-        for all in [full, gone] {
-            all.next().write_all(&[4; SMALL]).unwrap();
-            assert_eq!(all.next().write_all(&[4; SMALL + 1]).unwrap_err().kind(), io::ErrorKind::StorageFull);
-            assert_eq!(all.held.load(SeqCst), 0);
-        }
+        // Where little is free there is still room for somebody, and never for more than is left to the journal.
+        let tight = Arrivals::of(dir.clone(), 1 << 20, |_| Ok(100_000));
+        let (mut one, mut other) = (tight.next(), tight.next());
+        one.write_all(&[4; 60_000]).unwrap();
+        assert_eq!(other.write_all(&[4; 60_000]).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        other = tight.next();
+        other.write_all(&[4; 30_000]).unwrap();
+        drop((one, other));
+        // What goes wrong with the disk is not the visitor's fault. A form needs no disk.
+        let gone = Arrivals::of(dir.join("nowhere"), 1 << 20, free);
+        gone.next().write_all(&[4; SMALL]).unwrap();
+        assert_eq!(gone.next().write_all(&[4; SMALL + 1]).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!((tight.held.load(SeqCst), gone.held.load(SeqCst)), (0, 0));
+        // Many small pieces do not ask for the disk each time.
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let counted = Arrivals::of(dir.clone(), 1 << 20, |_| Ok(ASKED.fetch_add(1, SeqCst) + (1 << 30)));
+        let mut one = counted.next();
+        (0..100_000).for_each(|_| one.write_all(b"x").unwrap());
+        assert!(one.whole().unwrap() == [b'x'; 100_000] && ASKED.load(SeqCst) < 10);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
