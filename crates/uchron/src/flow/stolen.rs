@@ -46,9 +46,11 @@ const ALL_SENT: usize = 16 << 20;
 const MOST: usize = 20_000;
 const LINES: usize = 100;
 /// How much of all their values a part of a page is held against.
-const VALUES: usize = 1 << 20;
+const VALUES: usize = 256 << 10;
 /// A part that is shorter says nothing of the value it is from.
 const PART: usize = 6;
+/// So much of an address stands in a report.
+const TARGET: usize = 120;
 /// A run of letters and digits this long in an answer may be a file in another writing, as an intruder asks for it whom
 /// the server would not give the file as it is.
 const WRAPPED: usize = 100;
@@ -436,11 +438,12 @@ impl Stolen {
     fn holds(&mut self, text: &str) -> bool {
         let mut found = false;
         let whole = self.values.places(text, |_, _| found = true);
-        found || !whole || text.trim().len() >= PART && self.is_part(text.trim())
+        found || !whole || self.is_part(text.trim()) || text.split_whitespace().any(|word| self.is_part(word))
     }
 
     fn is_part(&self, text: &str) -> bool {
-        memmem::find(self.together.as_bytes(), text.as_bytes()).is_some()
+        let text = text.trim_matches(|c: char| !c.is_alphanumeric());
+        text.len() >= PART && memmem::find(self.together.as_bytes(), text.as_bytes()).is_some()
     }
 
     /// The text without the values. Nothing when there is none in it.
@@ -528,6 +531,10 @@ impl Stolen {
             Value::String(_) if matches!(name, "machine" | "point" | "in" | "role" | "event" | "method") => {}
             Value::String(s) => {
                 let own = matches!(name, "why" | "error" | "against" | "steps" | "left_behind");
+                // Of a long address only the beginning is kept.
+                if name == "target" && s.chars().count() >= TARGET {
+                    s.truncate(s.rfind(['=', '/', '&', '?']).map_or(0, |at| at + 1));
+                }
                 // Of what a patch said only the end is kept.
                 if name == "said" && s.chars().count() >= SAID {
                     *s = whole_words(&format!("…{s}"));

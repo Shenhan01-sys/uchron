@@ -545,11 +545,16 @@ fn whole_name(b: &[u8], name: &Range<usize>) -> Range<usize> {
 pub fn name_before(b: &[u8], at: usize) -> Option<String> {
     let line = &b[at.saturating_sub(NEAR)..at];
     let line = &line[line.iter().rposition(|c| matches!(c, b'\n' | b'\r')).map_or(0, |i| i + 1)..];
-    let (mut end, mut sign, mut listed) = (line.len(), false, false);
+    let (mut end, mut sign, mut listed, mut colon) = (line.len(), false, false, false);
     let word = |end: usize| line[..end].iter().rev().take_while(|c| is_word(**c) || **c == b'.').count();
     while end > 0 {
         match line[end - 1] {
-            b'=' | b':' => (sign, end) = (true, end - 1),
+            b'=' => (sign, end) = (true, end - 1),
+            b':' => {
+                // `"name":` is a name whatever stands there.
+                colon |= !sign && !line[..end - 1].ends_with(b"\"") && !line[..end - 1].ends_with(b"'");
+                (sign, end) = (true, end - 1);
+            }
             b',' => (listed, end) = (true, end - 1),
             b' ' | b'\t' | b'"' | b'\'' | b'`' | b'\\' | b'[' | b']' | b'(' | b')' | b'$' => end -= 1,
             b'>' if line[..end - 1].ends_with(b"=") => (sign, end) = (true, end - 2),
@@ -568,8 +573,14 @@ pub fn name_before(b: &[u8], at: usize) -> Option<String> {
                     end = if counts { from - b"string(".len() } else { from };
                     continue;
                 }
-                // In a list the word before is another value, and may be somebody's name.
-                let names = if listed { in_call(line, from) } else { sign };
+                // In a list the word before is another value, and so it is in `ana:her-password:her-token`.
+                let begins = coded || line[..from].iter().all(|c| b" \t-#$".contains(c));
+                let setting = begins && line.get(end + 1).is_some_and(|c| matches!(c, b' ' | b'\t'));
+                let names = match (listed, colon) {
+                    (true, _) => in_call(line, from),
+                    (_, true) => setting || by_name(&String::from_utf8_lossy(name)).is_some(),
+                    _ => sign,
+                };
                 return if names && !name.is_empty() { plain(&String::from_utf8_lossy(name)) } else { None };
             }
         }

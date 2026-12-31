@@ -272,6 +272,29 @@ fn an_answer_that_nobody_can_read_is_told_as_such() {
     }
 }
 
+/// `ana:her-password:her-token` in a dump: what stands before the token is no name of it.
+#[test]
+fn another_value_or_somebody_is_no_name() {
+    let (session, pw) = (low(26), ["hunt", "er2x"].concat());
+    let others = [asks("/", &[("Cookie", &format!("sid={session}"))], "")];
+    for (i, (row, name)) in [
+        (format!("ana:{pw}:{session}"), ""),
+        (format!("ana:{pw}: {session}"), ""),
+        (format!("ana, {pw}, {session}"), ""),
+        (format!("('ana', '{pw}', '{session}')"), ""),
+        (format!("sid:{session}"), "sid"),
+        (format!("  last: {session}"), "last"),
+        (format!("{{\"last\":\"{session}\"}}"), "last"),
+        (format!("{{\"a\": 1, \"last\": \"{session}\"}}"), "last"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let all = found(&search(&others, &[told(3, asks("/x", &[], ""), &[], format!("rows\n{row}\n"))]));
+        assert!(all == [("visitor-session".into(), name.to_string(), vec![3])], "row {i} is told under another name");
+    }
+}
+
 /// The names stand in a report that others read, and somebody who broke in may have chosen them.
 #[test]
 fn a_name_holds_no_value_and_no_order() {
@@ -341,10 +364,12 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
     );
     let ran = s.hushed(Err(lost.into())).map(|_| ()).unwrap_err().to_string();
     assert!(ran.starts_with("shop-control-3 answered too much"), "uchron's own words stay");
-    let change = json!({"no": 7, "method": "GET", "target": format!("/?sid={session}"), "first": [part, "x"], "told": [[cut, "x"]]});
+    let change = json!({"no": 7, "method": "GET", "target": format!("/?sid={session}"), "first": [part, "x"],
+        "told": [[cut, "x"], [format!("was ({}) then", &pw[8..]), "x"]]});
+    let long = json!({"no": 9, "target": format!("/{}?sid={}", "a".repeat(100), &session[..14])});
     let mut r = json!({"machine": "shop", "run": 4, "fine": false, "why": ran, "point": "pnt_1", "point_at": 5.0,
         "patch": {"command": format!("sed s/{pw}/new/"), "exit": 0, "said": format!("{}{}", &api[20..], " done".repeat(200))},
-        "control": {"machine": "shop-control-3", "changed": 0, "replayed": 3, "changes": [change], "agreed": [change]},
+        "control": {"machine": "shop-control-3", "changed": 0, "replayed": 3, "changes": [change, long], "agreed": [change]},
         "candidate": {"replayed": 3, "groups": [{"what": format!("GET /?sid={session}"), "count": 1, "status": [200, 200],
             "requests": [7, 8], "first": 7, "example": [format!("x {api}"), "y"], "accept": format!("change:x {api}=>y")}]},
         "attack": {"named": "path:/leak", "requests": [1, 2], "fended": [1, 2], "unsure": [1], "undone": 0, "became": [
