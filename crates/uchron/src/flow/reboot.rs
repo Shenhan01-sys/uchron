@@ -17,7 +17,7 @@ use crate::{
     twin::{Twin, marks, tells_things},
     virt::{Cold, Passes, Virt},
 };
-use futures_util::{FutureExt, future::join_all};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -419,8 +419,7 @@ impl Flow {
             "is the patch there after a restart? Two machines start from nothing on copies of the disks".to_string(),
         );
         let judged = verdict(ask, unpatched, candidate);
-        // In a box: the compiler does not see through a future as deep as this one that it may go to another thread.
-        let (tried, left) = self.start_again(ask, unpatched, candidate, &judged).boxed().await;
+        let (tried, left) = self.start_again(ask, unpatched, candidate, &judged).await;
         let (outcome, why, came) = match tried {
             Ok(came) => {
                 let (outcome, why) = judge(&came);
@@ -479,7 +478,7 @@ impl Flow {
         };
         let late = || format!("it was not done within {} seconds", LONGEST.as_secs());
         let tried = tokio::time::timeout(LONGEST, tried).await.unwrap_or_else(|_| Err(late().into()));
-        let left = join_all(held.into_iter().map(|cold| self.virt.clear_cold(cold))).await;
+        let left = join_all(held.into_iter().map(|cold| self.virt.clear_cold(cold, tried.is_ok()))).await;
         (tried, left.into_iter().flatten().collect())
     }
 

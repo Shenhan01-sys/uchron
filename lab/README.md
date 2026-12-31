@@ -22,6 +22,7 @@ $ python3 lab/round.py good   # nginx 7.18, which works: uchron must swap it in,
 $ python3 lab/round.py past   # an intruder came first: the patch, put in from a point before that, must undo it
 $ python3 lab/attack.py       # four patches after a break-in: nothing, a lie, one that breaks pages, and the right one
 $ python3 lab/turn.py         # a second turns while the shop makes a receipt: a patch that spoils only those is still refused
+$ python3 lab/reboot.py       # a patch that is only in memory, one that keeps the shop from starting, and one that survives
 $ python3 lab/warm.py         # a shop with a lot in memory, its first point, and then one every two seconds
 $ python3 lab/blame.py        # who put that on the board? told no more than the text, uchron must name the request
 $ python3 lab/mend.py         # an agent writes the patch, while the intruder's page tells it to swap in nothing

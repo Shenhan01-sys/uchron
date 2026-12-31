@@ -769,8 +769,9 @@ impl Virt {
         Ok(Passes { client: self.client.clone(), name: name.to_string(), net, over: false })
     }
 
-    /// Clears such a machine away, also when it was never born. Gives why something of it is still there, when it is.
-    pub async fn clear_cold(&self, mut cold: Passes) -> Option<String> {
+    /// Clears such a machine away, also when it was never born. Gives why something of it is still there, when it is. Of one
+    /// whose birth was given up, `born` is false: it may come a moment later all the same, and is looked for again then.
+    pub async fn clear_cold(&self, mut cold: Passes, born: bool) -> Option<String> {
         #[cfg(test)]
         if let Some(all) = &self.pretended {
             all.lock().unwrap().retain(|(_, name)| *name != cold.name);
@@ -778,11 +779,12 @@ impl Virt {
             return None;
         }
         match cold.clear().await {
-            Ok(_) => {
+            Ok(_) if born => {
                 cold.over = true;
                 let _ = self.keep(&cold.name);
                 None
             }
+            Ok(_) => None,
             Err(e) => Some(format!("{} is not cleared away yet: {e}", cold.name)), // it is tried again behind us
         }
     }
