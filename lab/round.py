@@ -93,7 +93,7 @@ def watch_nets(seen, stop, roles=("control", "candidate"), shops=(SHOP,)):
                     log(f"nobody saw the way out of {m['name']}: it was cleared away before it could be asked")
                     continue
                 seen[m["id"]] = [m["name"], [n.get("egress") for n in nets]]
-        stop.wait(1)
+        stop.wait(0.1)  # a twin may be gone within a second of its birth
 
 
 def written():
