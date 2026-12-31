@@ -420,7 +420,7 @@ impl Flow {
             "is the patch there after a restart? Two machines start from nothing on copies of the disks".to_string(),
         );
         let judged = verdict(ask, unpatched, candidate);
-        let (tried, left) = self.start_again(ask, unpatched, candidate, &judged).await;
+        let (tried, left) = Box::pin(self.start_again(ask, unpatched, candidate, &judged)).await;
         let (outcome, why, came) = match tried {
             Ok(came) => {
                 let (outcome, why) = judge(&came);
@@ -809,5 +809,19 @@ mod tests {
         assert!(possible(&a_patch(), &virt).unwrap_err().to_string().contains("--restart"));
         assert!(possible(&PatchAsk { restart: false, ..a_patch() }, &virt).is_ok());
         assert!(virt.leftovers().is_empty());
+    }
+
+    /// Every command has a thread, and what it does stands on the stack of that while it is at it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gate_that_is_asked_for_a_flow_has_room_for_it() {
+        let dir = std::env::temp_dir().join(format!("uchron-stack-{}", std::process::id()));
+        let (gate, flow) = watched(&closed().await, &dir).await;
+        let sock = dir.join("control.sock");
+        crate::control::listen(gate, Some(Arc::new(flow)), &sock).unwrap();
+        for command in ["point", "patch {\"command\": \"true\", \"restart\": true}"] {
+            let told = tokio::time::timeout(Duration::from_secs(60), crate::control::ask(&sock, command, |_| ())).await;
+            assert!(told.unwrap().unwrap()["error"].is_string(), "there is no virtax here");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
