@@ -386,14 +386,21 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             return Err(bad("bad chunk size"));
         }
         let n = usize::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))?;
+        if n == 0 {
+            self.trailers().await?;
+        }
+        Ok(n)
+    }
+
+    /// What may come after the last chunk. It ends at an empty line, and nobody needs it.
+    async fn trailers(&mut self) -> io::Result<()> {
         let mut left = MAX_HEAD;
-        while n == 0 {
+        loop {
             match self.line(left).await?.len() {
-                0 => break, // trailers end at an empty line
+                0 => return Ok(()),
                 long => left = left.saturating_sub(long),
             }
         }
-        Ok(n)
     }
 
     async fn chunk_end(&mut self) -> io::Result<()> {

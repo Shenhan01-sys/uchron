@@ -24,12 +24,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     net::{
         TcpListener, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch},
+    sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, SemaphorePermit, watch},
     time::{sleep, timeout},
 };
 
@@ -46,6 +46,9 @@ const SPARE_FILES: usize = 128;
 /// A body from this size on is one of only a few that are held at once.
 const LARGE: usize = 1 << 20;
 const LARGE_AT_ONCE: usize = 16;
+/// Smaller ones take their room out of so many KiB together, but for those that no crowd can fill a memory with.
+const SMALL: usize = 16 << 10;
+const ROOM_KIB: usize = 512 << 10;
 /// The largest body the gate passes on, and a replay reads back, unless told otherwise.
 pub const MAX_BODY: usize = 64 << 20;
 
@@ -119,6 +122,8 @@ pub struct Gate {
     /// Tells the streams that another machine answers now.
     moved: watch::Sender<()>,
     large: Semaphore,
+    /// The room that is left for the others, in KiB.
+    room: Semaphore,
     started: Instant,
 }
 
@@ -184,6 +189,7 @@ impl Gate {
             holds: AtomicU64::new(0),
             moved: watch::Sender::new(()),
             large: Semaphore::new(LARGE_AT_ONCE),
+            room: Semaphore::new(ROOM_KIB),
             started: Instant::now(),
         }
     }
@@ -245,12 +251,9 @@ impl Gate {
         let mut rd = Reader::new(rd);
         while let Some(head) = in_time(IDLE, rd.request_head()).await? {
             // Held until the answer is there: what a crowd of visitors sends must not fill the memory.
-            let _large = match head.length() {
-                Some(n) if n < LARGE => None,
-                _ => self.large.acquire().await.ok(),
-            };
+            let _room = self.room_for(head.length()).await;
             if head.expects_continue() {
-                wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                tell(&mut wr, IDLE, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             }
             let req = match in_time(TRANSFER, rd.request_body(head, self.max_body)).await {
                 Ok(mut req) => {
@@ -259,7 +262,7 @@ impl Gate {
                 }
                 Err(e) => {
                     let refused = Response::own(400, "Bad Request", &e.to_string());
-                    wr.write_all(&refused.encode(false, true)).await?;
+                    tell(&mut wr, IDLE, &refused.encode(false, true)).await?;
                     break;
                 }
             };
@@ -275,6 +278,15 @@ impl Gate {
         }
         let _ = wr.shutdown().await;
         Ok(())
+    }
+
+    /// Waits until there is room in the memory for a body that is so long, or of which nobody knows how long it is.
+    async fn room_for(&self, length: Option<usize>) -> Option<SemaphorePermit<'_>> {
+        match length {
+            Some(n) if n < SMALL => None,
+            Some(n) if n < LARGE => self.room.acquire_many((n >> 10) as u32 + 1).await.ok(),
+            _ => self.large.acquire().await.ok(),
+        }
     }
 
     #[cfg(test)]
@@ -494,6 +506,11 @@ async fn in_time<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) 
     timeout(limit, work).await.map_err(|_| late())?
 }
 
+/// A few words of the gate's own. A visitor who does not take them must not keep the room they have for ever.
+async fn tell(to: &mut (impl AsyncWrite + Unpin), limit: Duration, words: &[u8]) -> io::Result<()> {
+    in_time(limit, to.write_all(words)).await
+}
+
 /// Sends one request to the server on a connection of its own and reads the whole answer.
 pub async fn forward(addr: SocketAddr, req: &Request, max: usize) -> io::Result<Response> {
     reach(addr, req, max).await?
@@ -663,6 +680,31 @@ mod tests {
         assert!(if beside { company > 5 } else { company == 0 }, "{company} reads ran beside a write");
         let named = lines.iter().filter(|l| l["k"] == "q" && l["m"] == "GET" && l["w"] == true);
         assert_eq!(named.count(), 8, "a page that writes is written down as such");
+    }
+
+    #[tokio::test]
+    async fn what_a_crowd_sends_has_only_so_much_room_and_small_things_need_none() {
+        let (gate, _, dir) = gate("room", still_clock().await).await;
+        let soon = |n| timeout(Duration::from_millis(50), gate.room_for(n));
+        let mut held = Vec::new();
+        while let Ok(room) = soon(Some(LARGE - 1)).await {
+            held.push(room.expect("a middling body takes room"));
+        }
+        assert_eq!(held.len() * LARGE, ROOM_KIB << 10);
+        assert!(soon(Some(SMALL - 1)).await.unwrap().is_none(), "a form gets through");
+        assert!(soon(None).await.is_ok() && soon(Some(LARGE)).await.is_ok(), "the large ones have a room of their own");
+        held.pop();
+        assert!(soon(Some(LARGE - 1)).await.is_ok(), "whoever is done makes room");
+        drop(held);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_takes_nothing_is_not_waited_for_for_ever() {
+        let (mut to, _never_reads) = tokio::io::duplex(8);
+        let soon = Duration::from_millis(20);
+        let told = timeout(Duration::from_secs(5), tell(&mut to, soon, b"HTTP/1.1 100 Continue\r\n\r\n")).await;
+        assert_eq!(told.expect("it gives up by itself").unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
