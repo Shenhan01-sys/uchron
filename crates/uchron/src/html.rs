@@ -251,6 +251,9 @@ pub fn page(r: &Value) -> String {
     if !inside.is_empty() {
         facts.push(("Inside the machines", inside.iter().map(|line| text(line)).collect::<Vec<_>>().join("<br>")));
     }
+    if let Some(why) = r["restart"]["why"].as_str() {
+        facts.push(("After a restart", text(why)));
+    }
     if let Some(s) = r["seconds"].as_f64() {
         facts.push(("Took", format!("{s:.0} s")));
     }

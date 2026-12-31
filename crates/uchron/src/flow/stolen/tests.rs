@@ -331,6 +331,7 @@ fn ask(attack: &str) -> PatchAsk {
         baseline: None,
         until: None,
         event: None,
+        restart: false,
     }
 }
 

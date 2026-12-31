@@ -50,6 +50,38 @@ the patch's doing.**
 If your application does decide something by chance, you say so, and it is compared on no machine: `--accept number:KiB`
 for sizes that come out a little different each time, `--accept line:TEXT` for whatever stands on a line with that text.
 
+## Is it still there after a restart?
+
+A patch may close the hole and be in memory only: a file in `/tmp` or `/run`, a setting given to a running server. It
+answers every request as it should, and after the next restart the hole is open again and nobody notices. Uchron tries
+that when you ask for it, before a swap or in a rehearsal:
+
+```console
+$ uchron patch shop --from 'last tuesday' --attack 58 --restart --swap -- sh fix.sh
+```
+
+When nothing speaks against the patch so far, the disks of the patched twin and of the witness are copied, and two
+machines start from nothing on the copies, with the same command, environment and size, each shut in on a network of
+its own. Before the copy each twin writes out what it still holds for its disk, as a server does that is started
+again. Both machines are asked for a few pages that people opened, and for the attack.
+
+| The one from the witness | The one from the patched twin | The report says |
+|---|---|---|
+| comes up | comes up, and answers the attack as its twin did | the patch survives |
+| comes up | comes up, and answers the attack as the machine did then | the patch is gone, and it is refused |
+| comes up | does not, or fails a page that the other one gives as ever | the server does not come up with this patch, and it is refused |
+| does not | whatever it does | nobody can tell, and nothing is refused for it |
+
+That both of them answer the attack alike is not enough to refuse a patch. Many an application forgets with a restart
+who was logged in, and then both send everybody to the login. So a patch is only called gone when the attack is
+answered once more as it was when it worked. Where no answer says one or the other, the report says that it could not
+tell. Without `--attack` it goes by the pages that the patch changed, as you expect, and where there are none, nobody
+can tell either.
+
+It takes some ten seconds for a server that starts fast, and two minutes where one does not come up. Visitors do not
+wait for it. Both machines, their disks and their networks are gone when it is over. It does not go with machines that
+are watched together.
+
 ## The report
 
 This is the one on the nginx update that Ubuntu published, and pulled back the same day. `--html` writes it as a page of

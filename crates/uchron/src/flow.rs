@@ -13,6 +13,7 @@ mod doubts;
 mod exam;
 pub mod inside;
 mod needed;
+mod reboot;
 mod rehearse;
 #[cfg(test)]
 mod review;
@@ -95,7 +96,18 @@ const YIELDS: u32 = 2;
 /// Where the files of `--with` are put inside the patched twin, and where the command then runs.
 const PATCH_FOLDER: &str = "/root/uchron-patch";
 /// What a twin can be.
-const ROLES: [&str; 8] = ["control", "without", "workbench", "candidate", "second", "search", "bench", "room"];
+const ROLES: [&str; 10] = [
+    "control",
+    "without",
+    "workbench",
+    "candidate",
+    "second",
+    "search",
+    "bench",
+    "room",
+    reboot::PATCHED,
+    reboot::WITNESS,
+];
 const BUSY: &str = "another flow is running";
 /// How often the last moment comes, when the requests since the last one raise a doubt.
 const LAST_MOMENTS: usize = 6;
@@ -201,6 +213,8 @@ pub struct PatchAsk {
     /// A number that whoever asks made up beforehand. It stands in the report, so what became of it can be looked up there
     /// when the answer was lost.
     pub event: Option<String>,
+    /// Whether the patch has to survive that its server is started again.
+    pub restart: bool,
 }
 
 impl PatchAsk {
@@ -261,6 +275,8 @@ struct Unpatched {
     /// The words that an answer to a write told in another order, and for which it was asked pages already: some of them,
     /// or while visitors waited, one.
     sought: std::sync::Mutex<HashMap<BTreeSet<Vec<u8>>, bool>>,
+    /// What became of the patch when its server was started again, if that was tried.
+    restart: Value,
 }
 
 impl Unpatched {
@@ -273,6 +289,7 @@ impl Unpatched {
             second: Mutex::new(None),
             looked: BTreeSet::new(),
             sought: Default::default(),
+            restart: Value::Null,
         }
     }
 
@@ -1375,6 +1392,7 @@ impl Flow {
             return Err("the last swap still waits: run uchron undo or uchron keep first".into());
         }
         self.virt.one_of(&self.gate.upstream().id, ask.inside.as_deref())?;
+        reboot::possible(&ask, &self.virt)?;
         let (started, first) = (Instant::now(), self.runs.load(SeqCst) + 1);
         let (mut in_step, mut left_behind): (u64, Vec<String>) = (0, Vec::new());
         let (mut doubts, mut seconds, mut in_haste) = (self.doubts(), Seconds::default(), Vec::new());
@@ -1594,6 +1612,9 @@ impl Flow {
             "other_second": birth.seconds.keys().collect::<Vec<_>>(),
         });
         report["candidate"]["groups"] = json!(report::judged(&judged));
+        if ask.restart {
+            reboot::write_up(&mut report, &unpatched.restart);
+        }
         if ask.baseline.is_some() {
             report["baseline"] = json!({"command": ask.baseline, "as_well": judged.undone});
         }
@@ -1732,9 +1753,12 @@ impl Flow {
         say(to, format!("all twins answer; the patch runs in {}", candidate.name));
         let last = AtomicBool::new(false);
         let work = async {
-            let v = self.examine(ask, birth, unpatched, candidate, to).await?;
+            let mut v = self.examine(ask, birth, unpatched, candidate, to).await?;
             if v.patch["exit"] == 0 && !v.why.starts_with(UNTRUSTED) {
                 self.look_inside(ask, birth, unpatched, candidate, to).await;
+            }
+            if v.clear && ask.restart {
+                v = self.after_a_restart(ask, unpatched, candidate, v, to).await;
             }
             if !v.clear || !ask.swap {
                 return Ok(v);

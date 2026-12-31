@@ -96,8 +96,8 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
             }
             ("hold", _) => hold(&gate, rest).await,
             (
-                "point" | "points" | "requests" | "patch" | "patch-identified" | "rehearse" | "blame" | "exam"
-                | "bench" | "undo" | "keep" | "undo-identified" | "keep-identified" | "dismiss" | "identity",
+                "point" | "points" | "requests" | "patch" | "patch-identified" | "patch-restart" | "rehearse" | "blame"
+                | "exam" | "bench" | "undo" | "keep" | "undo-identified" | "keep-identified" | "dismiss" | "identity",
                 None,
             ) => {
                 json!({"error":
@@ -121,8 +121,8 @@ async fn answer(gate: Arc<Gate>, flow: Option<Arc<Flow>>, s: UnixStream) -> io::
                 Err(e) => json!({"error": e.to_string()}),
             },
             (
-                "point" | "patch" | "patch-identified" | "blame" | "undo" | "keep" | "undo-identified"
-                | "keep-identified",
+                "point" | "patch" | "patch-identified" | "patch-restart" | "blame" | "undo" | "keep"
+                | "undo-identified" | "keep-identified",
                 Some(flow),
             ) => long(flow.clone(), word, rest, &mut wr).await,
             _ => json!({"error": format!("unknown command {line:?}")}),
@@ -172,6 +172,7 @@ fn patch_ask(text: &str) -> Res<PatchAsk> {
             Some(_) => return Err("the number of a patch has to be 32 signs of 0 to 9 and a to f".into()),
             None => None,
         },
+        restart: v["restart"] == true,
         at_once: at_once(&v),
         command: v["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("patch needs a command")?.to_string(),
     })
@@ -343,7 +344,7 @@ async fn long(flow: Arc<Flow>, word: &str, rest: &str, wr: &mut OwnedWriteHalf) 
         _ => (false, None),
     };
     let ask = match word {
-        "patch" => patch_ask(rest).map(Ask::Patch),
+        "patch" | "patch-restart" => patch_ask(rest).map(Ask::Patch),
         "patch-identified" => patch_ask(rest)
             .and_then(|ask| ask.event.is_some().then_some(ask).ok_or("it needs a number of its own".into()))
             .map(Ask::Patch),
@@ -457,6 +458,18 @@ mod tests {
         for bad in ["", "0123", &number.to_uppercase(), &format!("{number}0"), &number.replace('0', "/")] {
             assert!(ask(json!(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_restart_is_only_tried_when_somebody_asks_for_it() {
+        let ask = |more: Value| {
+            let mut ask = json!({"command": "true"});
+            ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            patch_ask(&ask.to_string()).unwrap().restart
+        };
+        assert!(!ask(json!({})), "an older client does not know of it");
+        assert!(!ask(json!({"restart": false})) && ask(json!({"restart": true})));
+        assert!(!ask(json!({"restart": "systemctl restart nginx"})), "that is what an audit calls the command for it");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

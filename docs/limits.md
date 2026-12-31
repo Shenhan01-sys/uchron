@@ -51,6 +51,13 @@
   and then. The report shows what became of each, and points at those that still got a 200. If your application
   answers an attack alike whether it works or not, name that request in `--accept` as well, and uchron goes by what the
   attack left behind.
+- **Tell what every restart would do.** `--restart` starts a copy of the disk with the machine's own command, once.
+  Where something else starts the application, an operator by hand or a program outside, nothing comes up, and the
+  report says that it could not tell. It says so as well when an attack is answered alike whether it works or not, and
+  when a restart ends the login that the attack needs. Then the patch is not refused, so read that line before you
+  swap. The two machines are asked for ten requests of the attack and five pages at most: another page that only fails
+  after a restart is not noticed. They start with the environment that the machine had at the point, and one that
+  somebody changed since is not tried. Machines that are watched together are not started again at all.
 - **See two values trade places on a page that is never in one order.** When an application tells the same things now in one
   order and then in another, uchron counts whether every word is still there, and not which stands beside which. If an
   intruder gives the tea the price of the rum and the rum that of the tea, and the list is in another order each time, a

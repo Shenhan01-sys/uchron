@@ -59,7 +59,7 @@ usage:
   uchron requests <machine> [--since TIME] [--only RULES] [--json]
   uchron blame <machine> --shows TEXT|--lacks TEXT [--page TARGET|NUMBER] [--since TIME] [--at-once 4] [--json]
   uchron patch <machine> [--from now|TIME|POINT] [--attack RULES] [--accept RULES] [--swap] [--with FILE]...
-                         [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--json] -- COMMAND...
+                         [--baseline COMMAND] [--in MACHINE] [--at-once 4] [--anew] [--restart] [--json] -- COMMAND...
   uchron mend <machine> --attack RULES --agent COMMAND|--hired [--from now|TIME|POINT] [--accept RULES]
                         [--with FILE]... [--in MACHINE] [--tries 5] [--looks 20] [--json] [ROOM]
   uchron audit <machine> [--updates FOLDER] [--restart COMMAND] [--from TIME|POINT] [--accept RULES]
@@ -138,6 +138,14 @@ happened then needs no --accept.
 
 --baseline names what has to be done along with the patch and is none of it, such as starting a service again. It runs in
 a twin nobody patched, before the replay, and what comes of it there needs no --accept. The files of --with are there as well.
+
+--restart tries whether the patch is still there after the server is started again, for one that is only in memory is gone
+then, and nobody notices that the hole is open again. The disks of the patched twin and of the unpatched one are copied, two
+machines start from nothing on them, shut in, and both are asked for a few pages and for the attack again. When the patch
+is gone by then, or the server does not come up with it, it is refused. When the unpatched one does not come up either, as
+where something outside the machine starts the application, or no answer tells the two apart, the report says that it could
+not tell, and nothing is refused for that. It takes a minute or two, and visitors do not wait for it. It does not go with
+machines that are watched together.
 
 mend lets an agent write the patch. COMMAND reads a text and writes its answer, as claude -p does. The agent sees the
 attack and what it did, may run commands on a copy nobody patched, and gets a report on every patch it tries. It never
@@ -223,8 +231,8 @@ const WATCHING: [&str; 13] = [
     "keep-all",
     "keep-daily",
 ];
-const PATCHING: [&str; 11] =
-    ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json", "identified"];
+const PATCHING: [&str; 12] =
+    ["from", "attack", "accept", "swap", "with", "baseline", "in", "at-once", "anew", "json", "identified", "restart"];
 const MENDING: [&str; 18] = [
     "attack",
     "agent",
@@ -257,7 +265,7 @@ impl Args {
     /// `known` are the flags the command takes besides --data, `words` how many words, and `rest` whether anything may
     /// follow `--`. What nobody asked for is an error: a flag that is misspelt must not be passed over in silence.
     fn parse(raw: &[String], known: &[&str], words: usize, rest: bool) -> Res<Self> {
-        let a = Self::split(raw)?;
+        let a = Self::split(raw, known)?;
         if let Some(flag) = a.flags.keys().find(|f| *f != "data" && !known.contains(&f.as_str())) {
             let known: Vec<String> = known.iter().chain(&["data"]).map(|f| format!("--{f}")).collect();
             return Err(format!("there is no --{flag} here, only {}", known.join(", ")).into());
@@ -271,7 +279,9 @@ impl Args {
         Ok(a)
     }
 
-    fn split(raw: &[String]) -> Res<Self> {
+    fn split(raw: &[String], known: &[&str]) -> Res<Self> {
+        // An audit is told the command that starts the services again. A patch is only asked whether it survives that.
+        let switch = |flag: &str| SWITCHES.contains(&flag) || flag == "restart" && known.contains(&"swap");
         let (mut words, mut flags, mut rest, mut it) = (Vec::new(), HashMap::new(), Vec::new(), raw.iter());
         while let Some(arg) = it.next() {
             if arg == "--" {
@@ -279,12 +289,12 @@ impl Args {
                 break;
             }
             match arg.strip_prefix("--") {
-                Some(flag) if SWITCHES.contains(&flag) => {
+                Some(flag) if switch(flag) => {
                     flags.insert(flag.to_string(), String::new());
                 }
                 Some(flag) => {
                     let (k, v) = match flag.split_once('=') {
-                        Some((k, _)) if SWITCHES.contains(&k) => return Err(format!("--{k} takes no value").into()),
+                        Some((k, _)) if switch(k) => return Err(format!("--{k} takes no value").into()),
                         Some((k, v)) => (k.to_string(), v.to_string()),
                         None => (flag.to_string(), it.next().ok_or(format!("--{flag} needs a value"))?.clone()),
                     };
@@ -872,8 +882,15 @@ async fn patch(raw: &[String]) -> Res<()> {
     if a.rest.is_empty() {
         return Err(format!("patch needs the command that patches, after --\n\n{USAGE}").into());
     }
-    let verb = if a.flag("identified").is_some() { "patch-identified" } else { "patch" };
-    let command = format!("{verb} {}", asking(&a)?);
+    let mut ask = asking(&a)?;
+    ask["restart"] = json!(a.flag("restart").is_some());
+    // An older watch that does not know what is asked of it must not do the rest: it would swap in what nobody tried.
+    let verb = match (a.flag("restart"), a.flag("identified")) {
+        (Some(_), _) => "patch-restart",
+        (None, Some(_)) => "patch-identified",
+        (None, None) => "patch",
+    };
+    let command = format!("{verb} {ask}");
     let r = asked(&a.data(machine), &command).await?;
     if a.flag("json").is_some() {
         println!("{r}");
@@ -1417,6 +1434,32 @@ mod tests {
         gate.await.unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_patch_that_has_to_survive_a_restart_cannot_go_in_by_an_old_watcher() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("uchron-old-watcher-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
+        let line = format!("shop --data {} --restart --swap --from pnt_1 -- true", dir.display());
+        let line: Vec<String> = line.split(' ').map(String::from).collect();
+        let gate = tokio::spawn(async move {
+            let (reader, mut writer) = listener.accept().await.unwrap().0.into_split();
+            let mut asked = String::new();
+            BufReader::new(reader).read_line(&mut asked).await.unwrap();
+            writer.write_all(b"{\"error\":\"unknown command\"}\n").await.unwrap();
+            asked
+        });
+        assert!(patch(&line).await.is_err());
+        let asked = gate.await.unwrap();
+        let ask: Value = serde_json::from_str(asked.strip_prefix("patch-restart ").expect("it would swap")).unwrap();
+        assert_eq!((&ask["restart"], &ask["swap"], &ask["command"]), (&json!(true), &json!(true), &json!("true")));
+        std::fs::remove_dir_all(dir).unwrap();
+        // An audit is told the command that starts the services again by the same word.
+        let audit = args(&["shop", "--restart", "service nginx restart"], &["restart", "from"], false).unwrap();
+        assert_eq!(audit.flag("restart"), Some("service nginx restart"));
     }
 
     #[tokio::test]
