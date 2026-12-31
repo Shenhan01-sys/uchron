@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt,
     future::IntoFuture,
     io,
     net::{IpAddr, Ipv4Addr},
@@ -398,17 +399,17 @@ impl Virt {
     }
 
     /// The machines with this id, and whether they run. After the server itself was started again that takes them a while.
-    /// Nothing when one of them is gone.
-    pub async fn waited_for(&self, id: &str, limit: Duration) -> Option<(Vec<Machine>, bool)> {
-        let until = tokio::time::Instant::now() + limit;
-        loop {
-            let all = self.there(id).await.ok()?;
-            let runs = all.iter().all(|m| m.phase.to_string() == "running");
-            if runs || tokio::time::Instant::now() >= until {
-                return Some((all, runs));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+    /// Nothing when virtax says that one of them is gone. When it says neither that nor how they are, that is an error, for
+    /// whoever takes them for gone forgets somebody's way back.
+    pub async fn waited_for(&self, id: &str, limit: Duration) -> Res<Option<(Vec<Machine>, bool)>> {
+        let runs = |all: &Vec<Machine>| all.iter().all(|m| m.phase.to_string() == "running");
+        until_known(
+            limit,
+            || self.there(id),
+            runs,
+            |e| e.downcast_ref::<virtax::Error>().is_some_and(|e| matches!(e, virtax::Error::Missing(_))),
+        )
+        .await
     }
 
     /// The machines with this id, whether they run or not. Fails when one of them is gone.
@@ -830,9 +831,59 @@ impl Virt {
     }
 }
 
+/// Asks until the answer is `good`, or it is certain that there is `none`. When the time is over, the last answer stands,
+/// and an error is one.
+async fn until_known<T, E: fmt::Display>(
+    limit: Duration,
+    ask: impl AsyncFn() -> Result<T, E>,
+    good: impl Fn(&T) -> bool,
+    none: impl Fn(&E) -> bool,
+) -> Res<Option<(T, bool)>> {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        // One that never answers is asked once more as well.
+        let told = match tokio::time::timeout(limit, ask()).await {
+            Ok(Ok(all)) if good(&all) => return Ok(Some((all, true))),
+            Ok(Ok(all)) => Ok(Some((all, false))),
+            Ok(Err(e)) if none(&e) => return Ok(None),
+            Ok(Err(e)) => Err(e.to_string().into()),
+            Err(_) => Err("no answer".into()),
+        };
+        if tokio::time::Instant::now() >= until {
+            return told;
+        }
+        tokio::time::sleep(limit / 20).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_machine_is_only_taken_for_gone_when_virtax_says_so() {
+        let ask = async |answers: &[Result<&'static str, &'static str>]| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let next = async || {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answers[n.min(answers.len() - 1)]
+            };
+            let limit = Duration::from_millis(100);
+            until_known(limit, next, |m| *m == "running", |e| *e == "gone").await.map_err(|e| e.to_string())
+        };
+        assert_eq!(ask(&[Err("busy"), Err("busy"), Ok("running")]).await, Ok(Some(("running", true))));
+        assert_eq!(ask(&[Ok("starting"), Ok("running")]).await, Ok(Some(("running", true))));
+        assert_eq!(ask(&[Ok("stopped")]).await, Ok(Some(("stopped", false))));
+        assert_eq!(ask(&[Err("busy"), Err("gone")]).await, Ok(None));
+        assert_eq!(ask(&[Err("busy")]).await, Err("busy".into()), "nobody knows, and that is no answer");
+        let never = until_known(
+            Duration::from_millis(100),
+            async || std::future::pending::<Result<(), &str>>().await,
+            |()| true,
+            |_| true,
+        );
+        assert_eq!(never.await.map_err(|e| e.to_string()), Err("no answer".into()));
+    }
 
     #[tokio::test]
     async fn machines_that_belong_together_go_by_one_id_and_are_called_alike() {

@@ -360,7 +360,7 @@ struct Path {
 
 impl<C: Cradle> Search<'_, C> {
     async fn record(&self, no: u64) -> Res<Record> {
-        Ok(self.tail.lock().await.record(no)?.ok_or_else(|| format!("request {no} is not in the journal"))?)
+        Ok(self.tail.lock().await.seen(no)?.ok_or_else(|| format!("request {no} is not in the journal"))?)
     }
 
     /// The writes that may have done it.
@@ -916,7 +916,7 @@ impl Flow {
             Page::Any => gaps(tail.reads(ask.since, u64::MAX), sign, false, |_| true)?,
             Page::Target(page) => gaps(tail.reads(ask.since, u64::MAX), sign, false, |r| r.request.target == *page)?,
             Page::Of(no) => {
-                let that = tail.record(*no)?.ok_or_else(|| format!("request {no} is not in the journal"))?;
+                let that = tail.seen(*no)?.ok_or_else(|| format!("request {no} is not in the journal"))?;
                 if that.writes || sign.on(&that.response) != Some(true) {
                     return Err(format!("the answer to request {no} is no page that {sign}").into());
                 }
@@ -949,7 +949,7 @@ impl Flow {
         let read = started.elapsed().as_secs_f64();
         let points = self.points().await?;
         let one = async |no: u64| -> Res<(String, Value)> {
-            let r = self.tail.lock().await.record(no)?.ok_or_else(|| format!("request {no} is gone"))?;
+            let r = self.tail.lock().await.seen(no)?.ok_or_else(|| format!("request {no} is gone"))?;
             let told = json!({"no": no, "at": r.t0, "method": r.request.method, "target": r.request.target,
                               "status": r.response.status, "headers": twin::marks(&r.request)});
             Ok((r.request.target, told))

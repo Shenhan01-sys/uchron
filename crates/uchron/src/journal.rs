@@ -182,11 +182,15 @@ impl Journal {
 
     /// What the machine that an undo brought back answered to request `no`, where that is other than what the visitor was
     /// told by the machine between. From here on it is what this machine answered, and the first line stays as it was.
-    pub fn retold(&self, no: u64, res: &Response) -> io::Result<()> {
-        self.write(&json!({
+    pub fn retold(&self, no: u64, res: &Response) {
+        let line = json!({
             "k": "retold", "of": no,
             "s": res.status, "r": res.reason, "h": headers(&res.headers), "b": STANDARD.encode(&res.body),
-        }))
+        });
+        if let Err(e) = self.write(&line) {
+            eprintln!("uchron: what was answered to request {no} after the undo is not in the journal yet: {e}");
+            self.owe(line);
+        }
     }
 
     fn owe(&self, line: Value) {
@@ -310,6 +314,16 @@ mod tests {
         whole(&journal, 3);
         tail.poll().unwrap();
         assert_eq!(fates(&tail), [Fate::Answered, Fate::Unknown, Fate::Never, Fate::Answered]);
+        // What an undo has to write down goes in later as well, and not a word of it is lost.
+        let shut = File::open(dir.join("journal.jsonl")).unwrap();
+        let good = std::mem::replace(&mut journal.out.lock().unwrap().file, shut);
+        journal.retold(0, &Response::own(200, "OK", "first"));
+        journal.retold(3, &Response::own(200, "OK", "last"));
+        journal.out.lock().unwrap().file = good;
+        whole(&journal, 4);
+        tail.poll().unwrap();
+        let told = |no| String::from_utf8(tail.record(no).unwrap().unwrap().response.body).unwrap();
+        assert_eq!([told(0), told(3), told(4)], ["uchron: first\n", "uchron: last\n", "uchron: ok\n"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

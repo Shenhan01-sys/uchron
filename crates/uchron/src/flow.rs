@@ -2228,10 +2228,7 @@ impl Flow {
         *self.kept.lock().await = None;
         // Whoever replays this time once more is held against what this machine told, for that is where its data comes from.
         for (no, res) in old.retold() {
-            if let Err(e) = self.gate.journal().retold(no, &res) {
-                say(to, format!("what {} answered to request {no} is not in the journal: {e}", old.name));
-                break;
-            }
+            self.gate.journal().retold(no, &res);
         }
         let (missed, otherwise) = (old.missed.clone(), old.otherwise.clone());
         let (removed, left) = match missed.is_empty() && otherwise.is_empty() {

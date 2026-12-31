@@ -514,9 +514,23 @@ async fn watch(raw: &[String]) -> Res<()> {
         if name != machine {
             eprintln!("uchron: {name} answers in the place of {machine} since an earlier swap");
         }
-        if let Some(old) = l.replaced
-            && let Some((all, runs)) = v.waited_for(&old.id, PATIENCE).await
-        {
+        let mut waits = None;
+        if let Some(old) = l.replaced {
+            // Not to know how it is must not look like a swap that is final. Whoever starts this again asks again.
+            waits = v.waited_for(&old.id, PATIENCE).await.map_err(|e| {
+                format!(
+                    "{} waits for undo or keep since an earlier swap, and virtax does not tell how it is: {e}. Start this \
+                     again when it does",
+                    old.name
+                )
+            })?.map(|how| (old, how));
+            if waits.is_none() {
+                eprintln!(
+                    "uchron: the machine that an earlier swap replaced is gone, so nothing waits for undo any more"
+                );
+            }
+        }
+        if let Some((old, (all, runs))) = waits {
             // One that does not run cannot be undone to, but it is there, and keep clears it away.
             let from =
                 l.from.filter(|_| runs).filter(|from| tail.swapped.is_some_and(|at| at <= *from) && *from <= tail.next);

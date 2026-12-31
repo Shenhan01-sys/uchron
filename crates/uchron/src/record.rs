@@ -442,10 +442,20 @@ impl Tail {
         }))
     }
 
-    /// Request `no` as it stands in the journal, when it is whole.
+    /// Request `no` for whoever replays it, when it is whole: with the answer of the machine whose data the twins have.
+    /// That is another one than the visitor was given where an undo brought a machine back since.
     pub fn record(&self, no: u64) -> io::Result<Option<Record>> {
+        self.with_answer(no, |e| e.retold.or(e.answer))
+    }
+
+    /// The same with the answer that the visitor was given, for whoever asks what people saw.
+    pub fn seen(&self, no: u64) -> io::Result<Option<Record>> {
+        self.with_answer(no, |e| e.answer)
+    }
+
+    fn with_answer(&self, no: u64, which: impl Fn(&Entry) -> Option<Place>) -> io::Result<Option<Record>> {
         let (Some(e), Some(request)) = (self.entry(no), self.request(no)?) else { return Ok(None) };
-        let a = self.line(e.retold.or(e.answer))?;
+        let a = self.line(which(e))?;
         let beside = e.beside.filter(|_| !e.writes && e.fate == Fate::Answered);
         let response = Response {
             status: a["s"].as_u64().unwrap_or(0) as u16,
@@ -536,7 +546,7 @@ impl Tail {
     /// Every whole request from `no` on that came at or after `at`, one after the other.
     pub fn since(&self, no: u64, at: f64) -> impl Iterator<Item = io::Result<Record>> {
         let later = (no.max(self.first)..self.complete).filter(move |no| self.entry(*no).is_some_and(|e| e.t0 >= at));
-        later.filter_map(|no| self.record(no).transpose())
+        later.filter_map(|no| self.seen(no).transpose())
     }
 
     /// The reads before `until` that somebody was answered, but for those that came before `at` and those of which it is
@@ -544,7 +554,7 @@ impl Tail {
     pub fn reads(&self, at: f64, until: u64) -> impl Iterator<Item = io::Result<Record>> {
         let read = move |e: &Entry| !e.writes && e.fate == Fate::Answered && e.t0 >= at;
         let reads = (self.first..self.clean.min(until)).filter(move |no| self.entry(*no).is_some_and(read));
-        reads.filter_map(|no| self.record(no).transpose())
+        reads.filter_map(|no| self.seen(no).transpose())
     }
 
     /// The writes from `no` on and before `until` that may have reached the machine.
@@ -595,7 +605,7 @@ impl Tail {
 
     /// How much of the journal a request and its answer take.
     fn size(&self, no: u64) -> usize {
-        let halves = self.entry(no).map_or([None; 2], |e| [e.question, e.retold.or(e.answer)]);
+        let halves = self.entry(no).map_or([None; 3], |e| [e.question, e.answer, e.retold]);
         halves.into_iter().flatten().map(|place| place.len).sum()
     }
 
@@ -609,7 +619,10 @@ impl Tail {
         };
         let numbers: Vec<u64> = (first..self.complete).take(FEW).take_while(fits).collect();
         let Some(last) = numbers.last() else { return Ok(None) };
-        let all: io::Result<Vec<Record>> = numbers.iter().filter_map(|no| self.record(*no).transpose()).collect();
+        let twice = |no: &u64| self.entry(*no).is_some_and(|e| e.retold.is_some());
+        let again = numbers.iter().filter(|no| twice(no)).map(|no| self.seen(*no));
+        let all: io::Result<Vec<Record>> =
+            numbers.iter().map(|no| self.record(*no)).chain(again).filter_map(Result::transpose).collect();
         Ok(Some((all?, last + 1)))
     }
 

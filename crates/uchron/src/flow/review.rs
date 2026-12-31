@@ -977,7 +977,7 @@ async fn an_undo_cancels_the_order_that_was_cancelled_and_not_the_one_before_it(
 async fn undone_and_written(day: &Day, old: &Open, from: u64) -> Twin {
     let twin = undone(day, old, from).await;
     for (no, res) in twin.retold() {
-        day.journal.retold(no, &res).unwrap();
+        day.journal.retold(no, &res);
     }
     twin
 }
@@ -1013,6 +1013,52 @@ async fn after_an_undo_the_witness_is_held_against_the_machine_that_came_back() 
     let mut candidate = day.twin("candidate", &shop);
     candidate.catch_up(&day.tail, until).await.unwrap();
     assert_eq!(candidate.changed.keys().copied().collect::<Vec<_>>(), [1, 2], "{:?}", told(&candidate));
+}
+
+/// Whoever asks who was shown something asks what visitors saw, and not what another machine told instead of it later.
+#[tokio::test]
+async fn after_an_undo_blame_still_reads_what_the_visitor_saw() {
+    for (name, seen, returned, found) in [("saw-it", EVE, ANA, 1), ("never-saw-it", ANA, EVE, 0)] {
+        let day = Day::new(name);
+        // Both were written by somebody, so neither can be taken for a code that is drawn anew.
+        for (no, account) in [(0, ANA), (1, EVE)] {
+            day.asks(no, "/note", &format!("account={account}"), false);
+            day.saved(no, None);
+        }
+        day.asks(2, "/", "", false);
+        day.told(2, &page("1.0", seen, 1), None);
+        let back = open(plain).await;
+        (back.shop.lock().unwrap().account, back.shop.lock().unwrap().changes) = (returned.to_string(), 1);
+        assert_eq!(undone_and_written(&day, &back, 2).await.retold().len(), 1);
+        let mut tail = day.tail.lock().await;
+        tail.poll().unwrap();
+        let sign = super::blame::Sign::new(true, EVE);
+        let gaps = super::blame::gaps(tail.reads(0.0, u64::MAX), &sign, false, |_| true).unwrap();
+        assert_eq!(gaps.len(), found, "a visitor saw {seen}, and the machine that came back told {returned}");
+        let listed: Vec<_> = tail.since(2, 0.0).map(|r| r.unwrap().response.body).collect();
+        assert_eq!(listed, [page("1.0", seen, 1).body], "so it is wherever the requests are listed");
+        assert_eq!(tail.record(2).unwrap().unwrap().response.body, page("1.0", returned, 1).body);
+    }
+}
+
+/// What an agent is not to be told may stand in either of the two answers.
+#[tokio::test]
+async fn after_an_undo_secrets_are_learned_from_both_answers() {
+    let day = Day::new("both-secrets");
+    let cookie = |value: &str| {
+        let mut res = page("1.0", ANA, 1);
+        res.headers.push(("Set-Cookie".into(), format!("session={value}; Path=/").into_bytes()));
+        res
+    };
+    let (seen, returned) = ("mondaymorning", "tuesdaynoon");
+    day.asks(0, "/", "", false);
+    day.told(0, &cookie(seen), None);
+    day.journal.retold(0, &cookie(returned));
+    day.whole().await;
+    let secrets = Arc::new(std::sync::Mutex::new(crate::secrets::Secrets::default()));
+    crate::secrets::learn(&secrets, &day.tail, 0).await.unwrap();
+    let told = secrets.lock().unwrap().clean(&format!("one {seen} other {returned}"));
+    assert!(!told.contains(seen) && !told.contains(returned), "{told}");
 }
 
 /// The page that told the right account told a visitor's own order as well, by a code that the machine that came back never
@@ -1056,7 +1102,7 @@ async fn after_an_undo_a_visitors_code_still_means_the_same_order() {
     let mut old = Twin::new("old", "old".into(), String::new(), back.addr, back.clock, 1).passing_on(true);
     old.catch_up(&day.tail, day.whole().await).await.unwrap();
     for (no, res) in old.retold() {
-        day.journal.retold(no, &res).unwrap();
+        day.journal.retold(no, &res);
     }
     let (until, shop) = (day.whole().await, open(|shop, req| sells(shop, req, "new")).await);
     let mut witness = day.twin("control", &shop).strict();

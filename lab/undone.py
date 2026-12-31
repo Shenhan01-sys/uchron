@@ -14,15 +14,16 @@ import threading
 import time
 
 from attack import RENAMED, rename, title
-from box import FIRST, SHOP, clear, log, machines, promises, vx
+from box import FIRST, SHOP, clear, log, machines, promises, tasks, vx
 from round import CLOSE_HOLE, DATA, HOLE, PORT, begin, close_gate, finish, five_visitors, open_gate, uchron, whole
 from visitors import Ledger, Visitor, warm_up
 
+WRITES = 60
 NUMBERS = [f"{n:032x}" for n in range(1, 5)]
 
 
-def killed_when(gate, so):
-    """Kills the gate, as a crash would, as soon as what it wrote down of the machine that answers is so."""
+def killed_when(gate, so, later=0.0):
+    """Kills the gate, as a crash would, as soon as what it wrote down of the machine that answers is so, or a little later."""
     file, seen = DATA / "serving.json", {}
 
     def look():
@@ -33,6 +34,7 @@ def killed_when(gate, so):
             except (OSError, ValueError):
                 now = {}
             if now and so(now):
+                time.sleep(later)
                 gate.kill()
                 seen.update(json.loads(file.read_text()))
                 return
@@ -82,12 +84,14 @@ def play(seed):
         found_out = uchron("identity")
         new = found_out.get("current")
         titles = {"old": title(shop), "new": title(new) if new else None}
-        [write(f"behind the kill {n}") for n in range(25)]
+        [write(f"behind the kill {n}") for n in range(WRITES)]
         before = promises(ledger.promised, new or shop)
-        looking, halfway = killed_when(gate, lambda s: s.get("replaced") and s.get("from") is None)
+        looking, halfway = killed_when(gate, lambda s: s.get("replaced") and s.get("from") is None, 0.15)
         broken = uchron("undo")
         looking.join(5)
         gate.wait(20)
+        # How far the old machine had come: some of what was written since the swap has to be there, and not all of it.
+        passed_on = sum(t["title"].startswith("behind the kill ") for t in tasks(shop))
         gate = open_gate()
         no_way_back = uchron("identity")
         refused = uchron("undo")
@@ -102,6 +106,8 @@ def play(seed):
         last = uchron("patch", "--json", "--swap", "--identified", NUMBERS[2], "--", "true")
         time.sleep(2)
         go_home()
+        if not last.get("swapped"):
+            raise RuntimeError(f"the last swap did not go in, so nothing waits: {last.get('why') or last.get('error')}")
         close_gate(gate)
         vx("machine", "stop", new, "--force", "--wait", as_json=False)
         gate = open_gate()
@@ -123,11 +129,13 @@ def play(seed):
             and after_undo[1].get("current") == shop and after_undo[1].get("previous") is None and after_undo[1].get("event") is None,
         "it told some of it otherwise than visitors were told": undone.get("old", {}).get("changed", 0) > 0,
         "no visitor's request failed until the gate was killed": not failed,
-        "the gate was killed behind the swap": right_behind.get("event") == NUMBERS[1] and "error" in second,
+        "the gate was killed behind the swap, before its report": right_behind.get("event") == NUMBERS[1] and "error" in second
+            and NUMBERS[0] in reported and NUMBERS[1] not in reported,
         "after the undo the same patch goes in from the same point": right_behind.get("event") == NUMBERS[1] and titles == {"old": "the intruder came back", "new": FIRST},
         "the next gate knows which swap it was, and undo is possible": found_out.get("event") == NUMBERS[1] and found_out.get("previous") == shop and found_out.get("undoable") is True,
         "every promise is kept, once": whole(before),
-        "the gate was killed in the middle of the undo": bool(halfway) and "error" in broken and halfway["answers"]["id"] == new,
+        "the gate was killed in the middle of the undo": bool(halfway) and "error" in broken and halfway["answers"]["id"] == new
+            and 0 < passed_on < WRITES,
         "then no undo is offered, and none is made": no_way_back.get("current") == new and no_way_back.get("previous") == shop
             and no_way_back.get("undoable") is False and no_way_back.get("event") == NUMBERS[1] and "uchron keep" in refused.get("error", ""),
         "keep clears the old machine away": kept["exit"] == 0 and SHOP not in left_after_keep and settled.get("previous") is None and settled.get("event") is None,
@@ -138,7 +146,7 @@ def play(seed):
     }, {"kind": "undone", "seed": seed, "requests": ledger.requests, "failed": failed[:3], "promises": at_last,
         "why": [r.get("why") or r.get("error") for r in (first, second, broken, refused, last, no_undo)], "control": control.get("changes"),
         "undo": undone.get("error") or undone.get("old"), "identities": [stands, after_undo[1], found_out, no_way_back, settled, stopped, end], "titles": titles,
-        "numbers_in_reports": reported, "left": left, "kept": [kept, kept_last]}
+        "numbers_in_reports": reported, "passed_on": passed_on, "left": left, "kept": [kept, kept_last]}
 
 
 if __name__ == "__main__":

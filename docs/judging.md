@@ -81,5 +81,5 @@ stands all the same, and the report begins with it: shut that machine in by hand
 on to it every request since the swap, once each, and stops with everything as it was when it does not take a write. When it
 does not even say whether it took one, somebody has to look, for it is never given the same write twice. What it answers
 otherwise than visitors were told since the swap goes into the journal, and from then on a replay is held against that: it
-is what this machine did. So the same patch can go in once more from the same point. Where an undo had to be asked twice,
+is what this machine did. What visitors saw stays there as well, and `blame` and `requests` go by that. So the same patch can go in once more from the same point. Where an undo had to be asked twice,
 what the first one learned is not written down, and such a patch may be refused.
