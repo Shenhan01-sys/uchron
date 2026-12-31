@@ -613,8 +613,9 @@ impl Secrets {
         let signs = |c: char| " \t'\"=:>,()".contains(c);
         let gap = &rest[..rest.len() - rest.trim_start_matches(signs).len()];
         let after = &rest[gap.len()..];
-        // name="csrf_token" value="…"
-        let after = after.strip_prefix("value").or_else(|| after.strip_prefix("content")).map_or((gap, after), |a| {
+        // name="csrf_token" value="…". A value may begin with these words, too.
+        let named = after.strip_prefix("value").or_else(|| after.strip_prefix("content"));
+        let after = named.filter(|a| a.starts_with(signs)).map_or((gap, after), |a| {
             let value = a.trim_start_matches(signs);
             (&a[..a.len() - value.len()], value)
         });
@@ -1156,6 +1157,16 @@ mod tests {
                 assert!(!told.contains("hunter2") && told.ends_with(" and on"), "{told:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_secret_may_begin_with_the_word_that_a_form_has_before_its_value() {
+        for (word, set) in [("value", "DB_PASSWORD=valueofnobody"), ("content", "api_key: contentwithnothing\n")] {
+            let told = Secrets::default().clean(set);
+            assert!(!told.contains(word), "{told}");
+        }
+        let form = Secrets::default().clean(r#"<input name="csrf_token" value="abcdefghijk">"#);
+        assert!(form.contains("value=") && !form.contains("abcdefghijk"), "{form}");
     }
 
     #[test]
