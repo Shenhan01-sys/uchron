@@ -503,8 +503,9 @@ impl Stolen {
             let all = report["attack"]["requests"].as_array().into_iter().flatten().filter_map(Value::as_u64);
             let of_attack = self.with_keys.clone().unwrap_or_else(|| all.collect());
             for b in report["attack"]["became"].as_array_mut().into_iter().flatten() {
-                if b["no"].as_u64().is_some_and(|no| of_attack.contains(&no)) {
-                    self.leave_out_both(&mut b["both"]);
+                let leaked = b["no"].as_u64().is_some_and(|no| of_attack.contains(&no));
+                if let Some(both) = b.get_mut("both").filter(|both| leaked && both.is_object()) {
+                    self.leave_out_both(both);
                 }
             }
             self.clean("", report, &of_attack);
@@ -514,9 +515,6 @@ impl Stolen {
 
     /// What the attack was told then is left out, and what it is told now when that still has a key in it.
     fn leave_out_both(&mut self, both: &mut Value) {
-        if !both.is_object() {
-            return;
-        }
         let now = both["now"].as_str().unwrap_or_default().to_string();
         let uncut = if now.contains('…') { whole_words(&now) } else { now.clone() };
         let still = self.with_keys.is_none() || self.without(&now).is_some_and(|told| told != uncut);

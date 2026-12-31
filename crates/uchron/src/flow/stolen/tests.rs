@@ -375,7 +375,8 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
         "attack": {"named": "path:/leak", "requests": [1, 2], "fended": [1, 2], "unsure": [1], "undone": 0, "became": [
             {"no": 1, "status": [200, 200], "told": [[part, "no"], [cut, "no"]], "example": [part, "no"],
              "both": {"same": 1, "words": 9, "was": file, "now": format!("{file} no"), "like": [part]}},
-            {"no": 2, "status": [200, 403], "told": [["status 200", "status 403"]], "example": ["status 200", "status 403"]}]},
+            {"no": 2, "status": [200, 403], "told": [["status 200", "status 403"]], "example": ["status 200", "status 403"]},
+            {"no": 1, "status": [200, 403], "told": [["status 200", "status 403"]], "example": ["status 200", "status 403"]}]},
         "against": [format!("it would have been sent elsewhere ({pw} is 7)")], "steps": [[0.1, format!("so: {pw:?}")]]});
     s.tell(&mut r);
     let _ = std::fs::remove_dir_all(&dir);
@@ -396,6 +397,7 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
     }
     assert_eq!(r["candidate"]["groups"][0]["accept"], "7,8", "a rule that is still good for the same answers");
     assert_eq!(r["attack"]["became"][1]["told"][0][0], "status 200", "an answer without a key is told as it was");
+    assert!(r["attack"]["became"][2].get("both").is_none(), "nothing is put in where nothing was");
     assert_eq!(r["control"]["machine"], "shop-control-3");
     // Nothing is taken out when nothing was stolen, and the list says what it is worth.
     let mut nothing = search(&[], &[told(1, asks("/x", &[], ""), &[], "saved")]);
