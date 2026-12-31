@@ -115,7 +115,9 @@
 - **Tell a page of the web server from one of the application.** A patch may have the application start again. Until it is
   seen to answer, a 502 is asked again, for a minute in all. That a web server hands out pictures and style sheets, says
   that a page has moved, or that there is none, does not count as an answer. A page that it has as a file does. Where one is
-  asked for just then, the 502 that comes after it is held against the patch, and a good one may be refused. Try it again.
+  asked for just then, the 502 that comes after it is held against the patch, and a good one may be refused. Try it again. And
+  where visitors since the point were told nothing but such things and files, the first 502 is not in the report, however
+  late it comes.
 - **Keep a crowd away.** Of bodies of 1 MiB and more, and of those that do not say how long they are, the gate takes 16 at
   once, for they fill its memory. Each has 15 minutes to arrive. So 16 visitors who announce one and hardly send anything
   hold up every other large upload for that long, and as each who waits keeps a connection, 4,096 of them, or fewer where uchron may
