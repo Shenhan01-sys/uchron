@@ -57,7 +57,9 @@ class Meddler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(self.path, timeout=60) as r:
+            # Under the name of who asks, as a proxy does. Under Python's own the archives answer 403 for a package since 31 December.
+            asked = urllib.request.Request(self.path, headers={"User-Agent": self.headers.get("User-Agent", "")})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(asked, timeout=60) as r:
                 body, code = bytearray(r.read()), r.status
         except urllib.error.HTTPError as e:
             body, code = bytearray(), e.code
