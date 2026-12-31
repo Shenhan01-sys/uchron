@@ -8,6 +8,7 @@
 use crate::{
     Res,
     compare::{self, Diff, SHOWN},
+    flow::stolen,
     http1::Response,
     judge::{Judged, numbers},
     mend::plainly,
@@ -680,6 +681,7 @@ pub fn text(r: &Value) -> String {
             count(attack["undone"].as_u64().unwrap_or(0), "answer")
         ));
     }
+    out.extend(stolen::lines(&r["stolen"]));
     for against in r["against"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         out.push(format!("  against  {against}"));
     }
