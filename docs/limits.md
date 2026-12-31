@@ -112,10 +112,14 @@
   beginning is recorded and compared, WebSockets are not passed on, and a read that the application keeps waiting holds
   back every write for as long. With `--beside` it holds back points and swaps, and where there is always one inside while
   hundreds of others go past it, no swap comes about.
+- **Tell a page of the web server from one of the application.** A patch may have the application start again. Until it is
+  seen to answer, a 502 is asked again, for a minute in all. That a web server hands out pictures and style sheets, says
+  that a page has moved, or that there is none, does not count as an answer. A page that it has as a file does. Where one is
+  asked for just then, the 502 that comes after it is held against the patch, and a good one may be refused. Try it again.
 - **Keep a crowd away.** Of bodies of 1 MiB and more, and of those that do not say how long they are, the gate takes 16 at
   once, for they fill its memory. Each has 15 minutes to arrive. So 16 visitors who announce one and hardly send anything
-  hold up every other large upload for that long, and as each who waits keeps a connection, 4,096 of them keep out
-  everybody. Limit connections and slow uploads per visitor in what stands in front of uchron.
+  hold up every other large upload for that long, and as each who waits keeps a connection, 4,096 of them, or fewer where uchron may
+  open fewer files, keep out everybody. Limit connections and slow uploads per visitor in what stands in front of uchron.
 
 The journal holds passwords and customers' data. Only its owner may read it. It lets go of what no point needs any more as
 soon as that is 64 MiB. So with the usual points a busy server's goes back two weeks and a little. On a quiet one, or behind

@@ -32,6 +32,8 @@ use std::{
 
 /// How long all of it may take. The twins are gone by then and the gate is open, so only the report waits for it.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// What a visitor may want of a page. Anything else that stands there is their own word.
+const METHODS: [&str; 9] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"];
 /// How much of one answer is looked at, and how much of all of them.
 const LARGE: usize = 8 << 20;
 const ALL: usize = 128 << 20;
@@ -543,7 +545,7 @@ impl Stolen {
             // The names of machines, points and runs are uchron's own.
             Value::String(_) if matches!(name, "machine" | "point" | "in" | "role" | "event") => {}
             // So is GET, but a visitor may have written anything there.
-            Value::String(s) if name == "method" && s.len() <= "OPTIONS".len() => {}
+            Value::String(s) if name == "method" && METHODS.contains(&s.as_str()) => {}
             Value::String(s) => {
                 let own = matches!(name, "why" | "error" | "against" | "steps" | "left_behind");
                 // Of a long address only the beginning is kept.

@@ -386,7 +386,7 @@ async fn a_patched_machine_that_starts_slowly_gets_its_first_write_when_it_is_up
 }
 
 /// A patch has the application start again. The web server before it goes on handing out the style sheet meanwhile, side by
-/// side with a page that is asked for at the same moment, or right before a write.
+/// side with a page that is asked for at the same moment, or right before a write. It says by itself what is not there, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_style_sheet_does_not_tell_that_the_application_is_up() {
     /// When the application began to start.
@@ -395,6 +395,9 @@ async fn a_style_sheet_does_not_tell_that_the_application_is_up() {
         let css = || Response { headers: vec![("Content-Type".into(), b"text/css".to_vec())], ..text("p {}") };
         if req.target == "/style.css" {
             return css();
+        }
+        if req.target == "/favicon.ico" {
+            return Response::own(404, "Not Found", "no such file");
         }
         if SINCE.lock().unwrap().get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
             return Response::own(502, "Bad Gateway", "nobody there yet");
@@ -405,16 +408,17 @@ async fn a_style_sheet_does_not_tell_that_the_application_is_up() {
     let day = Day::new("sheet");
     let css = Response { headers: vec![("Content-Type".into(), b"text/css".to_vec())], ..text("p {}") };
     let hello = text("<p>hello</p>");
-    for (no, target) in ["/", "/style.css", "/", "/style.css"].into_iter().enumerate() {
+    let gone = Response::own(404, "Not Found", "no such file");
+    let all = [("/", &hello), ("/style.css", &css), ("/favicon.ico", &gone), ("/", &hello), ("/favicon.ico", &gone)];
+    for (no, (target, res)) in all.into_iter().enumerate() {
         day.asks(no as u64, target, "", false);
-        let res = if target == "/" { &hello } else { &css };
         day.told(no as u64, res, None);
     }
-    day.asks(4, "/note", "x", false);
-    day.saved(4, None);
+    day.asks(5, "/note", "x", false);
+    day.saved(5, None);
     let until = day.whole().await;
-    // From the first on, a page and the sheet are asked for together. From the fourth on, the sheet comes alone.
-    for from in [0, 3] {
+    // From the first on, a page and the files are asked for together. From the fifth on, a file comes alone.
+    for from in [0, 4] {
         *SINCE.lock().unwrap() = None;
         let shop = open(starts).await;
         let mut candidate = Twin::new("candidate", "c".into(), String::new(), shop.addr, shop.clock, from).at_once(4);
@@ -422,6 +426,28 @@ async fn a_style_sheet_does_not_tell_that_the_application_is_up() {
         assert!(candidate.changed.is_empty(), "from {from} a good patch is turned down: {:?}", told(&candidate));
         assert_eq!(shop.shop.lock().unwrap().changes, 1, "from {from}");
     }
+}
+
+/// A patch after which nobody answers behind the web server. Many ask in the same second, and not all are answered as fast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_application_that_never_comes_up_is_waited_for_only_once() {
+    let dead: Rules = |shop, _| {
+        shop.asked += 1;
+        std::thread::sleep(Duration::from_millis(shop.asked * 7 % 5));
+        Response::own(502, "Bad Gateway", "nobody there")
+    };
+    let day = Day::new("dead");
+    for no in 0..24 {
+        asks_as(&day, no, &format!("v{no}"), "/", "");
+        day.told(no, &text("<p>hello</p>"), None);
+    }
+    let (until, shop) = (day.whole().await, open(dead).await);
+    let mut candidate = Twin::new("candidate", "c".into(), String::new(), shop.addr, shop.clock, 0).at_once(4);
+    candidate.starts = Duration::from_secs(1);
+    let began = Instant::now();
+    candidate.catch_up(&day.tail, until).await.unwrap();
+    assert!(began.elapsed() < Duration::from_millis(2500), "it was waited for again and again: {:?}", began.elapsed());
+    assert_eq!(told(&candidate).len(), 24, "{:?}", told(&candidate));
 }
 
 // Going on for ever.

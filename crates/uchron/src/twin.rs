@@ -25,7 +25,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex as Slot, Weak,
+        Arc, Mutex as Slot, OnceLock, Weak,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{Relaxed, SeqCst},
@@ -174,6 +174,28 @@ pub fn tells_things(res: &Response) -> bool {
     let kind = kind.map(|(_, v)| String::from_utf8_lossy(v).to_ascii_lowercase()).unwrap_or_default();
     let looks = ["image/", "font/", "video/", "audio/", "text/css", "javascript", "octet-stream"];
     !looks.iter().any(|look| kind.contains(look))
+}
+
+/// Whether a web server may say this while no application stands behind it: that nobody is there, a file, where a page
+/// has moved, or that there is none.
+fn by_itself(res: &Response) -> bool {
+    matches!(res.status, 301 | 304 | 308 | 404 | 502 | 503) || !tells_things(res)
+}
+
+/// Counts one that waits for as long as this is kept, also when nobody wants its answer any more.
+struct Waits<'a>(&'a AtomicU64);
+
+impl<'a> Waits<'a> {
+    fn new(all: &'a AtomicU64) -> Self {
+        all.fetch_add(1, SeqCst);
+        Self(all)
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 
 /// The same question from somebody whom nobody knows. What an application puts away for everybody it puts away for them
@@ -763,6 +785,9 @@ pub struct Twin {
     up: AtomicBool,
     /// How many requests are asked again right now, for it does not answer them yet.
     starting: AtomicU64,
+    /// When the first of these was, and how long after that the last one is.
+    first_wait: OnceLock<Instant>,
+    pub starts: Duration,
     /// The pages that somebody opened, by their kind: the last of each. Only the witness keeps them.
     opened: BTreeMap<String, Record>,
     /// How many reads are replayed at once.
@@ -946,6 +971,8 @@ impl Twin {
             unsteady: BTreeMap::new(),
             up: AtomicBool::new(false),
             starting: AtomicU64::new(0),
+            first_wait: OnceLock::new(),
+            starts: STARTS,
             opened: BTreeMap::new(),
             at_once: 1,
             next,
@@ -1192,27 +1219,25 @@ impl Twin {
 
     /// Sends a request of the journal. An application that was just patched may still be starting behind a web server
     /// that says so: nobody visits a machine then, so it is asked again until it is up. But no write is sent twice that
-    /// may have been done. The web server hands out what is only a part of how pages look while nobody is behind it, so
-    /// that says nothing, and whoever was sent before the application was seen to answer is asked again as well.
+    /// may have been done. What a web server says by itself tells nothing of the application, and whoever was sent before
+    /// that was seen to answer is asked again as well. All of them together wait only so long.
     async fn deliver(&self, rec: &Record) -> (Response, bool) {
-        let (began, was_up, mut waits) = (Instant::now(), self.up.load(SeqCst), false);
+        let (was_up, mut waits) = (self.up.load(SeqCst), None);
         let (res, lost) = loop {
             let (res, lost) = self.try_to_send(&rec.request).await;
             let down = matches!(res.status, 502 | 503) && rec.response.status != res.status;
             let done = down && rec.writes && lost;
             let starts = !was_up || self.starting.load(SeqCst) > 0;
-            if self.role != "candidate" || !starts || !down || done || began.elapsed() > STARTS {
+            if self.role != "candidate" || !starts || !down || done {
                 break (res, lost);
             }
-            if !std::mem::replace(&mut waits, true) {
-                self.starting.fetch_add(1, SeqCst);
+            if self.first_wait.get_or_init(Instant::now).elapsed() > self.starts {
+                break (res, lost);
             }
+            waits.get_or_insert_with(|| Waits::new(&self.starting));
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        if waits {
-            self.starting.fetch_sub(1, SeqCst);
-        }
-        if waits || rec.writes || !matches!(res.status, 304 | 502 | 503) && tells_things(&res) {
+        if waits.is_some() || rec.writes || !by_itself(&res) {
             self.up.store(true, SeqCst);
         }
         (res, lost)
@@ -1228,7 +1253,7 @@ impl Twin {
             let (mut page, mut any) = (None, None);
             for read in (no.saturating_sub(KNOCKS)..no).rev().filter(read).take(FACES) {
                 let Some(rec) = tail.record(read)? else { continue };
-                if rec.response.status != 304 && tells_things(&rec.response) {
+                if !by_itself(&rec.response) {
                     page = Some(rec);
                     break;
                 }

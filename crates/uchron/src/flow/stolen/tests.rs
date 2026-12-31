@@ -370,7 +370,7 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
     let long = json!({"no": 9, "method": api, "target": format!("/{}?sid={}", "a".repeat(100), &session[..14])});
     let mut r = json!({"machine": "shop", "run": 4, "fine": false, "why": ran, "point": "pnt_1", "point_at": 5.0,
         "patch": {"command": format!("sed s/{pw}/new/"), "exit": 0, "said": format!("{}{}", &api[20..], " done".repeat(200))},
-        "control": {"machine": "shop-control-3", "changed": 0, "replayed": 3, "changes": [change, long], "agreed": [change]},
+        "control": {"machine": "shop-control-3", "changed": 0, "replayed": 3, "changes": [change, long, {"no": 10, "method": pw[..6]}], "agreed": [change]},
         "candidate": {"replayed": 3, "groups": [{"what": format!("GET /?sid={session}"), "count": 1, "status": [200, 200],
             "requests": [7, 8], "first": 7, "example": [format!("x {api}"), "y"], "accept": format!("change:x {api}=>y")}]},
         "attack": {"named": "path:/leak", "requests": [1, 2], "fended": [1, 2], "unsure": [1], "undone": 0, "became": [
@@ -400,7 +400,8 @@ async fn no_value_and_no_part_of_one_is_left_in_anything_that_is_told() {
     assert_eq!(r["attack"]["became"][1]["told"][0][0], "status 200", "an answer without a key is told as it was");
     assert!(r["attack"]["became"][2].get("both").is_none(), "nothing is put in where nothing was");
     assert_eq!(r["control"]["machine"], "shop-control-3");
-    assert_eq!(r["control"]["changes"][0]["method"], "GET");
+    let methods: Vec<&Value> = (0..3).map(|i| &r["control"]["changes"][i]["method"]).collect();
+    assert!(methods[0] == "GET" && methods[1] != &api && methods[2] != &pw[..6], "a method may be a key: {methods:?}");
     // Nothing is taken out when nothing was stolen, and the list says what it is worth.
     let mut nothing = search(&[], &[told(1, asks("/x", &[], ""), &[], "saved")]);
     let mut same =
