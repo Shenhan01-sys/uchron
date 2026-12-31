@@ -3,7 +3,7 @@
 # modules and systemd units. Checked against the release's own SHA256SUMS.
 set -euo pipefail
 releases=https://storage.googleapis.com/virtax-releases
-version=${VIRTAX_VERSION:-0.1.23}
+version=${VIRTAX_VERSION:-0.1.29}
 work=${LAB_DIR:-$HOME/virtax-lab}
 here=$(cd "$(dirname "$0")" && pwd)
 arch=$(uname -m)
