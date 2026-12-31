@@ -2,7 +2,15 @@
 
 [Uchron](../README.md)
 
-- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone.
+- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone. A key can be changed, though, so
+  after a patch with `--attack` the report lists the passwords, keys, tokens and sessions that stood in the answers to those
+  requests: the kind, the name each stood behind, and the request, never the value. It knows what others sent through the
+  gate, and what keys usually look like. A key that has neither a telling name nor a known shape is not found, nor is one
+  that left another way than in an answer, or that the intruder put into another writing first. An answer that was not
+  kept whole, is larger than 8 MiB, or is packed in a way uchron does not read is named as such. So an empty list is no
+  proof, and customers' names and addresses are not in it. Of an answer with a key in it the report no longer shows what
+  the attack was told then. Uchron changes no key: it does not know where else it is used. `uchron mend` tells the
+  agent nothing of the list, and neither do audits; the report of a patch that an agent wrote has it, by `uchron report`.
 - **Reach back before it watched.** There must be a point from before the break-in, and a journal since. A gate that
   is stopped, or killed, goes on with both when it starts again.
 - **Follow an application beyond the machines it was told of.** The twins have no way out. An application that asks
