@@ -2,17 +2,12 @@
 
 [![Patch today, effective before the break-in.](docs/uchron.jpg)](https://uchron.vercel.app)
 
-Somebody broke into your server on Tuesday, and on Friday you find out. A patch closes the hole from Friday on. Going back
-to Monday's backup undoes the break-in, and with it everything that everybody else did since.
+**Uchron forks a running server from an instant before a break-in, patches it there, replays every request since into it, and
+swaps it in while visitors keep coming.** The break-in then never happened, and everybody else's work is still there. It is
+a client of [virtax](https://virtax.dev), in Rust. The application is not changed, and nobody writes a test.
 
-Uchron patches Monday. It carries on a point that [virtax](https://virtax.dev) took of the running server, memory and all,
-patches it there, has it live through every request since, and lets it take over while people go on working. This time the
-break-in finds a locked door, and everybody else's work is there.
-
-**We tried it on an online store with 300 shoppers in it, while somebody set 300 prices to $1.00.** Three times in a row the
-patch went in from before that. Visitors waited 0.6 seconds at most for the swap, and all 173 orders that anybody was
-promised were there, once, with the things they were for, and none of them at $1.00. Going back to a backup from the same moment would have lost
-40 to 56 of them each time. ([What was tested](docs/results.md))
+You find out on Friday that somebody broke in on Tuesday. A patch closes the hole from Friday on. Monday's backup undoes the
+break-in, and with it everything that everybody did since. Uchron patches Monday.
 
 ```console
 $ uchron watch shop --listen 0.0.0.0:80               # a gate: every request goes through it, into a journal
@@ -21,6 +16,26 @@ $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.s
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # the real thing
 $ uchron undo shop                                    # or uchron keep shop, to make it final
 ```
+
+## What we did to it, and what came out
+
+| | |
+|---|---|
+| **An online store with 300 shoppers in it, while somebody set 300 prices to $1.00.** Three times | All 173 orders that anybody was promised were there, once, with the things they were for, and none at $1.00. Visitors waited 0.6 s at most. A backup from the same moment would have lost 40 to 56 orders each time |
+| **27 kinds of rounds on clean servers**, three times each, with other visitors every time | 81 of 81 passed. 9,156 promised tasks, issues, commits and orders: none lost, none doubled |
+| **A patched machine takes over from a live one**, 90 times | Visitors of the shop waited 0.015 s in the middle case. The longest wait of all was 2.32 s |
+| **The gate killed** right behind a swap, in the middle of an undo, and with a patch under way | The next gate knows which machine serves, and clears away the twins that were left |
+| **The journal falsified on purpose**: one word of a write changed, or a write left out | Refused |
+| **Patches that must not go in**: one that does nothing, one that only says no, one that breaks a page, an update Ubuntu pulled back | Refused, all of them |
+
+It did not come out like that at once. Of the twenty-four series before this one fifteen were red, and we say
+[what went wrong](docs/results.md#histories-drawn-by-lot). Every log is [public](docs/results.md).
+
+**What it costs.** A request that writes has the gate to itself: one visitor waits 1 to 2.4 ms longer, and a server at its limit
+gets through 7 to 24 percent fewer requests. [More](docs/costs.md)
+
+**What it cannot do.** Bring back data that was stolen. Reach back before it watched. Follow an application that asks somebody
+else's server for part of its answers. Speak anything but HTTP/1.1 behind whatever ends TLS today. [More](#what-it-cannot-do)
 
 ## How it works under the hood
 
