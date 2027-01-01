@@ -4,9 +4,9 @@
 
 <!--series-->
 The [x86-64 workflow](../.github/workflows/x86-64.yml) builds everything from nothing on clean servers of GitHub's,
-every round on a new one. On 31 December it ran each of 30 kinds of rounds three times, every time with other visitors:
-**all 90 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/53057411653) is public, with
-the log of each, and what each said at its end is in [`results/`](../results). The code is that of
+every round on a new one. In the night to 1 January it ran each of 30 kinds of rounds three times, every time with other
+visitors: **all 90 rounds passed**. [The run](https://github.com/Shenhan01-sys/uchron/actions/runs/53057411653) is
+public, with the log of each, and what each said at its end is in [`results/`](../results). The code is that of
 [`ba98ca8`](https://github.com/Shenhan01-sys/uchron/commit/ba98ca8), on virtax 0.1.29.
 
 The applications had promised to keep 9,670 tasks, issues, commits and orders. None was lost and none doubled. By the
@@ -44,10 +44,10 @@ itself made uchron believe that the application was up, and the page asked for a
 Uchron refused that patch twice, and took it only once when the agent handed it in again. Now an answer that the web
 server can give by itself no longer tells that the application is up. Three more were begun and called off, for somebody
 who read the code found something to mend. No job of theirs had failed by then. Small runs at the side of the series are
-not counted here. Of the seventeen since series 25, while all this was being built, eight were red. And after each of
-the first seven that were green somebody who read the code still found something that was judged wrongly, or could be.
-[Below](#histories-drawn-by-lot) is what went wrong. The days here are those of UTC. In Jakarta, where uchron was
-written, it is seven hours later.
+not counted here. Of the seventeen since series 25, while all this was being built, nine were red, one of them only
+until it was run again. And after each of the first seven that were green somebody who read the code still found
+something that was judged wrongly, or could be. [Below](#histories-drawn-by-lot) is what went wrong. The days here are
+those of UTC. In Jakarta, where uchron was written, it is seven hours later.
 
 ## What the rounds do
 
