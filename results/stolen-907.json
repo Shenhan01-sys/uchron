@@ -1,0 +1,310 @@
+{
+ "kind": "stolen",
+ "seed": 907,
+ "requests": 156,
+ "failed": [],
+ "promises": {
+  "promised": 33,
+  "missing": 0,
+  "doubled": 0
+ },
+ "leaked": [],
+ "lists": {
+  "empty": [
+   [
+    "api-key",
+    "SHIPPING_API_KEY",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "password",
+    "DB_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-password",
+    "SMTP_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-session",
+    "LAST_SESSION",
+    [
+     55
+    ],
+    1
+   ]
+  ],
+  "half": [
+   [
+    "api-key",
+    "SHIPPING_API_KEY",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "password",
+    "DB_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-password",
+    "SMTP_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-session",
+    "LAST_SESSION",
+    [
+     55
+    ],
+    1
+   ]
+  ],
+  "ordinary": [],
+  "swap": [
+   [
+    "api-key",
+    "SHIPPING_API_KEY",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "password",
+    "DB_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-password",
+    "SMTP_PASSWORD",
+    [
+     55
+    ],
+    1
+   ],
+   [
+    "visitor-session",
+    "LAST_SESSION",
+    [
+     55
+    ],
+    1
+   ]
+  ]
+ },
+ "stolen": {
+  "empty": {
+   "answers": 2,
+   "found": [
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-password",
+     "known": true,
+     "name": "SMTP_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-session",
+     "known": true,
+     "name": "LAST_SESSION",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "password",
+     "known": false,
+     "name": "DB_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "api-key",
+     "known": false,
+     "name": "SHIPPING_API_KEY",
+     "requests": [
+      55
+     ]
+    }
+   ],
+   "more": false,
+   "unread": []
+  },
+  "half": {
+   "answers": 2,
+   "found": [
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-password",
+     "known": true,
+     "name": "SMTP_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-session",
+     "known": true,
+     "name": "LAST_SESSION",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "password",
+     "known": false,
+     "name": "DB_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "api-key",
+     "known": false,
+     "name": "SHIPPING_API_KEY",
+     "requests": [
+      55
+     ]
+    }
+   ],
+   "more": false,
+   "unread": []
+  },
+  "ordinary": {
+   "answers": 1,
+   "found": [],
+   "more": false,
+   "unread": []
+  },
+  "swap": {
+   "answers": 3,
+   "found": [
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-password",
+     "known": true,
+     "name": "SMTP_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "visitor-session",
+     "known": true,
+     "name": "LAST_SESSION",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "password",
+     "known": false,
+     "name": "DB_PASSWORD",
+     "requests": [
+      55
+     ]
+    },
+    {
+     "count": 1,
+     "in": "body",
+     "kind": "api-key",
+     "known": false,
+     "name": "SHIPPING_API_KEY",
+     "requests": [
+      55
+     ]
+    }
+   ],
+   "more": false,
+   "unread": []
+  }
+ },
+ "why": {
+  "empty": "the attack is answered as it was then, so the hole is still open: requests 55 and 56: nothing swapped",
+  "half": "the attack still gets most of what it got then: requests 55 and 56. Look whether that is a no, and if it is, add --accept 55,56: nothing swapped",
+  "ordinary": "nothing speaks against the patch; not asked to swap it in",
+  "swap": "swapped: lab-shop-candidate-6 answers now; lab-shop is kept for undo"
+ },
+ "exits": [
+  3,
+  3,
+  0,
+  0,
+  0
+ ],
+ "seconds": [
+  10.036625569,
+  8.426675234,
+  7.873518445,
+  9.603961337
+ ],
+ "looked_through": 27,
+ "replayed": [
+  30,
+  46,
+  69,
+  123
+ ],
+ "visitors_waited_ms": 16.390054000000003,
+ "checks": {
+  "no visitor's request failed": true,
+  "the intruder got the file with every key, and one with none": true,
+  "L8 each key is named by its kind, its place and the request that got it": true,
+  "L8 also when the patch lets half of it through, and when it goes in": true,
+  "L8 a person reads the same, as text and as a page": true,
+  "L8 the request that got nothing secret adds nothing, and was read": true,
+  "L9 no key, and no half of one, stands in a report, a page, a log or what an agent hears": true,
+  "an attack that got no key has an empty list, and it says what that is worth": true,
+  "the list is no reason for or against a patch": true,
+  "the agent's patch passed, its report on the disk has the list, and neither the agent nor mend tells it": true,
+  "the patch is in and the hole is closed": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "every promise is kept, once": true,
+  "only the machine that answers is left": true
+ },
+ "passed": true
+}

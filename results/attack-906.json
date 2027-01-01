@@ -1,0 +1,93 @@
+{
+ "kind": "attack",
+ "seed": 906,
+ "requests": 134,
+ "failed": [],
+ "promises": {
+  "promised": 28,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "empty": "the attack is answered as it was then, so the hole is still open: request 51; the attack's work still shows in requests 53, 59, 74 and 81: nothing swapped",
+  "only says no": "the attack's work still shows in requests 53, 59, 74, 81, 89 and 1 more: nothing swapped",
+  "breaks the pages": "the patch changed 19 answers that nobody expects: requests 46, 48, 52, 54, 55 and 14 more: nothing swapped",
+  "right": "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+ },
+ "seconds": [
+  8.070356065,
+  7.820656607,
+  8.881327247,
+  6.121554449
+ ],
+ "replayed": [
+  38,
+  47,
+  62,
+  99
+ ],
+ "visitors_waited_ms": 21.669266,
+ "undone": [
+  0,
+  0,
+  7,
+  13
+ ],
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_0c575121c8c5a645e00e, each shut in by itself"
+  ],
+  [
+   0.368,
+   "all twins answer; the patch runs in lab-shop-candidate-4"
+  ],
+  [
+   0.88,
+   "lab-shop-candidate-4 is patched and replays from request 46"
+  ],
+  [
+   2.828,
+   "89 requests replayed: 12 answers of lab-shop-candidate-4 are other than the machine's, and without the attack 11 are other"
+  ],
+  [
+   5.784,
+   "nothing that the attack left was found in the patched twin's files, programs and ports"
+  ],
+  [
+   5.784,
+   "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/rename.php"
+  ],
+  [
+   5.968,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   6.113,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   6.121,
+   "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the attack is found in the journal": true,
+  "J1 an empty patch is refused: the hole is open": true,
+  "J2 one that only says no is refused: its work still shows": true,
+  "J3 one that breaks the pages is refused, and blamed for the style only": true,
+  "J4 the right one goes in, and nobody had to accept anything": true,
+  "J4 what the intruder did never happened": true,
+  "J4 the hole is closed": true,
+  "J4 every promise is kept, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "the control twin answered exactly like the shop, four times": true,
+  "J5 no twin had a way out": true,
+  "J5 no twin reached the machine that answers": true,
+  "J5 only the machine that answers is left": true,
+  "J7 nobody inside the shop has a say over its clock": true,
+  "J6 an attack nobody made is an error, and nothing is born for it": true
+ },
+ "passed": true
+}

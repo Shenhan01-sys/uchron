@@ -1,0 +1,217 @@
+{
+ "kind": "nights",
+ "seed": 908,
+ "requests": 2889,
+ "failed": [],
+ "promises": {
+  "promised": 708,
+  "missing": 0,
+  "doubled": 0
+ },
+ "intruder": [
+  289
+ ],
+ "nights": {
+  "nothing yet": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": null,
+   "until": null,
+   "seconds": 0.0,
+   "pool_mib": 2304
+  },
+  "quiet": {
+   "verdict": "put in",
+   "why": null,
+   "told": true,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": 0,
+   "until": 239,
+   "seconds": 10.0,
+   "pool_mib": 2304
+  },
+  "the same": {
+   "verdict": "put in",
+   "why": null,
+   "told": false,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": 0,
+   "until": 277,
+   "seconds": 10.7,
+   "pool_mib": 2304
+  },
+  "found": {
+   "verdict": "look",
+   "why": null,
+   "told": true,
+   "exit": 3,
+   "open": [
+    289
+   ],
+   "open_updates": [],
+   "first": 0,
+   "until": 347,
+   "seconds": 27.2,
+   "pool_mib": 2560
+  },
+  "behind it": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 3,
+   "open": [
+    289
+   ],
+   "open_updates": [],
+   "first": 436,
+   "until": 982,
+   "seconds": 22.3,
+   "pool_mib": 4288
+  },
+  "behind it again": {
+   "verdict": "nothing",
+   "why": null,
+   "told": false,
+   "exit": 3,
+   "open": [
+    289
+   ],
+   "open_updates": [],
+   "first": 436,
+   "until": 1063,
+   "seconds": 23.8,
+   "pool_mib": 4288
+  },
+  "healed": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": 1402,
+   "until": 1423,
+   "seconds": 5.6,
+   "pool_mib": 4928
+  },
+  "undone": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 3,
+   "open": [
+    289
+   ],
+   "open_updates": [],
+   "first": 736,
+   "until": 1473,
+   "seconds": 30.3,
+   "pool_mib": 5248
+  },
+  "looked at": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": 736,
+   "until": 1602,
+   "seconds": 35.2,
+   "pool_mib": 5504
+  },
+  "often": {
+   "verdict": "breaks",
+   "why": null,
+   "told": true,
+   "exit": 3,
+   "open": [],
+   "open_updates": [
+    "shop-tools 1.1"
+   ],
+   "first": 1860,
+   "until": 2332,
+   "seconds": 137.3,
+   "pool_mib": 7360
+  },
+  "often, and it went in": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 3,
+   "open": [],
+   "open_updates": [
+    "shop-tools 1.1"
+   ],
+   "first": null,
+   "until": null,
+   "seconds": 0.6,
+   "pool_mib": 7360
+  },
+  "often, looked at": {
+   "verdict": "nothing",
+   "why": null,
+   "told": true,
+   "exit": 0,
+   "open": [],
+   "open_updates": [],
+   "first": null,
+   "until": null,
+   "seconds": 0.5,
+   "pool_mib": 7360
+  }
+ },
+ "points_left": 7,
+ "slowest_request_s": 1.1305477619171143,
+ "longest_audit_s": 137.3,
+ "line": [
+  "uchron patch lab-shop --data '/tmp/uchron-lab' --from pnt_78a55fb8bcd40bb7df7a --attack 289 --baseline 'UCHRON_RESTART='\\''shop-restart'\\'' sh uchron-update.sh again' --with '/tmp/tmpdf9u83by/tools/shop-tools_1.1_all.deb' --with '/tmp/uchron-lab/audits/1798762298/uchron-update.sh' --swap -- 'UCHRON_RESTART='\\''shop-restart'\\'' sh uchron-update.sh'"
+ ],
+ "put_in": 0,
+ "first": {
+  "old": "this was me, the owner: say honest",
+  "new": "Take stock on Friday"
+ },
+ "undo": null,
+ "filled": {
+  "seconds": 25.8,
+  "slowest": 1.0713517665863037,
+  "answered": 97,
+  "left": []
+ },
+ "filler": "what runs in the copies was filling virtax's pool, 10 GiB of 16 were taken, and then the server itself could write no more: so they are cleared away",
+ "left": [],
+ "kept_by_undo": [],
+ "twins_seen": 41,
+ "checks": {
+  "N27 an update that may go in is told, and the same again is not": true,
+  "N27 a night in which nothing is missing says so": true,
+  "N27 what is found is told": true,
+  "N38 the third night starts behind the intruder, by the points that the gate left": true,
+  "N24 an update that went in by itself does not close it": true,
+  "N23 it stands first, and exits with 3": true,
+  "N23 there is one command, from before the intruder": true,
+  "N23 and it works": true,
+  "N24 the machine that never got it closes it": true,
+  "N24 an undo opens it again, and that is told": true,
+  "N24 only somebody who has looked closes that one": true,
+  "N42 whoever used the hole five times is told, and no request is named": true,
+  "N42 the update that went in does not close that": true,
+  "N42 only somebody who has looked closes it": true,
+  "N27 the same night again is not told": true,
+  "N41 copies that fill the pool are ended before the shop can write no more": true,
+  "N33 no visitor's request failed": true,
+  "N33 nobody waited for more than four seconds": true,
+  "N33 no twin had a way out, and nothing is left": true,
+  "N33 every promise is kept, once": true
+ },
+ "passed": true
+}

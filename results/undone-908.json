@@ -1,0 +1,282 @@
+{
+ "kind": "undone",
+ "seed": 908,
+ "requests": 369,
+ "failed": [],
+ "promises": {
+  "promised": 132,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": [
+  "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+  "no answer:  109 requests since the point, 109 are replayed, and 109 with the patch\nuchron: nothing that the attack left was found in the patched twin's files, programs and ports\nuchron: the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/rename.php\nuchron: the gate went away before it answered\n",
+  "no answer: uchron: passing on to lab-shop what lab-shop-candidate-2 answered from request 164 on\nuchron: the gate went away before it answered\n",
+  "the journal since the swap is not at hand, so what lab-shop missed cannot be replayed into it. It still runs; uchron keep clears it away",
+  "swapped: lab-shop-candidate-3 answers now; lab-shop-candidate-2 is kept for undo",
+  "the journal since the swap is not at hand, so what lab-shop-candidate-2 missed cannot be replayed into it. It still runs; uchron keep clears it away"
+ ],
+ "control": null,
+ "undo": {
+  "agreed": [],
+  "answer_seconds": 0.097261195,
+  "asked_again": 0,
+  "asked_behind": 0,
+  "at_once": 1,
+  "changed": 3,
+  "changes": [
+   {
+    "differences": 1,
+    "first": [
+     "status 403",
+     "status 200"
+    ],
+    "method": "POST",
+    "no": 120,
+    "status": [
+     403,
+     200
+    ],
+    "still": [],
+    "target": "/old/rename.php",
+    "told": [
+     [
+      "status 403",
+      "status 200"
+     ]
+    ]
+   },
+   {
+    "differences": 4,
+    "first": [
+     "Take",
+     "the"
+    ],
+    "method": "GET",
+    "no": 122,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/?controller=BoardViewController&action=show&project_id=1",
+    "told": [
+     [
+      "Take",
+      "the"
+     ],
+     [
+      "stock",
+      "intruder"
+     ],
+     [
+      "on",
+      "came"
+     ],
+     [
+      "Friday",
+      "back"
+     ]
+    ]
+   },
+   {
+    "differences": 4,
+    "first": [
+     "Take",
+     "the"
+    ],
+    "method": "GET",
+    "no": 132,
+    "status": [
+     200,
+     200
+    ],
+    "still": [],
+    "target": "/?controller=BoardViewController&action=show&project_id=1",
+    "told": [
+     [
+      "Take",
+      "the"
+     ],
+     [
+      "stock",
+      "intruder"
+     ],
+     [
+      "on",
+      "came"
+     ],
+     [
+      "Friday",
+      "back"
+     ]
+    ]
+   }
+  ],
+  "clock_seconds": 0.035614844,
+  "compare_seconds": 0.009365995,
+  "groups": [
+   {
+    "accept": "122,132",
+    "count": 2,
+    "example": [
+     "Take",
+     "the"
+    ],
+    "first": 122,
+    "only_these_carry": [
+     "cookie"
+    ],
+    "reads": null,
+    "requests": [
+     122,
+     132
+    ],
+    "status": [
+     200,
+     200
+    ],
+    "unit": null,
+    "what": "GET /?controller=BoardViewController&action=show&project_id=1"
+   },
+   {
+    "accept": "120",
+    "count": 1,
+    "example": [
+     "status 403",
+     "status 200"
+    ],
+    "first": 120,
+    "only_these_carry": [
+     "content-type"
+    ],
+    "reads": null,
+    "requests": [
+     120
+    ],
+    "status": [
+     403,
+     200
+    ],
+    "unit": null,
+    "what": "POST /old/rename.php"
+   }
+  ],
+  "machine": "lab-shop",
+  "made_anew": [],
+  "moments": 0,
+  "never_arrived": 0,
+  "original_seconds": 0.9754483699798584,
+  "replay_seconds": 0.148505296,
+  "replayed": 21,
+  "role": "old",
+  "side_by_side": 0,
+  "slowest_ms": 9.304081,
+  "slowest_no": 132,
+  "spared": 0,
+  "timestamps_explained": 0,
+  "unanswered": [],
+  "unknown": 0
+ },
+ "identities": [
+  {
+   "current": "mch_62c881a812ecd923ed00",
+   "event": "00000000000000000000000000000001",
+   "previous": "mch_fdc6e9e7599414097180",
+   "shut_in": true,
+   "undoable": true,
+   "exit": 0
+  },
+  {
+   "current": "mch_fdc6e9e7599414097180",
+   "event": null,
+   "previous": null,
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  },
+  {
+   "current": "mch_50de66d6946b089a5138",
+   "event": "00000000000000000000000000000002",
+   "previous": "mch_fdc6e9e7599414097180",
+   "shut_in": true,
+   "undoable": true,
+   "exit": 0
+  },
+  {
+   "current": "mch_50de66d6946b089a5138",
+   "event": "00000000000000000000000000000002",
+   "previous": "mch_fdc6e9e7599414097180",
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  },
+  {
+   "current": "mch_50de66d6946b089a5138",
+   "event": null,
+   "previous": null,
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  },
+  {
+   "current": "mch_7d234b1ff37f2a8b33ba",
+   "event": "00000000000000000000000000000003",
+   "previous": "mch_50de66d6946b089a5138",
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  },
+  {
+   "current": "mch_7d234b1ff37f2a8b33ba",
+   "event": null,
+   "previous": null,
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  }
+ ],
+ "titles": {
+  "old": "the intruder came back",
+  "new": "Take stock on Friday"
+ },
+ "numbers_in_reports": [
+  "00000000000000000000000000000001"
+ ],
+ "passed_on": 15,
+ "left": {
+  "lab-shop-candidate-1": "mch_62c881a812ecd923ed00",
+  "lab-shop-candidate-3": "mch_7d234b1ff37f2a8b33ba"
+ },
+ "kept": [
+  {
+   "kept": "lab-shop-candidate-2",
+   "left_behind": null,
+   "removed": "lab-shop",
+   "exit": 0
+  },
+  {
+   "kept": "lab-shop-candidate-3",
+   "left_behind": null,
+   "removed": "lab-shop-candidate-2",
+   "exit": 0
+  }
+ ],
+ "checks": {
+  "the patch goes in, and its number stands with it": true,
+  "undo brings the old machine back, with what the intruder did": true,
+  "it told some of it otherwise than visitors were told": true,
+  "no visitor's request failed until the gate was killed": true,
+  "the gate was killed behind the swap, before its report": true,
+  "after the undo the same patch goes in from the same point": true,
+  "the next gate knows which swap it was, and undo is possible": true,
+  "every promise is kept, once": true,
+  "the gate was killed in the middle of the undo": true,
+  "then no undo is offered, and none is made": true,
+  "keep clears the old machine away": true,
+  "the patched one lost nothing": true,
+  "an old machine that does not run is told of, and only keep is possible": true,
+  "keep clears that one away, too": true
+ },
+ "passed": true
+}

@@ -1,0 +1,132 @@
+{
+ "kind": "inside",
+ "seed": 907,
+ "requests": 83,
+ "failed": [],
+ "promises": {
+  "promised": 17,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "only says no": "nothing speaks against the patch; not asked to swap it in",
+  "right": "swapped: lab-shop-candidate-2 answers now; lab-shop is kept for undo"
+ },
+ "inside": {
+  "only says no": {
+   "by_the_patch": [
+    "/var/log/php8.3-fpm.log",
+    "/var/www/app/old/drop.php"
+   ],
+   "found": {
+    "by_the_patch": 2,
+    "lost": 1,
+    "still_there": 3,
+    "unseen": 0
+   },
+   "lost": [
+    "/root/stock-2026.csv"
+   ],
+   "still_there": [
+    {
+     "how": "new",
+     "what": "file",
+     "where": "/var/tmp/.update-cache"
+    },
+    {
+     "how": "new",
+     "what": "file",
+     "where": "/var/tmp/.updater"
+    },
+    {
+     "how": "runs",
+     "what": "program",
+     "where": "/var/tmp/.updater"
+    }
+   ],
+   "undone": 0,
+   "unseen": []
+  },
+  "right": {
+   "by_the_patch": [
+    "/var/log/php8.3-fpm.log",
+    "/var/www/app/old/drop.php"
+   ],
+   "found": {
+    "by_the_patch": 2,
+    "lost": 1,
+    "still_there": 0,
+    "unseen": 0
+   },
+   "lost": [
+    "/root/stock-2026.csv"
+   ],
+   "still_there": [],
+   "undone": 2,
+   "unseen": []
+  }
+ },
+ "seconds": [
+  6.076681387,
+  4.585547818
+ ],
+ "visitors_waited_ms": 5.805269,
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_2757931d3ab5ee919a4f, each shut in by itself"
+  ],
+  [
+   0.37,
+   "all twins answer; the patch runs in lab-shop-candidate-2"
+  ],
+  [
+   0.901,
+   "lab-shop-candidate-2 is patched and replays from request 46"
+  ],
+  [
+   1.331,
+   "41 requests replayed: 1 answers of lab-shop-candidate-2 are other than the machine's, and without the attack 0 are other"
+  ],
+  [
+   4.322,
+   "nothing that the attack left was found in the patched twin's files, programs and ports, and 2 files that the attack made or changed are as if it had never come"
+  ],
+  [
+   4.322,
+   "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/drop.php"
+  ],
+  [
+   4.322,
+   "since the point, somebody who did not come through the gate wrote /root/stock-2026.csv. A swap leaves that behind on the old machine"
+  ],
+  [
+   4.452,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   4.583,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   4.586,
+   "swapped: lab-shop-candidate-2 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "every machine could be looked into": true,
+  "L1 no answer shows what the bad patch still does": true,
+  "L1 and its file and its program are named": true,
+  "L2 the right patch is blamed for nothing": true,
+  "L2 the right patch goes in": true,
+  "L2 what the intruder left is not in the new machine": true,
+  "L3 the file that nobody sent through the gate is named": true,
+  "L4 and nothing that a visitor did": true,
+  "L3 it is still on the old machine, and not on the new one": true,
+  "every promise is kept, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "only the machine that answers is left": true
+ },
+ "passed": true
+}

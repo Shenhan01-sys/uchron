@@ -1,0 +1,126 @@
+{
+ "kind": "gate",
+ "seed": 906,
+ "alone_ms": {
+  "static file": {
+   "straight": {
+    "median": 0.49,
+    "p95": 0.56
+   },
+   "gate": {
+    "median": 0.92,
+    "p95": 1.08
+   }
+  },
+  "board": {
+   "straight": {
+    "median": 12.14,
+    "p95": 14.36
+   },
+   "gate": {
+    "median": 12.82,
+    "p95": 14.47
+   }
+  },
+  "saved task": {
+   "straight": {
+    "median": 7.24,
+    "p95": 9.3
+   },
+   "gate": {
+    "median": 7.88,
+    "p95": 10.37
+   }
+  }
+ },
+ "busy": {
+  "straight": [
+   {
+    "per_second": 83.2,
+    "failed": [
+     [
+      "api createTask at 1798761878.230",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ],
+     [
+      "save form",
+      200
+     ]
+    ],
+    "median_ms": 20.3
+   },
+   {
+    "per_second": 59.0,
+    "failed": [],
+    "median_ms": 26.4
+   },
+   {
+    "per_second": 52.0,
+    "failed": [],
+    "median_ms": 28.0
+   },
+   {
+    "per_second": 56.8,
+    "failed": [
+     [
+      "save form",
+      200
+     ]
+    ],
+    "median_ms": 21.4
+   }
+  ],
+  "gate": [
+   {
+    "per_second": 56.2,
+    "failed": [],
+    "median_ms": 65.4
+   },
+   {
+    "per_second": 61.4,
+    "failed": [],
+    "median_ms": 56.4
+   },
+   {
+    "per_second": 58.4,
+    "failed": [],
+    "median_ms": 43.6
+   },
+   {
+    "per_second": 43.8,
+    "failed": [],
+    "median_ms": 85.3
+   }
+  ]
+ },
+ "failed": {
+  "straight": [
+   [
+    "api createTask at 1798761878.230",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "save form",
+    200
+   ]
+  ],
+  "gate": []
+ },
+ "busy_per_second": {
+  "straight": 62.8,
+  "gate": 55.0
+ },
+ "gate_adds_ms": {
+  "static file": 0.43,
+  "board": 0.68,
+  "saved task": 0.64
+ },
+ "checks": {
+  "no request failed on its way through the gate": true
+ },
+ "passed": true
+}

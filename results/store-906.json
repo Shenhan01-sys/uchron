@@ -1,0 +1,278 @@
+{
+ "kind": "store-blame",
+ "seed": 906,
+ "shoppers": 60,
+ "requests": 8521,
+ "behind_the_point": 6324,
+ "seconds": 6.1,
+ "per_second": 21.1,
+ "slowest": [
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 2.7
+  },
+  {
+   "seconds": 0.1,
+   "what": "product",
+   "at": 5.8
+  },
+  {
+   "seconds": 0.1,
+   "what": "category",
+   "at": 4.1
+  },
+  {
+   "seconds": 0.0,
+   "what": "category",
+   "at": 3.9
+  },
+  {
+   "seconds": 0.0,
+   "what": "product",
+   "at": 3.3
+  },
+  {
+   "seconds": 0.0,
+   "what": "product",
+   "at": 4.9
+  },
+  {
+   "seconds": 0.0,
+   "what": "product",
+   "at": 2.7
+  },
+  {
+   "seconds": 0.0,
+   "what": "category",
+   "at": 5.4
+  }
+ ],
+ "orders": {
+  "promised": 3,
+  "missing": 0,
+  "doubled": 0,
+  "other": 0
+ },
+ "did": [
+  6307
+ ],
+ "failed": [],
+ "told": {
+  "alone": false,
+  "anyway": false,
+  "blamed": [
+   {
+    "at": 1798762432.679327,
+    "headers": [
+     "host",
+     "content-type",
+     "accept-encoding"
+    ],
+    "method": "POST",
+    "no": 6307,
+    "status": 200,
+    "target": "/old/price.php"
+   }
+  ],
+  "clean": {
+   "at": 1798762432.299864,
+   "headers": [
+    "host",
+    "accept-encoding"
+   ],
+   "method": "GET",
+   "no": 6294,
+   "status": 200,
+   "target": "/"
+  },
+  "from": 6294,
+  "idle": 5913,
+  "left_behind": [],
+  "machine": "lab-shop",
+  "more": false,
+  "page": "/",
+  "patch": "uchron patch lab-shop --data '/tmp/uchron-lab' --from pnt_0bef8b77eb0a4e48fd3f --attack 6307 -- COMMAND",
+  "point": "pnt_0bef8b77eb0a4e48fd3f",
+  "point_at": 1798762178.239052,
+  "put_away": false,
+  "read_seconds": 0.265988732,
+  "seconds": 6.050131319,
+  "seen": {
+   "at": 1798762435.156971,
+   "headers": [
+    "host",
+    "accept-encoding"
+   ],
+   "method": "GET",
+   "no": 6387,
+   "status": 200,
+   "target": "/"
+  },
+  "sign": "shows \"<span class=\\\"price-new\\\">$1.00\"",
+  "steps": [
+   [
+    0.267,
+    "GET / shows \"<span class=\\\"price-new\\\">$1.00\" in request 6387, and in request 6294 not yet"
+   ],
+   [
+    0.632,
+    "a twin from pnt_0bef8b77eb0a4e48fd3f is asked for the page after each request that may write"
+   ],
+   [
+    0.632,
+    "of the 6035 requests up to there it gets 122: nobody needs the rest"
+   ],
+   [
+    3.419,
+    "the twin is at request 6294 after 2 s"
+   ],
+   [
+    4.122,
+    "the page shows \"<span class=\\\"price-new\\\">$1.00\" after request 6307: now without it"
+   ],
+   [
+    6.051,
+    "2 twins were asked, and all of them are cleared away"
+   ]
+  ],
+  "suspects": 1,
+  "twins": 2,
+  "way": [
+   259,
+   260,
+   309,
+   321,
+   334,
+   406,
+   407,
+   455,
+   489,
+   549,
+   586,
+   642,
+   660,
+   738,
+   750,
+   817,
+   835,
+   890,
+   902,
+   931,
+   1003,
+   1015,
+   1047,
+   1113,
+   1131,
+   1167,
+   1237,
+   1243,
+   1248,
+   1269,
+   1321,
+   1356,
+   1500,
+   1501,
+   1540,
+   1709,
+   1745,
+   1763,
+   1787,
+   1815,
+   1865,
+   1942,
+   1957,
+   1970,
+   2033,
+   2042,
+   2115,
+   2236,
+   2280,
+   2330,
+   2398,
+   2441,
+   2503,
+   2615,
+   2632,
+   2691,
+   2713,
+   2739,
+   2831,
+   2906,
+   3004,
+   3078,
+   3099,
+   3161,
+   3308,
+   3338,
+   3393,
+   3409,
+   3483,
+   3613,
+   3651,
+   3688,
+   3735,
+   3751,
+   3776,
+   3842,
+   3896,
+   3935,
+   3980,
+   3993,
+   4077,
+   4104,
+   4178,
+   4206,
+   4287,
+   4380,
+   4384,
+   4433,
+   4445,
+   4470,
+   4474,
+   4588,
+   4617,
+   4662,
+   4675,
+   4723,
+   4747,
+   4799,
+   4849,
+   4929,
+   5039,
+   5129,
+   5229,
+   5242,
+   5347,
+   5407,
+   5478,
+   5492,
+   5611,
+   5714,
+   5715,
+   5727,
+   5736,
+   5753,
+   5843,
+   5848,
+   5940,
+   5944,
+   6057,
+   6084,
+   6129,
+   6202
+  ],
+  "exit": 0
+ },
+ "checks": {
+  "C9 60 shoppers, and 6000 requests behind the point": true,
+  "C9 the one request is found": true,
+  "C9 in three minutes": true,
+  "C12 in one minute, for nobody needs most of the reads": true,
+  "C9 no request failed, and none waited longer than four seconds": true,
+  "C6 the gate stayed open, and nothing was swapped": true,
+  "C6 no twin is left": true,
+  "every order is there, once": true
+ },
+ "passed": true
+}

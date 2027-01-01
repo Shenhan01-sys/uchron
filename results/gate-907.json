@@ -1,0 +1,183 @@
+{
+ "kind": "gate",
+ "seed": 907,
+ "alone_ms": {
+  "static file": {
+   "straight": {
+    "median": 0.28,
+    "p95": 0.35
+   },
+   "gate": {
+    "median": 0.46,
+    "p95": 0.62
+   }
+  },
+  "board": {
+   "straight": {
+    "median": 6.94,
+    "p95": 7.72
+   },
+   "gate": {
+    "median": 7.34,
+    "p95": 8.13
+   }
+  },
+  "saved task": {
+   "straight": {
+    "median": 4.43,
+    "p95": 5.07
+   },
+   "gate": {
+    "median": 4.75,
+    "p95": 5.34
+   }
+  }
+ },
+ "busy": {
+  "straight": [
+   {
+    "per_second": 125.4,
+    "failed": [
+     [
+      "save form",
+      200
+     ],
+     [
+      "api updateTask at 1798762089.694",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ],
+     [
+      "save form",
+      200
+     ],
+     [
+      "save form",
+      200
+     ],
+     [
+      "save form",
+      200
+     ],
+     [
+      "save form",
+      200
+     ],
+     [
+      "api createTask at 1798762092.506",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ]
+    ],
+    "median_ms": 8.7
+   },
+   {
+    "per_second": 86.8,
+    "failed": [
+     [
+      "save form",
+      200
+     ],
+     [
+      "api createTask at 1798762107.472",
+      "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+     ]
+    ],
+    "median_ms": 11.3
+   },
+   {
+    "per_second": 84.0,
+    "failed": [
+     [
+      "save form",
+      200
+     ]
+    ],
+    "median_ms": 11.6
+   },
+   {
+    "per_second": 60.6,
+    "failed": [],
+    "median_ms": 16.0
+   }
+  ],
+  "gate": [
+   {
+    "per_second": 93.0,
+    "failed": [],
+    "median_ms": 24.8
+   },
+   {
+    "per_second": 86.6,
+    "failed": [],
+    "median_ms": 21.7
+   },
+   {
+    "per_second": 54.8,
+    "failed": [],
+    "median_ms": 49.4
+   },
+   {
+    "per_second": 54.0,
+    "failed": [],
+    "median_ms": 61.8
+   }
+  ]
+ },
+ "failed": {
+  "straight": [
+   [
+    "save form",
+    200
+   ],
+   [
+    "api updateTask at 1798762089.694",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "api createTask at 1798762092.506",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ],
+   [
+    "save form",
+    200
+   ],
+   [
+    "api createTask at 1798762107.472",
+    "{'code': 0, 'message': 'SQL Error[HY000]: SQLSTATE[HY000]: General error: 5 database is locked'}"
+   ],
+   [
+    "save form",
+    200
+   ]
+  ],
+  "gate": []
+ },
+ "busy_per_second": {
+  "straight": 89.2,
+  "gate": 72.1
+ },
+ "gate_adds_ms": {
+  "static file": 0.18,
+  "board": 0.4,
+  "saved task": 0.32
+ },
+ "checks": {
+  "no request failed on its way through the gate": true
+ },
+ "passed": true
+}

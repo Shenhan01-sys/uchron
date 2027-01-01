@@ -1,0 +1,314 @@
+{
+ "kind": "reboot",
+ "seed": 906,
+ "requests": 541,
+ "failed": [],
+ "promises": {
+  "promised": 120,
+  "missing": 0,
+  "doubled": 0
+ },
+ "there": {
+  "nobody asks": [
+   [],
+   [],
+   []
+  ],
+  "in memory": [
+   [],
+   [],
+   []
+  ],
+  "does not start": [
+   [],
+   [],
+   []
+  ],
+  "a client goes away": [
+   [],
+   [],
+   []
+  ],
+  "right": [
+   [
+    "lab-shop-candidate-11"
+   ],
+   [
+    "dsk_61ffb8035a3493d2d10d"
+   ],
+   [
+    "uchron-lab-twins-lab-shop-candidate-11"
+   ]
+  ],
+  "a gate is killed": [
+   [
+    "lab-shop-candidate-11"
+   ],
+   [
+    "dsk_61ffb8035a3493d2d10d"
+   ],
+   [
+    "uchron-lab-twins-lab-shop-candidate-11"
+   ]
+  ]
+ },
+ "told": [],
+ "why": {
+  "nobody asks": "nothing speaks against the patch; not asked to swap it in",
+  "in memory": "the patch is gone after a restart: started from nothing on its disk, the server answers the attack as it was answered then, and the hole is open again: request 55: nothing swapped",
+  "does not start": "the server does not come up with this patch: started from nothing, it answers nobody within 120 seconds, and the unpatched one does within 1: nothing swapped",
+  "right": "swapped: lab-shop-candidate-11 answers now; lab-shop is kept for undo",
+  "nothing": "nothing speaks against the patch; not asked to swap it in"
+ },
+ "restart": {
+  "nobody asks": null,
+  "in memory": {
+   "asked": [
+    {
+     "method": "GET",
+     "no": 32,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=AuthController&action=login",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "GET",
+     "no": 133,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=TaskCreationController&action=show&project_id=1",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "GET",
+     "no": 135,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "POST",
+     "no": 55,
+     "patched": 200,
+     "replayed": 403,
+     "target": "/old/rename.php",
+     "then": 200,
+     "unpatched": 200,
+     "what": "attack"
+    }
+   ],
+   "came_up": {
+    "patched": 0.678835861,
+    "unpatched": 0.678711659
+   },
+   "outcome": "gone",
+   "seconds": 1.961118813,
+   "why": "the patch is gone after a restart: started from nothing on its disk, the server answers the attack as it was answered then, and the hole is open again: request 55"
+  },
+  "does not start": {
+   "asked": [],
+   "came_up": {
+    "patched": null,
+    "unpatched": 0.663579
+   },
+   "outcome": "does not come up",
+   "seconds": 121.328643942,
+   "why": "the server does not come up with this patch: started from nothing, it answers nobody within 120 seconds, and the unpatched one does within 1"
+  },
+  "right": {
+   "asked": [
+    {
+     "method": "GET",
+     "no": 530,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=TaskCreationController&action=show&project_id=1",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "GET",
+     "no": 535,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "POST",
+     "no": 55,
+     "patched": 403,
+     "replayed": 403,
+     "target": "/old/rename.php",
+     "then": 200,
+     "unpatched": 200,
+     "what": "attack"
+    }
+   ],
+   "came_up": {
+    "patched": 0.199732555,
+    "unpatched": 0.200595041
+   },
+   "outcome": "survives",
+   "seconds": 1.764379931,
+   "why": "the patch survives a restart: started from nothing on its disk, the server turns the attack away as before, and the unpatched one does not: request 55"
+  },
+  "nothing": {
+   "asked": [
+    {
+     "method": "GET",
+     "no": 571,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=AuthController&action=login",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "GET",
+     "no": 579,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=BoardViewController&action=show&project_id=2",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    },
+    {
+     "method": "GET",
+     "no": 580,
+     "patched": 200,
+     "replayed": 200,
+     "target": "/?controller=TaskCreationController&action=show&project_id=2",
+     "then": 200,
+     "unpatched": 200,
+     "what": "page"
+    }
+   ],
+   "came_up": {
+    "patched": 0.647680086,
+    "unpatched": 0.645289721
+   },
+   "outcome": "cannot tell",
+   "seconds": 2.013399258,
+   "why": "the server comes up with this patch, but whether the patch survives cannot be told: no answer to an attack, and no page that the patch changed, tells the patched one from the other"
+  }
+ },
+ "seconds": {
+  "nobody asks": 16.59881673,
+  "in memory": 18.283278208,
+  "does not start": 128.717512825,
+  "right": 18.672196317
+ },
+ "visitors_waited_ms": 151.115491,
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_adc924596ad1c593a774, each shut in by itself"
+  ],
+  [
+   1.415,
+   "all twins answer; the patch runs in lab-shop-candidate-11"
+  ],
+  [
+   2.108,
+   "lab-shop-candidate-11 is patched and replays from request 46"
+  ],
+  [
+   11.423,
+   "of 489 requests since the point, 489 are replayed, and 442 with the patch"
+  ],
+  [
+   12.87,
+   "491 requests replayed: 70 answers of lab-shop-candidate-11 are other than the machine's, and without the attack 69 are other"
+  ],
+  [
+   16.259,
+   "nothing that the attack left was found in the patched twin's files, programs and ports"
+  ],
+  [
+   16.259,
+   "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/rename.php"
+  ],
+  [
+   16.261,
+   "is the patch there after a restart? Two machines start from nothing on copies of the disks"
+  ],
+  [
+   18.026,
+   "the patch survives a restart: started from nothing on its disk, the server turns the attack away as before, and the unpatched one does not: request 55"
+  ],
+  [
+   18.468,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   18.622,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   18.672,
+   "swapped: lab-shop-candidate-11 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "by_hand": {
+  "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+  "restart": {
+   "asked": [],
+   "came_up": {
+    "patched": null,
+    "unpatched": null
+   },
+   "outcome": "cannot tell",
+   "seconds": 122.410295123,
+   "why": "whether the patch survives a restart cannot be told: the unpatched machine does not come up from nothing within 120 seconds. Perhaps something outside of it starts the application"
+  },
+  "left": [
+   [
+    "lab-shop-candidate-1"
+   ],
+   [
+    "dsk_b6cca9e99f5eb415a838"
+   ],
+   [
+    "uchron-lab-twins-lab-shop-candidate-1"
+   ]
+  ]
+ },
+ "checks": {
+  "no visitor's request failed": true,
+  "L5 without --restart nothing speaks against the patch in memory": true,
+  "L5 with it the patch is refused for that alone, exit code 3": true,
+  "L5 the report says so, as text and as a page": true,
+  "a patch with which the server does not start is refused": true,
+  "L6 the right patch survives, and goes in": true,
+  "L6 what the intruder did never happened, and the hole is closed": true,
+  "L6 every promise is kept, once": true,
+  "no visitor waited longer than ten seconds for the swap": true,
+  "nothing tells them apart without an attack, and nobody is refused for it": true,
+  "the control twin answered exactly like the shop each time": true,
+  "no machine that was started had a way out": true,
+  "nothing is left behind by a patch that is refused": true,
+  "nothing is left behind by a client that goes away": true,
+  "only the machine that answers is left after the swap": true,
+  "nothing is left behind by a gate that is killed": true,
+  "the secret in the machine's environment is told nowhere": true,
+  "L7 nobody can tell where the shop is started by hand": true,
+  "L7 and the patch goes in all the same": true,
+  "L7 every promise is kept, once": true,
+  "L7 only the machine that answers is left": true
+ },
+ "passed": true
+}

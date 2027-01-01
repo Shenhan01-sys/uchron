@@ -1,0 +1,78 @@
+{
+ "kind": "lease",
+ "seed": 907,
+ "requests": 424,
+ "failed": [],
+ "promises": {
+  "promised": 104,
+  "missing": 0,
+  "doubled": 0
+ },
+ "gone_after_s": {
+  "dismissed": [
+   0.2,
+   0.2
+  ],
+  "over": [
+   0.2,
+   0.2
+  ],
+  "undo": [
+   0.7,
+   0.7
+  ]
+ },
+ "undo_began_after_s": [
+  0.3
+ ],
+ "slowest_request_s": 0.4323251247406006,
+ "sat": [
+  true,
+  true,
+  true
+ ],
+ "asked": 1,
+ "heard": 3,
+ "left": [],
+ "disks_left": [],
+ "serving": "lab-shop",
+ "swapped": true,
+ "paper": "docker.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 is hired for lab-shop until 2099-01-01 00:00:00\n  it runs: python3 thinks.py\n  beside it: /tmp/uchron-lab/thinks.py\n  WHO READS YOUR DATA: whoever runs 127.0.0.1:39849. What the agent looks at goes there, but for secrets that came through the gate\n  asks: 0 of 3 are gone, of at most 16000 tokens in each answer\n  in one go it may look 20 times and try 5 patches\n",
+ "written": {
+  "last": "6e70dafc8193921b45a88f947a4ee61e9ddbd48f14fd8b13c917f961531ca380",
+  "works": 5,
+  "wrong": []
+ },
+ "altered": "NOT AS IT WAS:\n  mends/1798762316/01-told.txt is not what it was\n",
+ "undone": ":0.105591695,\"groups\":[],\"machine\":\"lab-shop\",\"made_anew\":[],\"moments\":0,\"never_arrived\":0,\"original_seconds\":0.4799115657806397,\"replay_seconds\":0.33204465,\"replayed\":46,\"role\":\"old\",\"side_by_side\":0,\"slowest_ms\":13.753466,\"slowest_no\":411,\"spared\":0,\"timestamps_explained\":0,\"unanswered\":[],\"unknown\":0},\"otherwise\":[],\"removed\":\"lab-shop-candidate-7\",\"undone\":true,\"visitors_waited_ms\":24.214556}\n",
+ "told": {
+  "nobody": "no answer: uchron: no agent is hired here: uchron hire does that\n",
+  "other": ", each shut in by itself\nuchron: the exam is ready: 20 requests, 1 of them the attack, whose work showed in 1 answers\nuchron: the agent gets a machine of its own, without a network\nuchron: /tmp/uchron-lab/thinks.py is not what it was when the agent was hired: hire it again to say that this is meant\n",
+  "dismissal": "no answer: uchron: three twins are born from pnt_25342cbc4ad4638dbd8a, each shut in by itself\nuchron: the exam is ready: 25 requests, 1 of them the attack, whose work showed in 1 answers\nuchron: the agent gets a machine of its own, without a network\nuchron: the agent: the agent was dismissed\n",
+  "again": "no answer: uchron: no agent is hired here: uchron hire does that\n",
+  "time": "n: three twins are born from pnt_25342cbc4ad4638dbd8a, each shut in by itself\nuchron: the exam is ready: 58 requests, 1 of them the attack, whose work showed in 3 answers\nuchron: the agent gets a machine of its own, without a network\nuchron: the agent: the time for which the agent was hired is over\n",
+  "late": "ns are born from pnt_25342cbc4ad4638dbd8a, each shut in by itself\nuchron: the exam is ready: 323 requests, 1 of them the attack, whose work showed in 38 answers\nuchron: the agent gets a machine of its own, without a network\nuchron: the agent was hired until 2027-01-01 00:13:19, and its time is over\n",
+  "undo": "hron: three twins are born from pnt_70858a677a2204a7fa72, each shut in by itself\nuchron: the exam is ready: 16 requests, 1 of them the attack, whose work showed in 0 answers\nuchron: the agent gets a machine of its own, without a network\nuchron: the agent: somebody undoes a swap, and that goes first\n"
+ },
+ "checks": {
+  "no visitor's request failed": true,
+  "W17 without a paper no agent is started": true,
+  "W17 an image that is only a name cannot be hired": true,
+  "W17 another file than the one that was hired is not started": true,
+  "the paper tells who reads the data": true,
+  "each time the agent sat there and thought": true,
+  "W6 dismissed, its machine is gone within ten seconds": true,
+  "W6 dismissed, the job tells so, and there is no new one": true,
+  "W6 when its time is over its machine is gone within ten seconds": true,
+  "W6 when its time is over the job tells so, and there is no new one": true,
+  "W7 an undo begins within ten seconds": true,
+  "W7 the undo comes to its end": true,
+  "what it asked counts for all of its time": true,
+  "W12 what it did is written down, each time": true,
+  "W12 one letter that is changed is noticed, and a book without the sum that was kept": true,
+  "W14 nobody waited for more than four seconds": true,
+  "W14 nothing is left": true,
+  "every promise is kept, once": true
+ },
+ "passed": true
+}

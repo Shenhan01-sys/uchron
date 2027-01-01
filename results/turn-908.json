@@ -1,0 +1,133 @@
+{
+ "kind": "turn",
+ "seed": 908,
+ "requests": 104,
+ "failed": [],
+ "promises": {
+  "promised": 28,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "spoils the receipts": "the patch changed 4 answers that nobody expects: requests 53, 54, 57 and 59: nothing swapped",
+  "right": "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo"
+ },
+ "seconds": [
+  14.479136917,
+  6.149412856
+ ],
+ "visitors_waited_ms": 19.560263000000003,
+ "steps": {
+  "spoils the receipts": [
+   [
+    0.001,
+    "3 twins are born from pnt_3355c25fe2466a83f969, each shut in by itself"
+   ],
+   [
+    0.487,
+    "all twins answer; the patch runs in lab-shop-candidate-1"
+   ],
+   [
+    2.573,
+    "lab-shop-candidate-1 is patched and replays from request 44"
+   ],
+   [
+    4.06,
+    "32 requests replayed: 3 answers of lab-shop-candidate-1 are other than the machine's, and without the attack 2 are other"
+   ],
+   [
+    6.929,
+    "nothing that the attack left was found in the patched twin's files, programs and ports"
+   ],
+   [
+    6.929,
+    "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/data/receipts, /var/www/app/old/receipt.php, /var/www/app/old/rename.php"
+   ],
+   [
+    6.933,
+    "a second turned while lab-shop was at request 53, and a code in the answer to request 53 shows that the twins did it in the wrong one: once more, in the other"
+   ],
+   [
+    7.085,
+    "3 twins are born from pnt_3355c25fe2466a83f969, each shut in by itself"
+   ],
+   [
+    8.425,
+    "all twins answer; the patch runs in lab-shop-candidate-2"
+   ],
+   [
+    8.917,
+    "lab-shop-candidate-2 is patched and replays from request 44"
+   ],
+   [
+    11.376,
+    "44 requests replayed: 8 answers of lab-shop-candidate-2 are other than the machine's, and without the attack 3 are other"
+   ],
+   [
+    14.308,
+    "nothing that the attack left was found in the patched twin's files, programs and ports"
+   ],
+   [
+    14.308,
+    "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/data/receipts, /var/www/app/old/receipt.php, /var/www/app/old/rename.php"
+   ],
+   [
+    14.472,
+    "the twins that are not needed are cleared away"
+   ],
+   [
+    14.48,
+    "the patch changed 4 answers that nobody expects: requests 53, 54, 57 and 59: nothing swapped"
+   ]
+  ],
+  "right": [
+   [
+    0.001,
+    "3 twins are born from pnt_3355c25fe2466a83f969, each shut in by itself"
+   ],
+   [
+    0.363,
+    "all twins answer; the patch runs in lab-shop-candidate-3"
+   ],
+   [
+    0.861,
+    "lab-shop-candidate-3 is patched and replays from request 44"
+   ],
+   [
+    2.753,
+    "62 requests replayed: 4 answers of lab-shop-candidate-3 are other than the machine's, and without the attack 3 are other"
+   ],
+   [
+    5.791,
+    "nothing that the attack left was found in the patched twin's files, programs and ports"
+   ],
+   [
+    5.791,
+    "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/rename.php"
+   ],
+   [
+    5.999,
+    "lab-shop may send nothing out while it waits"
+   ],
+   [
+    6.142,
+    "the twins that are not needed are cleared away"
+   ],
+   [
+    6.15,
+    "swapped: lab-shop-candidate-3 answers now; lab-shop is kept for undo"
+   ]
+  ]
+ },
+ "checks": {
+  "a receipt was made in one second and told in the next": true,
+  "no visitor's request failed": true,
+  "the patch that spoils receipts is refused": true,
+  "it was found out in which second the shop made it": true,
+  "and then it is blamed for receipts, and for nothing else": true,
+  "the right one goes in": true,
+  "and did not have to be replayed twice": true,
+  "every promise is kept, once": true
+ },
+ "passed": true
+}

@@ -22,14 +22,14 @@ $ uchron undo shop                                    # or uchron keep shop, to 
 | | |
 |---|---|
 | **An online store with 300 shoppers in it, while somebody set 300 prices to $1.00.** Three times | All 173 orders that anybody was promised were there, once, with the things they were for, and none at $1.00. Visitors waited 0.6 s at most. A backup from the same moment would have lost 40 to 56 orders each time |
-| **27 kinds of rounds on clean servers**, three times each, with other visitors every time | 81 of 81 passed. 9,156 promised tasks, issues, commits and orders: none lost, none doubled |
-| **A patched machine takes over from a live one**, 90 times | Visitors of the shop waited 0.015 s in the middle case. The longest wait of all was 2.32 s |
+| **30 kinds of rounds on clean servers**, three times each, with other visitors every time | 90 of 90 passed. 9,670 promised tasks, issues, commits and orders: none lost, none doubled |
+| **A patched machine takes over from a live one**, 99 times | Visitors of the shop waited 0.026 s in the middle case. The longest wait of all was 1.48 s |
 | **The gate killed** right behind a swap, in the middle of an undo, and with a patch under way | The next gate knows which machine serves, and clears away the twins that were left |
 | **The journal falsified on purpose**: one word of a write changed, or a write left out | Refused |
 | **Patches that must not go in**: one that does nothing, one that only says no while a page shows what it still does, one that breaks a page, one that is gone after a restart (when you ask for that with `--restart`), an update Ubuntu pulled back | Refused, all of them |
 | **An intruder leaves a program that no page shows**, and a patch only says no | Not refused, for every answer is right. The report names the file and the program, for they are in the patched twin and not in the one that was never attacked |
 
-It did not come out like that at once. Of the twenty-four series before this one fifteen were red, and we say
+It did not come out like that at once. Of the twenty-eight series before this one eighteen were red, and we say
 [what went wrong](docs/results.md#histories-drawn-by-lot). Every log is [public](docs/results.md).
 
 **What it costs.** A request that writes has the gate to itself: one visitor waits 1 to 2.4 ms longer, and a server at its limit

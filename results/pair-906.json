@@ -1,0 +1,183 @@
+{
+ "kind": "pair",
+ "seed": 906,
+ "requests": 398,
+ "failed": [],
+ "promises": {
+  "promised": 87,
+  "missing": 0,
+  "doubled": 0
+ },
+ "why": {
+  "a machine nobody named": "this gate does not take lab-other along, only lab-shop and lab-db: uchron watch --with lab-other would",
+  "breaks the database": "the patch changed 26 answers that nobody expects: requests 53, 54, 56, 58, 63 and 21 more: nothing swapped",
+  "shop reaches nobody": "nothing speaks against the patch; not asked to swap it in",
+  "database reaches nobody": "nothing speaks against the patch; not asked to swap it in",
+  "right": "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo",
+  "index": "swapped: lab-shop-candidate-5 answers now; lab-shop is kept for undo",
+  "after a restart": "nothing speaks against the patch; not asked to swap it in",
+  "after keep": "nothing speaks against the patch; not asked to swap it in",
+  "anew": "nothing speaks against the patch; not asked to swap it in",
+  "half": "swapped: lab-shop-candidate-9 answers now; lab-shop-candidate-5 is kept for undo"
+ },
+ "seconds": {
+  "a machine nobody named": null,
+  "breaks the database": 22.618890661,
+  "shop reaches nobody": 12.745392087,
+  "database reaches nobody": 9.276720568,
+  "right": 18.01624975,
+  "index": 5.68066996,
+  "after a restart": 3.474504701,
+  "after keep": 3.527443398,
+  "anew": 20.433471873,
+  "half": 4.010223566
+ },
+ "visitors_waited_ms": 52.869112,
+ "waited": [
+  52.869112,
+  62.536801,
+  58.35009
+ ],
+ "patched": {
+  "title": "Take stock on Friday",
+  "kept": {
+   "promised": 42,
+   "missing": 0,
+   "doubled": 0
+  }
+ },
+ "after_undo": {
+  "title": "an intruder was here",
+  "kept": {
+   "promised": 45,
+   "missing": 0,
+   "doubled": 0
+  },
+  "left": []
+ },
+ "index": [
+  false,
+  true
+ ],
+ "listened": {
+  "at first": true,
+  "after the swap": true
+ },
+ "ways": [
+  [
+   [
+    true
+   ],
+   [
+    true
+   ]
+  ],
+  [
+   [
+    true
+   ],
+   [
+    true
+   ]
+  ],
+  [
+   [
+    false
+   ],
+   [
+    false
+   ]
+  ],
+  [
+   true
+  ],
+  [
+   false
+  ]
+ ],
+ "half": [
+  {
+   "current": "mch_45a9f7530c478b2e1f4a+mch_d7a592f1c2267c79cf88",
+   "event": null,
+   "previous": "mch_9575cfec7c5f48b188f9+mch_dce6ccb9f944a63e72a7",
+   "shut_in": true,
+   "undoable": false,
+   "exit": 0
+  },
+  "the journal since the swap is not at hand, so what lab-shop-candidate-5 missed cannot be replayed into it. It still runs; uchron keep clears it away",
+  {
+   "kept": "lab-shop-candidate-9",
+   "left_behind": null,
+   "removed": "lab-shop-candidate-5",
+   "exit": 0
+  }
+ ],
+ "left": [
+  "lab-db-candidate-9",
+  "lab-shop-candidate-9"
+ ],
+ "alone": "uchron: the journal in /tmp/uchron-lab and its points are of: uchron watch lab-shop --with lab-db. This one is: uchron watch lab-shop. Go on with the same machines, or give this one a folder of its own with --data\n",
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_bb6e8338431276121b0b+pnt_348508fe58927f5091f1, each shut in by itself"
+  ],
+  [
+   1.948,
+   "all twins answer; the patch runs in lab-shop-candidate-4"
+  ],
+  [
+   2.854,
+   "lab-shop-candidate-4 is patched and replays from request 52"
+  ],
+  [
+   10.719,
+   "166 requests replayed: 22 answers of lab-shop-candidate-4 are other than the machine's, and without the attack 21 are other"
+  ],
+  [
+   11.949,
+   "of 174 requests since the point, 166 are replayed, and 166 with the patch"
+  ],
+  [
+   17.135,
+   "nothing that the attack left was found in the patched twin's files, programs and ports"
+  ],
+  [
+   17.135,
+   "the patch made or changed lab-shop: /var/log/php8.3-fpm.log, lab-shop: /var/www/app/old/rename.php"
+  ],
+  [
+   17.764,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   17.997,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   18.017,
+   "swapped: lab-shop-candidate-4 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed that reached the gate": true,
+  "the hole was used before, and its line to the database is open": true,
+  "M2 every twin was born as a pair, and none had a way out": true,
+  "M2 no twin reached the shop or its database": true,
+  "M4 the witness answered exactly like the shop, every time": true,
+  "M5 a patch that breaks the database is refused": true,
+  "M5 a machine that nobody named is an error, and nothing is born for it": true,
+  "M6 the patch for the shop goes in, and in the database the break-in never happened": true,
+  "M6 every promise is kept, once": true,
+  "M6 both new machines have the ways out of the old ones, which are shut in": true,
+  "M7 undo brings both back, with everything since": true,
+  "M5 the patch for the database goes in, and only there": true,
+  "M4 once the old pair is gone for good, twins of the new one and of the oldest point find each other": true,
+  "who only listens is not left waiting for a database that is gone": true,
+  "a gate that starts again goes on with both, and not with one": true,
+  "half of an old pair is not forgotten: it is shut in again, and stays until somebody lets go of it": true,
+  "and then it goes": true,
+  "nothing is left but the pair that answers": true
+ },
+ "passed": true
+}

@@ -1,0 +1,83 @@
+{
+ "kind": "service",
+ "seed": 907,
+ "requests": 129,
+ "failed": [],
+ "promises": {
+  "promised": 27,
+  "missing": 0,
+  "doubled": 0
+ },
+ "strangers": {
+  "B 0\n": "",
+  "T 1000000000\n": "",
+  "K wrong\nT 1000000000\n": "",
+  "K \nT 1000000000\n": "",
+  "K 4f756c11c75cd4d6602ceb29a2ad14dfb812fd88e1b0755\nT 1000000000\n": ""
+ },
+ "copy_off_s": 0.007,
+ "swapped_off_s": 0.001,
+ "saw_today": 0,
+ "went_back": [],
+ "until": 1798761887.582186,
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 27.15362,
+ "steps": [
+  [
+   0.001,
+   "3 twins are born from pnt_9f8f516658e37accd402, each shut in by itself"
+  ],
+  [
+   1.561,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   4.28,
+   "lab-shop-candidate-1 is patched and replays from request 46"
+  ],
+  [
+   6.388,
+   "80 requests replayed: 7 answers of lab-shop-candidate-1 are other than the machine's, and without the attack 6 are other"
+  ],
+  [
+   11.045,
+   "nothing that the attack left was found in the patched twin's files, programs and ports"
+  ],
+  [
+   11.045,
+   "the patch made or changed /var/log/php8.3-fpm.log, /var/www/app/old/rename.php"
+  ],
+  [
+   11.562,
+   "of 93 requests since the point, 93 are replayed, and 93 with the patch"
+  ],
+  [
+   11.594,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   11.841,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   11.848,
+   "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "G3 virtax puts the helper in, and nobody else has to": true,
+  "G1 without the key nobody is answered": true,
+  "G1 and nobody changes the clock": true,
+  "with it the gate is": true,
+  "G4 nobody in the machine sees it, or ends it": true,
+  "no visitor's request failed": true,
+  "the right patch goes in, and the replay could be trusted": true,
+  "what the intruder did never happened": true,
+  "every promise is kept, once": true,
+  "G5 a twin never sees today before it has lived through the past": true,
+  "G6 the clock of somebody else's copy runs as ever": true,
+  "after the swap the clock runs, and tells today": true,
+  "only the machine that answers is left": true
+ },
+ "passed": true
+}

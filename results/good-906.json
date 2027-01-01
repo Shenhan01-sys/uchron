@@ -1,0 +1,83 @@
+{
+ "kind": "good",
+ "seed": 906,
+ "requests": 114,
+ "failed": [],
+ "promises": {
+  "promised": 23,
+  "missing": 0,
+  "doubled": 0
+ },
+ "replayed": 38,
+ "changed": [
+  0,
+  0
+ ],
+ "examples": [],
+ "why": "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo",
+ "visitors_waited_ms": 5.001677000000001,
+ "undo_waited_ms": 7.401364,
+ "slowest_request_s": 0.27416086196899414,
+ "replay_seconds": [
+  0.46310279,
+  0.316683969
+ ],
+ "original_seconds": 0.3815276622772217,
+ "steps": [
+  [
+   0.073,
+   "point pnt_be6682bd1ac7eb62e3cc holds every request below 58; visitors waited 72 ms for it"
+  ],
+  [
+   0.073,
+   "2 twins are born from pnt_be6682bd1ac7eb62e3cc, each shut in by itself"
+  ],
+  [
+   1.44,
+   "all twins answer; the patch runs in lab-shop-candidate-1"
+  ],
+  [
+   11.44,
+   "of 30 requests since the point, 30 are replayed, and 0 with the patch"
+  ],
+  [
+   12.021,
+   "lab-shop-candidate-1 is patched and replays from request 58"
+  ],
+  [
+   12.318,
+   "34 requests replayed: 0 answers of lab-shop-candidate-1 are other than the machine's"
+  ],
+  [
+   14.289,
+   "the patch made or changed /usr/share/man/man8/nginx.8.gz"
+  ],
+  [
+   14.348,
+   "lab-shop may send nothing out while it waits"
+  ],
+  [
+   14.468,
+   "the twins that are not needed are cleared away"
+  ],
+  [
+   14.468,
+   "swapped: lab-shop-candidate-1 answers now; lab-shop is kept for undo"
+  ]
+ ],
+ "checks": {
+  "no visitor's request failed": true,
+  "the patch really changed the file": true,
+  "the control twin answered exactly like the shop": true,
+  "neither twin had a way out": true,
+  "every promise is kept, once": true,
+  "the new machine has the shop's way out": true,
+  "the replaced shop is shut in": true,
+  "the patched machine kept every promise, once": true,
+  "no twin and no disk of one is left behind": true,
+  "the shop itself answers in the end, as free as before": true,
+  "uchron swapped the update in, nothing changed, exit code 0": true,
+  "undo swapped back": true
+ },
+ "passed": true
+}
