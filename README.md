@@ -203,4 +203,7 @@ the judge.
 In 1857 the philosopher Charles Renouvier coined *uchronia*, a utopia of past time: a history that never happened. Uchron
 builds one for your server, the history in which the patch was there all along.
 
+Music in the video: "Convergence" by Scott Buckley, released under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/),
+www.scottbuckley.com.au, shortened and equalised.
+
 [Apache-2.0](LICENSE)
