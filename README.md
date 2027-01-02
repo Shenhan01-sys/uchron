@@ -15,7 +15,7 @@ patches it there, and plays every request since into it again. This time the int
 else's orders go through as they did. Then that copy takes over, while people keep shopping.
 
 **[▶ Watch it happen, 2½ minutes](https://uchron.vercel.app/uchron-demo.mp4)** ·
-[Click through a sample](https://uchron.vercel.app/console?sample) · [Website](https://uchron.vercel.app) ·
+[Click through a sample](https://uchron.vercel.app/console?sample) · [Website](https://uchron.vercel.app) · [Docs](https://uchron.vercel.app/docs) ·
 [Every test log](docs/results.md) · [Try it with one command](#try-it)
 
 We tried it three times on an online store with 300 shoppers in it, played by a program, for about ten minutes each. In
@@ -26,6 +26,16 @@ swapped: how far back that reaches depends on how busy your server is.
 **What it needs:** to be in front of your server since before the break-in. **What you get:** a patched server, and a
 report to read before you let it in, which judges the patch by what visitors got to see and names the files, programs and
 open ports that it finds the intruder left. [Scope](#scope)
+
+## Where it stands
+
+**Everything above runs today, and trying it costs nothing.** The [sample console](https://uchron.vercel.app/console?sample)
+needs no account, and [one command](#try-it) plays the whole story on a server of yours.
+
+**After the hackathon we go live commercially.** The program, the website, the console and the nightly agent are built and
+running. What changes is the money: today the console takes test money on a test network, by invitation, so nobody can spend
+anything by mistake. Next the same plans open for real payments in USDC on BNB Chain, at the prices
+[on the website](https://uchron.vercel.app/#price). [What is open today](https://uchron.vercel.app/docs/status)
 
 ## How it works, in four steps
 
