@@ -50,11 +50,15 @@ of those from the very same moment. It talks to virtax's API, is written in Rust
 application.
 
 ```console
-$ uchron watch shop --listen 0.0.0.0:80               # sit in front of the server and write down every request
-$ uchron blame shop --shows 'an intruder was here'    # which request put that on the page? It says 58
-$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal, from the last point before Tuesday
-$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # the real thing
-$ uchron undo shop                                    # or uchron keep shop, to make it final
+# sit in front of the server and write down every request
+$ uchron watch shop --listen 0.0.0.0:80
+# which request put that on the page? It says 58
+$ uchron blame shop --shows 'an intruder was here'
+# a rehearsal, from the last point before Tuesday; with --swap it is the real thing
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'
+# changed your mind? Or uchron keep shop, to make it final
+$ uchron undo shop
 ```
 
 ## We tried to break it
