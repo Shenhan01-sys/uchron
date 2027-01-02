@@ -146,8 +146,8 @@ twin does as well is the application's way, and what only the patched one does i
 - **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both while the gate is shut, twins born
   as pairs, and both swapped and undone together.
 
-- **For people who do not run servers,** there is the [Uchron Agent](https://uchron.vercel.app/agent), at $29 a server a
-  month: it checks the server every night. If it sees a break-in, the server repairs itself. If it cannot tell, a page asks
+- **For people who do not run servers,** there is the [Uchron Agent](https://uchron.vercel.app/agent): it checks the
+  server every night. If it sees a break-in, the server repairs itself. If it cannot tell, a page asks
   you. ([Click through a sample](https://uchron.vercel.app/console?sample))
 
 ## Try it
