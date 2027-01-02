@@ -2,28 +2,68 @@
 
 [![Patch today, effective before the break-in.](docs/uchron.jpg)](https://uchron.vercel.app)
 
-**Uchron forks a running server from an instant before a break-in, patches it there, replays every request since into it, and
-swaps it in while visitors keep coming.** The break-in then never happened, and everybody else's work is still there. It is
-a client of [virtax](https://virtax.dev), in Rust. The application is not changed, and nobody writes a test.
+## Somebody broke into your shop on Tuesday. You notice on Friday. Now what?
 
-You find out on Friday that somebody broke in on Tuesday. A patch closes the hole from Friday on. Monday's backup undoes the
-break-in, and with it everything that everybody did since. Uchron patches Monday.
+| You can | The hole | What the intruder did | Three days of orders |
+|---|---|---|---|
+| Patch the server today | closed | ❌ still there | kept |
+| Go back to Monday's backup | ❌ open again | gone | ❌ lost |
+| **Patch Monday, with Uchron** | **closed** | **gone** | **kept** |
+
+**Uchron puts today's patch into last Monday.** It wakes up a copy of your whole running server from before the break-in,
+patches it there, and plays every request since into it again. This time the intruder finds the door shut. Everybody
+else's orders go through as they did. Then that copy takes over, while people keep shopping.
+
+**[▶ Watch it happen, 2½ minutes](https://uchron.vercel.app/uchron-demo.mp4)** ·
+[Click through a sample](https://uchron.vercel.app/console?sample) · [Website](https://uchron.vercel.app) ·
+[Every test log](docs/results.md) · [Try it with one command](#try-it)
+
+We tried it three times on an online store with 300 shoppers in it, played by a program, for about ten minutes each. In
+the longest, each copy lived through 64,638 requests again, and the whole repair took under six minutes. No order was
+lost, and nobody waited more than 0.6 seconds for the new server. Those were minutes, not days. The copies have to catch
+up within 15 minutes, or nothing is swapped, so a busy server cannot go back as far as a quiet one.
+
+**What it cannot do:** it must have been watching since before the break-in, and what was stolen stays stolen. It judges
+a patch by what visitors got to see, so read its report before you let it in: it warns of files, programs and open ports that
+it finds the intruder left, and it does not find everything.
+
+## How it works, in four steps
+
+1. **It remembers.** Uchron sits in front of your server and writes down every request. Now and then it has
+   [virtax](https://virtax.dev) keep a *point*: the whole running machine, memory and disk.
+2. **It goes back.** From the point before the break-in it wakes up three copies. The first lives
+   through everything as it happened. The second never meets the intruder. The third gets your patch, and then meets
+   the intruder.
+3. **It lives those days again.** Every request since is played into them, in the same order, with their clocks set to
+   the time it was then.
+4. **It decides.** Does the patched copy answer as if nobody had ever broken in? If it does, and you said
+   `--swap`, it takes your server's place. If it does not, Uchron refuses the patch and tells you why. Changed your mind?
+   `uchron undo`.
+
+**The judge is a server that was never attacked.** Nobody writes a test, and Uchron has no code made for your application.
+It compares the patched copy with the one that never met the intruder. What that one answers is what your visitors
+should have seen all along. ([What is new, and what is not](#what-is-new-and-what-is-not))
+
+**Why it takes virtax.** A backup only keeps files. Virtax runs your server as a virtual machine, and can wake up a copy
+of it from a moment in its past, with its memory, its programs running and everybody still logged in. Uchron needs three
+of those from the very same moment. It talks to virtax's API, is written in Rust, and changes neither virtax nor your
+application.
 
 ```console
-$ uchron watch shop --listen 0.0.0.0:80               # a gate: every request goes through it, into a journal
+$ uchron watch shop --listen 0.0.0.0:80               # sit in front of the server and write down every request
 $ uchron blame shop --shows 'an intruder was here'    # which request put that on the page? It says 58
-$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal
+$ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh -- 'sh fix.sh'           # a rehearsal, from the last point before Tuesday
 $ uchron patch shop --from 'last tuesday' --attack 58 --with fix.sh --swap -- 'sh fix.sh'    # the real thing
 $ uchron undo shop                                    # or uchron keep shop, to make it final
 ```
 
-## What we did to it, and what came out
+## We tried to break it
 
 | | |
 |---|---|
 | **An online store with 300 shoppers in it, while somebody set 300 prices to $1.00.** Three times | All 173 orders that anybody was promised were there, once, with the things they were for, and none at $1.00. Visitors waited 0.6 s at most. A backup from the same moment would have lost 40 to 56 orders each time |
 | **30 kinds of rounds on clean servers**, three times each, with other visitors every time | 90 of 90 passed. 9,670 promised tasks, issues, commits and orders: none lost, none doubled |
-| **A patched machine takes over from a live one**, 99 times | Visitors of the shop waited 0.026 s in the middle case. The longest wait of all was 1.48 s |
+| **A patched machine takes over from a live one**, 99 times | Visitors of the shop waited 0.026 s in the middle case. The longest wait of all, on GitHub's small servers, was 1.48 s |
 | **The gate killed** right behind a swap, in the middle of an undo, and with a patch under way | The next gate knows which machine serves, and clears away the twins that were left |
 | **The journal falsified on purpose**: one word of a write changed, or a write left out | Refused |
 | **Patches that must not go in**: one that does nothing, one that only says no while a page shows what it still does, one that breaks a page, one that is gone after a restart (when you ask for that with `--restart`), an update Ubuntu pulled back | Refused, all of them |
@@ -38,7 +78,9 @@ gets through 7 to 24 percent fewer requests. [More](docs/costs.md)
 **What it cannot do.** Bring back data that was stolen. Reach back before it watched. Follow an application that asks somebody
 else's server for part of its answers. Speak anything but HTTP/1.1 behind whatever ends TLS today. [More](#what-it-cannot-do)
 
-## How it works under the hood
+## Under the hood
+
+The same story once more, for those who want to know what was hard about it.
 
 ```mermaid
 flowchart LR
@@ -51,7 +93,7 @@ flowchart LR
 ```
 
 Everything rests on one thing virtax can do: carry on a running machine from an instant in its past, as often as you like.
-No part of virtax is changed. Uchron is a client of its API, in Rust, through the `virtax` crate.
+Uchron uses it through the `virtax` crate.
 
 1. **A point needs an instant in which nothing is half done.** Requests that write pass the gate one at a time, so there
    are such instants. There the gate shuts and virtax takes the point. It opens when the point is *ready*, not when the
@@ -77,7 +119,7 @@ moment after it. One rule tells all of that from a real change, without a word a
 twin does as well is the application's way, and what only the patched one does is the patch's doing.**
 ([How answers are judged](docs/judging.md))
 
-## Around it
+## What else it does
 
 - **[`uchron blame`](docs/blame.md) finds the request when all you know is what you see.** The journal has every answer, so it
   tells when the page was last clean. A twin then lives through the few requests after that, and another one without the
@@ -102,6 +144,10 @@ twin does as well is the application's way, and what only the patched one does i
   be somebody else's: you [hire](docs/agent.md#somebody-elses-for-hire) it for this server and until a day, and no longer.
 - **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both while the gate is shut, twins born
   as pairs, and both swapped and undone together.
+
+- **For people who do not run servers,** there is a trial with play money, by invitation
+  ([click through a sample](https://uchron.vercel.app/console?sample)): an agent checks the server every night. If it
+  sees a break-in, the server repairs itself. If it cannot tell, a page asks you.
 
 ## Try it
 
@@ -131,7 +177,7 @@ names the request that broke a server, with a health check of yours, tries fixes
 in one moment; [MITOSIS](https://github.com/zalana28/mitosis) replays a history without its harmful request; and
 [Hotfix](https://github.com/Oluwatimothy/hotfix) patches running kernels, from now on.
 
-**New, as far as we know:** a patch goes into the past of a server that nobody prepared for it, and what comes out takes the
+**New, as far as we know:** a patch goes into the past of a server whose application nobody prepared for it, and what comes out takes the
 server's place while visitors keep coming. Nothing in the application is changed, and uchron has no code made for any one of
 them: what it cannot see by itself, you say in a flag. And unpatched twins, born from the same point and asked the same, are
 the judge.
