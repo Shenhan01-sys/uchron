@@ -20,12 +20,12 @@ else's orders go through as they did. Then that copy takes over, while people ke
 
 We tried it three times on an online store with 300 shoppers in it, played by a program, for about ten minutes each. In
 the longest, each copy lived through 64,638 requests again, and the whole repair took under six minutes. No order was
-lost, and nobody waited more than 0.6 seconds for the new server. Those were minutes, not days. The copies have to catch
-up within 15 minutes, or nothing is swapped, so a busy server cannot go back as far as a quiet one.
+lost, and nobody waited more than 0.6 seconds for the new server. The copies catch up within 15 minutes, or nothing is
+swapped: how far back that reaches depends on how busy your server is.
 
-**What it cannot do:** it must have been watching since before the break-in, and what was stolen stays stolen. It judges
-a patch by what visitors got to see, so read its report before you let it in: it warns of files, programs and open ports that
-it finds the intruder left, and it does not find everything.
+**What it needs:** to be in front of your server since before the break-in. **What you get:** a patched server, and a
+report to read before you let it in, which judges the patch by what visitors got to see and names the files, programs and
+open ports that it finds the intruder left. [Scope](#scope)
 
 ## How it works, in four steps
 
@@ -73,14 +73,11 @@ $ uchron undo shop
 | **Patches that must not go in**: one that does nothing, one that only says no while a page shows what it still does, one that breaks a page, one that is gone after a restart (when you ask for that with `--restart`), an update Ubuntu pulled back | Refused, all of them |
 | **An intruder leaves a program that no page shows**, and a patch only says no | Not refused, for every answer is right. The report names the file and the program, for they are in the patched twin and not in the one that was never attacked |
 
-It did not come out like that at once. Of the twenty-eight series before this one eighteen were red, and we say
-[what went wrong](docs/results.md#histories-drawn-by-lot). Every log is [public](docs/results.md).
+Every log is [public](docs/results.md), those of the series that failed on the way here as well, with
+[what went wrong](docs/results.md#histories-drawn-by-lot).
 
 **What it costs.** A request that writes has the gate to itself: one visitor waits 1 to 2.4 ms longer, and a server at its limit
 gets through 7 to 24 percent fewer requests. [More](docs/costs.md)
-
-**What it cannot do.** Bring back data that was stolen. Reach back before it watched. Follow an application that asks somebody
-else's server for part of its answers. Speak anything but HTTP/1.1 behind whatever ends TLS today. [More](#what-it-cannot-do)
 
 ## Under the hood
 
@@ -149,9 +146,9 @@ twin does as well is the application's way, and what only the patched one does i
 - **[`--with db`](docs/two-machines.md) takes a database in another machine along:** points of both while the gate is shut, twins born
   as pairs, and both swapped and undone together.
 
-- **For people who do not run servers,** there is a trial with play money, by invitation
-  ([click through a sample](https://uchron.vercel.app/console?sample)): an agent checks the server every night. If it
-  sees a break-in, the server repairs itself. If it cannot tell, a page asks you.
+- **For people who do not run servers,** there is the [Uchron Agent](https://uchron.vercel.app/agent), at $29 a server a
+  month: it checks the server every night. If it sees a break-in, the server repairs itself. If it cannot tell, a page asks
+  you. ([Click through a sample](https://uchron.vercel.app/console?sample))
 
 ## Try it
 
@@ -176,7 +173,7 @@ to teach their tool what every mail command means. [Warp](https://people.csail.m
 patched a web application's past in 2011, and had to change PHP, the database and the browser for it. Two more papers
 from the same lab, [Retroactive Auditing](https://apsys11.ucsd.edu/papers/apsys11-wang.pdf) in 2011 and
 [Poirot](https://pdos.csail.mit.edu/papers/poirot%3Aosdi12.pdf) in 2012, ran old requests with a patch and without it,
-to find out whether somebody had used its hole. In this hackathon alone, [Rhod](https://github.com/Mahrez-cmd/rhod)
+to find out whether somebody had used its hole. Newer, and on virtax as well: [Rhod](https://github.com/Mahrez-cmd/rhod)
 names the request that broke a server, with a health check of yours, tries fixes on forks, and can save several machines
 in one moment; [MITOSIS](https://github.com/zalana28/mitosis) replays a history without its harmful request; and
 [Hotfix](https://github.com/Oluwatimothy/hotfix) patches running kernels, from now on.
@@ -186,22 +183,24 @@ server's place while visitors keep coming. Nothing in the application is changed
 them: what it cannot see by itself, you say in a flag. And unpatched twins, born from the same point and asked the same, are
 the judge.
 
-## What it cannot do
+## Scope
 
-- **Bring back what was stolen.** Uchron repairs the server. Data that left it is gone. With `--attack` the report lists
-  the keys that uchron recognizes in it, so that you can change them.
-- **Reach back before it watched.** There must be a point from before the break-in, and a journal since.
-- **Refuse what no answer shows.** A page that nobody asked for since, broken by the patch, is not noticed. So read a patch
-  before you put it in, an agent's above all.
-- **Carry over what did not come in as a request.** What a cron job, or somebody over SSH, wrote since the point stays
-  behind on the old machine. The report names such files, so rehearse before you say `--swap`.
-- **Speak anything but HTTP/1.1 without TLS.** Put it behind whatever ends TLS today.
+- **Uchron repairs the server.** Data that already left it stays out there, so with `--attack` the report lists the keys it
+  recognizes in what the intruder was told, for you to change.
+- **It reaches back as far as it watched:** to any point it kept before the break-in, with the journal since.
+- **It judges by what visitors were answered.** A page that nobody asked for since is not in that, so read a patch before you
+  put it in, an agent's above all.
+- **It carries over what came in as a request.** What a cron job, or somebody over SSH, wrote since the point stays on the old
+  machine. The report names such files: rehearse first, then say `--swap`.
+- **It answers for one server and the machines you name.** Pages that ask somebody else's server cannot be replayed, and then
+  nothing is swapped.
+- **It speaks HTTP/1.1** behind whatever ends TLS for you today.
 
-[The others](docs/limits.md), and [what it costs](docs/costs.md) on an ordinary day.
+[All of it, in detail](docs/limits.md), and [what it costs](docs/costs.md) on an ordinary day.
 
 ---
 
 In 1857 the philosopher Charles Renouvier coined *uchronia*, a utopia of past time: a history that never happened. Uchron
 builds one for your server, the history in which the patch was there all along.
 
-Early work, made during the virtax holiday hackathon, 21 December 2026 to 2 January 2027. [Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE)
